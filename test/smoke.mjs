@@ -1,0 +1,140 @@
+// 离线冒烟：不启动 DSH，用假 ctx 把宿主半边跑一遍。
+// 验：encodeCwd 对得上真实会话目录、state 能读 board、三条路由都在、面板页能出。
+import { existsSync, readdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { encodeCwd, apply, name, inject } from '../src/dsh-butler/index.js'
+
+const failures = []
+const check = (label, ok, extra = '') => {
+  console.log((ok ? 'PASS  ' : 'FAIL  ') + label + (extra ? '  ' + extra : ''))
+  if (!ok) failures.push(label)
+}
+
+// 项目根从本文件位置推（test/ 的上一级），不写死路径。
+// 以前写死 default-workspace 下的绝对路径，项目一搬走，测试还在读旧板却报全绿——假阳性。
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const BOARD = join(ROOT, 'board.json')
+const PROJECT_DIR = ROOT.split(/[\\/]/).pop()
+const sessionsRoot = process.env.DSH_HOME
+  ? join(process.env.DSH_HOME, 'sessions')
+  : join(process.env.USERPROFILE ?? '', '.dsh', 'sessions')
+
+// 工作区根：优先项目根自己（现在项目就是工作区，会话落在项目目录编码下），
+// 项目根的上一级只在它真有会话目录时才当工作区用。
+// 以前无条件取上一级，2026-11-16 那批空目录被清过之后，上一级还在但一个会话都没有，
+// 于是「扫到会话」这条断言就假失败了。
+function hasSessions(ws) {
+  try {
+    return readdirSync(join(sessionsRoot, encodeCwd(ws))).length > 0
+  } catch {
+    return false
+  }
+}
+
+const WORKSPACE = hasSessions(ROOT) ? ROOT : hasSessions(dirname(ROOT)) ? dirname(ROOT) : ROOT
+
+check('导出 name', name === 'dsh-butler')
+check('导出 inject', Array.isArray(inject) && inject.includes('webServer'))
+
+const encoded = encodeCwd(WORKSPACE)
+// 形状断言改成跟着实际工作区走：只验「首尾是 --、盘符冒号被去掉」这些编码规则，
+// 不再钉死某一台机器上的绝对路径。
+check(
+  'encodeCwd 形状',
+  encoded.startsWith('--') && encoded.endsWith('--') && !encoded.includes(':'),
+  encoded,
+)
+check('会话目录存在', existsSync(join(sessionsRoot, encoded)), join(sessionsRoot, encoded))
+
+const routes = []
+const ctx = {
+  connection: { requestRejection: () => undefined },
+  effect: (fn) => fn(),
+  webServer: {
+    register: (route) => {
+      routes.push(route)
+      return { dispose() {} }
+    },
+  },
+}
+apply(ctx, { boardPath: BOARD, workspaceCwd: WORKSPACE, sessionsRoot })
+// 路由条数跟着功能长：api 前缀 + panel + panel-data + local/dispatch + local/say + local/abort
+// 别钉死数字，改成「关键路由都在」——加新路由不该让这条断言过期。
+const routePaths = routes.map((r) => r.kind + ' ' + r.path)
+const mustHave = [
+  'prefix /butler/api',
+  'exact /butler/panel',
+  'prefix /butler/panel-data',
+  'prefix /butler/local/dispatch',
+  // t42：CLI 的 say / abort 两条本地入口。闸门跟 dispatch 一样（本机 + token）。
+  'prefix /butler/local/say',
+  'prefix /butler/local/abort',
+]
+const missingRoutes = mustHave.filter((want) => !routePaths.includes(want))
+check('关键路由都在', missingRoutes.length === 0, missingRoutes.length ? '缺 ' + missingRoutes.join(', ') : routePaths.join(' | '))
+
+function routeFor(pathname) {
+  return routes
+    .filter((route) => (route.kind === 'exact' ? pathname === route.path : pathname.startsWith(route.path)))
+    .sort((a, b) => b.path.length - a.path.length)[0]
+}
+
+async function hit(pathname, init = {}) {
+  const route = routeFor(pathname)
+  if (!route) return { status: 404, data: null, text: '' }
+  let status = 0
+  let raw = ''
+  const res = {
+    statusCode: 0,
+    setHeader() {},
+    end(body) {
+      raw = String(body)
+      status = this.statusCode
+    },
+  }
+  const req = {
+    method: init.method ?? 'GET',
+    url: pathname,
+    on(event, fn) {
+      if (init.body && event === 'data') fn(Buffer.from(JSON.stringify(init.body)))
+      if (event === 'end') fn()
+    },
+  }
+  await route.handler(req, res)
+  let data = null
+  try {
+    data = JSON.parse(raw)
+  } catch { /* html */ }
+  return { status, data, text: raw }
+}
+
+const ping = await hit('/butler/api/ping')
+check('ping 通', ping.data?.ok === true, JSON.stringify(ping.data))
+
+const state = await hit('/butler/api/state')
+check('state 通', state.data?.ok === true, state.data?.error ?? '')
+check('读到 board', (state.data?.board?.cards?.length ?? 0) >= 3, 'cards=' + (state.data?.board?.cards?.length ?? 0))
+check('扫到会话', Array.isArray(state.data?.sessions) && state.data.sessions.length > 0, 'sessions=' + (state.data?.sessions?.length ?? 0))
+check('会话带体量', (state.data?.sessions?.[0]?.bytes ?? 0) > 0, (state.data?.sessions?.[0]?.bytes ?? 0) + 'B')
+
+const panel = await hit('/butler/panel')
+check('面板页是 HTML', panel.status === 200 && panel.text.includes('<!doctype html>'), String(panel.status))
+
+const panelData = await hit('/butler/panel-data')
+check('面板数据可读', panelData.data?.ok === true, String(panelData.status))
+
+const titles = await hit('/butler/api/titles', {
+  method: 'POST',
+  body: { titles: { 'test-session': '冒烟用的假标题' } },
+})
+check('titles 可写', titles.data?.ok === true, JSON.stringify(titles.data))
+const after = await hit('/butler/api/state')
+check('titles 落盘', existsSync(join(ROOT, 'titles.json')))
+
+const missing = await hit('/butler/api/nope')
+check('未知动作 404', missing.status === 404, String(missing.status))
+
+console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿')
+// 硬约束：不用 process.exit()，只设 exitCode（进程正常退出，stdio 收尾不留半截）。
+process.exitCode = failures.length ? 1 : 0

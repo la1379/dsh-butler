@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>管家面板</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* 这个文件只剩「壳」：铺满整页、给一套底色，UI 全由 client.js 画。
+     2026-11-28 收敛（t17）：原来是 1496 行原生 DOM 的第二套实现，
+     跟内嵌小窗功能不对等（缺提议区/派卡/改名/拖动），改一处还得改两遍。
+     现在两处共用一个 client.js，这里只负责把 React 和它拉起来。 */
+  /* 壳的底色必须跟 client.js 里 THEMES[0].bg 一致，否则加载那一下会闪一下浅色。
+     改主题色时这里跟着改（test/panel-html.mjs 有一条断言盯着这对值）。 */
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #0a0c0d; color: #e8ecee;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  }
+  #dsh-butler-fab { height: 100%; }
+  /* 加载中和加载失败要说人话：白屏最难受。 */
+  #boot-hint {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: 12px; color: #77828a; text-align: center; padding: 24px; line-height: 1.8;
+    letter-spacing: 0.3px;
+  }
+  #boot-hint b { color: #e5534b; font-weight: 600; }
+  #boot-hint code {
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 11.5px;
+    background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 3px;
+  }
+</style>
+</head>
+<body>
+<div id="boot-hint">管家面板正在启动…</div>
+<!-- 不在这里放 #dsh-butler-fab：client.js 的 apply() 一进来就
+     `if (document.getElementById(MOUNT_ID)) return`，这里先摆一个空 div
+     会被它当成「已经挂过了」，直接返回，然后页面一片空白。 -->
+<!--butler-token-->
+<script>
+  // 独立窗口标记：client.js 靠它决定「铺满整页、不浮动、不拖、不给弹出/收起按钮」。
+  window.__BUTLER_STANDALONE__ = true;
+
+  // 把 client.js 期待的那套模块加载器搭出来。
+  //
+  // client.js 的头部是 window.__ModuleLoader__.load({ id, factory: (require) => ... })，
+  // 其中只 require 两个东西：'react' 和 'react-dom/client'。
+  // DSH 宿主里这两个由运行时装好；独立窗口没有宿主，就用下面 vendor 进来的两个 UMD。
+  window.__ModuleLoader__ = {
+    load: function (mod) {
+      var module = { exports: {} };
+      // 注意：client.js 的 factory 里自己又声明了一个 module/exports，
+      // 外面这个 module.empty 永远是空的。真正的出口是 factory 的**返回值**，
+      // 所以必须接返回值，不能读外面这个 module.exports。
+      var returned = mod.factory(function (name) {
+        if (name === 'react') return window.React;
+        if (name === 'react-dom/client') return window.ReactDOM;
+        throw new Error('独立窗口里没有这个模块：' + name);
+      });
+      // 顺手接住出口：client.js 只注册不挂载，挂载要下面点名调 apply()。
+      window.__butlerPanelApi = returned || module.exports;
+      return window.__butlerPanelApi;
+    },
+  };
+</script>
+<script src="vendor/react.js"></script>
+<script src="vendor/react-dom.js"></script>
+<script>
+  (function () {
+    var hint = document.getElementById('boot-hint');
+    function fail(text) {
+      hint.innerHTML = text;
+      hint.style.display = 'flex';
+    }
+    if (!window.React || !window.ReactDOM) {
+      fail('React 没加载上（<code>vendor/react.js</code> 或 <code>vendor/react-dom.js</code> 读不到）。'
+        + '<br>可能是插件目录里少了 vendor 两个文件——重新跑一次 <code>scripts/sync-plugin.ps1</code>。');
+      return;
+    }
+    if (!window.__BUTLER_TOKEN__) {
+      // 没有 token 不是致命错：读（panel-data 免 fence）照样能看，
+      // 只是所有写操作会被 fence 403。与其白屏，不如让面板起来并自己报错。
+      console.warn('[butler] 没拿到 .butler-token，这个窗口只能看不能改。');
+    }
+    window.addEventListener('error', function (event) {
+      if (hint.style.display !== 'none') {
+        fail('管家面板起不来：<b>' + String(event.message || event.error || '未知错误') + '</b>'
+          + '<br>刷新试试；一直这样就把这段报错发给我。');
+      }
+    });
+  })();
+</script>
+<script src="client.js"></script>
+<script>
+  // client.js 只负责注册 apply()，挂载要在这里点名调用——宿主平时是这么干的。
+  (function () {
+    var hint = document.getElementById('boot-hint');
+    try {
+      if (!window.__butlerPanelApi) {
+        hint.textContent = '管家面板已加载，但没接住 client.js 的出口——这不该发生，请刷新。';
+        hint.style.display = 'flex';
+        return;
+      }
+      // 假 ctx：client.js 只把它存进 BTX 供「反查前台会话」用，
+      // 独立窗口改走 URL 上的 ?ws=，所以这里给个空壳就够，不会有人来取。
+      window.__butlerPanelApi.apply({});
+      hint.style.display = 'none';
+    } catch (error) {
+      hint.innerHTML = '管家面板起不来：<b>' + String(error && error.message || error) + '</b>';
+      hint.style.display = 'flex';
+    }
+  })();
+</script>
+</body>
+</html>

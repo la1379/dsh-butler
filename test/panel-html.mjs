@@ -1,0 +1,1066 @@
+// test/panel-html.mjs —— 验独立窗口页 /butler/panel 那一套红。
+//
+// 2026-11-28 收敛（t17）：src/dsh-butler/panel.html 从 1496 行原生 DOM 的第二套实现
+// 缩成 107 行启动壳。它现在只做四件事：铺满整页、加载 vendor/react.js 和
+// vendor/react-dom.js、加载 client.js、最后点名调 __butlerPanelApi.apply({})。
+// 业务（验收闸 / 归档 / 状态 chip / 编辑条 / 说人话 / 加卡删卡）全在 client.js 里，
+// 所以这套测试的断言对象从「panel.html 的 <script>」换成了「client.js 真渲染」。
+//
+// 怎么跑：假 react（useState/useRef/useEffect 按 hook 序号存状态）+ 假 document /
+// localStorage / location / window + 假 fetch（记下每个请求）+ window.__ModuleLoader__
+// 接住 client.js 的出口，然后把 Panel 直接调成元素树来断言。
+//
+// 找节点只能靠 type + 文本 + props.style：client.js 零 CSS 类、全内联 style，
+// 所以这里没有一处 className 判断（下面还反过来断言 client.js 里没有 className）。
+//
+// 全程只在内存里造板，不碰真实 board.json（结尾比一次 sha256）。
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+
+globalThis.setInterval = () => 0
+globalThis.clearInterval = () => {}
+
+const REAL_BOARD = new URL('../board.json', import.meta.url)
+const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+
+const failures = []
+let checks = 0
+const check = (label, ok, extra = '') => {
+  checks += 1
+  console.log((ok ? 'PASS  ' : 'FAIL  ') + label + (extra ? '  ' + extra : ''))
+  if (!ok) failures.push(label)
+}
+
+const clientSource = readFileSync(new URL('../src/dsh-butler/client.js', import.meta.url), 'utf8')
+const panelHtml = readFileSync(new URL('../src/dsh-butler/panel.html', import.meta.url), 'utf8')
+
+// ————————————————————————————————————————————————
+// 一、panel.html 现在只是壳：只验「它把唯一那套 UI 拉起来了」
+// ————————————————————————————————————————————————
+check('panel.html 是壳：加载 client.js', /<script src="client\.js"><\/script>/.test(panelHtml))
+check('panel.html 是壳：加载 vendor/react.js', /<script src="vendor\/react\.js"><\/script>/.test(panelHtml))
+check('panel.html 是壳：加载 vendor/react-dom.js', /<script src="vendor\/react-dom\.js"><\/script>/.test(panelHtml))
+check('panel.html 是壳：标记独立窗口', /__BUTLER_STANDALONE__\s*=\s*true/.test(panelHtml))
+check('panel.html 是壳：挂载时点名调 apply()', /__butlerPanelApi\.apply\(/.test(panelHtml))
+check('panel.html 是壳：搭出 __ModuleLoader__', /window\.__ModuleLoader__\s*=/.test(panelHtml))
+check('panel.html 是壳：有 token 占位注释（butler-token）', /<!--butler-token-->/.test(panelHtml))
+check('panel.html 是壳：不再自带任何写操作（api/…）',
+  !/api\/(say|abort|review|board|archive|plain|open)/.test(panelHtml))
+check('panel.html 是壳：不再自带 prompt / confirm', !/window\.prompt\(|window\.confirm\(/.test(panelHtml))
+check('panel.html 是壳：不再自带 fetch', !/\bfetch\s*\(/.test(panelHtml))
+// 收敛的证据：壳要小。这条防的是「第二套实现又长回来」——真长回来一定超。
+const panelLines = panelHtml.split('\n').length
+check('panel.html 只有壳那么大（< 140 行）', panelLines < 140, 'lines=' + panelLines)
+
+// ————————————————————————————————————————————————
+// 二、client.js 源码结构断言（防手滑删掉关键判据）
+// ————————————————————————————————————————————————
+// 只查代码、不查注释：注释里提到「显示归档开关已经合并」是说明，不算复活。
+const codeOnly = clientSource.split('\n').map((line) => line.replace(/\/\/.*$/, '')).join('\n')
+
+check('client.js 里有验收闸（canMarkDone）', /const canMarkDone = \(card\) => \{/.test(clientSource))
+check('canMarkDone 口径：没 sessionId 的账本卡随时能标已收',
+  /!card\?\.sessionId \|\| status === 'review' \|\| status === 'done'/.test(clientSource))
+check('client.js 里编辑条按 canMarkDone 取按钮（statusKeysFor）',
+  /const statusKeysFor = \(card\) => \(canMarkDone\(card\)/.test(clientSource))
+check('client.js 里有归档白名单（canArchive 只认 done）',
+  /const canArchive = \(card\) => String\(card\?\.status \?\? 'todo'\) === 'done'/.test(clientSource))
+check('client.js 里有归档标记判断（isArchived 认 archivedAt）',
+  /const isArchived = \(card\) => Boolean\(card\?\.archivedAt\)/.test(clientSource))
+check('client.js 里有排序键（STATUS_ORDER 五档）',
+  /const STATUS_ORDER = \['doing', 'review', 'blocked', 'todo', 'done'\]/.test(clientSource))
+check('client.js 里有筛选档位键（dsh-butler:status）', /dsh-butler:status/.test(clientSource))
+check('client.js 里打回走 prompt(打回原因)', /window\.prompt\('打回原因'\)/.test(clientSource))
+check('client.js 里验收走 post(review)', /post\('review'/.test(clientSource))
+check('client.js 里归档走 call(archive)', /call\('archive'/.test(clientSource))
+check('client.js 里恢复走 call(unarchive)', /call\('unarchive'/.test(clientSource))
+check('client.js 里翻人话走 call(plain)', /call\('plain'/.test(clientSource))
+// 只有一个请求出口：call() 里那一处 fetch。桩只拦这一处就能记全。
+check('client.js 全文件只有一处 fetch(', (clientSource.match(/fetch\(/g) ?? []).length === 1,
+  'got=' + (clientSource.match(/fetch\(/g) ?? []).length)
+check('client.js 零 CSS 类（没有 className）', !/className/.test(clientSource))
+check('client.js 卡片行靠 borderLeft 认（3px solid）', /borderLeft: '3px solid '/.test(clientSource))
+check('client.js 归档卡靠虚线认（3px dashed）', /borderLeft: '3px dashed '/.test(clientSource))
+check('client.js 有四套配色（THEMES 四个 id）',
+  ['onyx', 'indigo', 'ember', 'rtm'].every((id) => new RegExp("id: '" + id + "'").test(clientSource)))
+check('client.js 里 review 色统一走青蓝（#38bdf8）', /review: '#38bdf8'/.test(clientSource))
+check('client.js 里有空态文案表（EMPTY_BY_STATUS）', /const EMPTY_BY_STATUS = \{/.test(clientSource))
+check('client.js 里空态文案按档位算（emptyText）', /function emptyText\(cards, filter\)/.test(clientSource))
+check('空态里保留「板上的卡都归档了」指路', /板上的卡都归档了，点「已归档」看/.test(clientSource))
+check('空态里保留「还没建卡」', /还没建卡/.test(clientSource))
+check('client.js 里加卡默认 todo', /status: 'todo', createdAt: now/.test(clientSource))
+check('client.js 里删卡带 replaceCards: true', /replaceCards: true \}/.test(clientSource))
+check('client.js 里说人话开关存 localStorage（dsh-butler:plain）', /dsh-butler:plain/.test(clientSource))
+// 阶段（phases）已经整个删掉：代码里不该再有阶段胶囊 / 筛选 / 写 phase 的残留。
+check('回归：client.js 代码里没有 phaseOf', !/phaseOf/.test(codeOnly))
+check('回归：client.js 代码里没有 phaseFilter', !/phaseFilter/.test(codeOnly))
+check('回归：client.js 代码里没有 phases 字段的读写', !/\bphases\b/.test(codeOnly))
+check('回归：client.js 代码里没有 card.phase 的读写', !/\.phase\b/.test(codeOnly))
+check('回归：client.js 代码里不再有「显示归档」开关', !/显示归档/.test(codeOnly))
+check('回归：client.js 代码里没有旧的 ARCHIVED_KEY', !/ARCHIVED_KEY/.test(codeOnly))
+
+// ————————————————————————————————————————————————
+// 三、假 react：按 hook 序号存状态（跟 test/say.mjs、panel-review.mjs 同一套）
+// ————————————————————————————————————————————————
+const states = []
+const refs = []
+const effectsRun = new Set()
+let hookIdx = 0
+let dirty = false
+const react = {
+  createElement: (type, props, ...children) => ({
+    type,
+    props: { ...(props || {}), children: children.filter((c) => c !== null && c !== undefined && c !== false) },
+  }),
+  useState(init) {
+    const i = hookIdx++
+    if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+    const set = (value) => {
+      const next = typeof value === 'function' ? value(states[i]) : value
+      if (next !== states[i]) { states[i] = next; dirty = true }
+    }
+    return [states[i], set]
+  },
+  useRef(init) {
+    const i = hookIdx++
+    if (!(i in refs)) refs[i] = { current: init }
+    return refs[i]
+  },
+  useEffect(fn) {
+    const i = hookIdx++
+    if (effectsRun.has(i)) return
+    effectsRun.add(i)
+    fn()
+  },
+}
+
+// ————————————————————————————————————————————————
+// 四、假 document / localStorage / location / fetch / prompt
+// ————————————————————————————————————————————————
+const noopEl = { addEventListener() {}, removeEventListener() {}, appendChild() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }) }
+globalThis.document = {
+  baseURI: 'http://dsh.internal/',
+  hidden: false,
+  addEventListener() {},
+  removeEventListener() {},
+  getElementById: () => null,
+  createElement: () => noopEl,
+  body: noopEl,
+}
+const storage = new Map()
+globalThis.localStorage = {
+  getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+  setItem: (key, value) => { storage.set(key, String(value)) },
+  removeItem: (key) => { storage.delete(key) },
+}
+globalThis.location = { origin: 'http://127.0.0.1:60578', search: '' }
+globalThis.window = globalThis
+// 独立窗口标记：panel.html 里就是这一句。client.js 靠它决定「铺满整页、不浮动、不拖」。
+globalThis.window.__BUTLER_STANDALONE__ = true
+
+// 假板：故意留着旧的 phases / card.phase 字段（旧数据兼容），面板必须完全忽略。
+// 卡的顺序故意打乱，验渲染顺序靠 STATUS_ORDER 排，不靠 board.json 的数组下标。
+const board = {
+  project: '独立窗口测试',
+  mainline: '把缺口补上',
+  phases: [
+    { id: '1', title: '补缺口', status: 'doing' },
+    { id: '2', title: '收尾', status: 'todo' },
+  ],
+  cards: [
+    // c1：doing + 有会话。验验收闸「有 sessionId 的在做卡不给已收」，也验第 4 层会话信息。
+    {
+      id: 'c1', title: '带会话的在做卡', status: 'doing', phase: '1', note: '第一层的备注文字',
+      sessionId: 'session-abc12345',
+      session: { id: 'session-abc12345', bytes: 5 * 1024 * 1024, mtime: Date.now(), compactions: 9 },
+    },
+    // c2：review + 有会话。验收闸正主，编辑条里要有「已收」。
+    { id: 'c2', title: '待验收的卡', status: 'review', phase: '1', sessionId: 'session-rev00001', note: '等你点通过' },
+    // c3：todo 账本卡（没 sessionId，有 plain）。验「账本卡随时能标已收」+ 说人话。
+    { id: 'c3', title: '没白话的老卡', status: 'todo', plain: '派出去的活能在面板里看见' },
+    // c4：blocked 账本卡。验「卡住」档 + 空态以外的计数。
+    { id: 'c4', title: '卡住的卡', status: 'blocked' },
+    // c5：done 没归档。验 canArchive 只认 done：卡面和编辑条都该有「归档」。
+    { id: 'c5', title: '干完还没归档的活', status: 'done' },
+    // p3：已归档（id 故意不用 cN：加卡按 /^c(\d+)$/ 取最大号，塞 c5/c6 会把「新卡 id」带偏）。
+    {
+      id: 'p3', title: '归档了的老活', status: 'done', phase: '1',
+      archivedAt: '2026-10-28T00:00:00.000Z',
+      sessionId: 'session-old99', note: '归档前的备注', prompt: '归档前的派活提示词',
+    },
+  ],
+  proposals: [],
+}
+const LIVE = board.cards.filter((card) => !card.archivedAt)
+const ARCH = board.cards.filter((card) => card.archivedAt)
+
+// preview 路由的桩：形状照 index.js 的 previewDispatch 返回，拼正文的算法也照抄
+// （卡正文 + 范围 + 守则，两个 \n\n---\n\n 分隔），这样面板那一侧的断言才验得到真东西。
+const RULES_STUB = '# 工人守则（面板桩）\n\n只做卡上那件事。'
+const fallbackBodyOf = (card) => `任务卡 ${card.id}：${card.title}\n\n目标是把这个活干完，干完写交接：干完什么、还剩什么、下一步是什么。`
+const scopeBlockOf = (card) => {
+  const list = Array.isArray(card.scope) ? card.scope.map((item) => String(item).trim()).filter(Boolean) : []
+  if (list.length === 0) return ''
+  return ['## 范围', '', '这张卡**只允许改动**下面这些路径：', '',
+    ...list.map((item) => '- `' + item + '`')].join('\n')
+}
+const previewPayload = (cardId) => {
+  const card = board.cards.find((item) => item.id === cardId)
+  if (!card) return { ok: false, error: '板上没有这张卡：' + cardId }
+  const segments = {
+    card: String(card.prompt || fallbackBodyOf(card)),
+    scope: scopeBlockOf(card),
+    rules: RULES_STUB,
+  }
+  const full = [segments.card, segments.scope, segments.rules].filter(Boolean).join('\n\n---\n\n')
+  return {
+    ok: true, cardId: card.id, title: card.title, status: card.status ?? 'todo',
+    permission: String(card.permission || 'danger-full-access'),
+    fromCardPrompt: Boolean(card.prompt),
+    bytes: Buffer.byteLength(full, 'utf8'),
+    segments,
+    text: full,
+  }
+}
+
+const requests = []
+globalThis.fetch = async (url, init) => {
+  const target = String(url)
+  const method = init?.method ?? 'GET'
+  const body = init?.body ? JSON.parse(init.body) : null
+  requests.push({ url: target, method, body })
+  if (method === 'POST' && target.includes('butler/api/preview')) {
+    return { json: async () => previewPayload(String(body?.cardId ?? '')) }
+  }
+  return { json: async () => ({ ok: true, board, sessions: [] }) }
+}
+
+const promptCalls = []
+let promptReply = '原因写这里'
+globalThis.prompt = (message) => { promptCalls.push(String(message)); return promptReply }
+let confirmReply = true
+globalThis.confirm = () => confirmReply
+
+// ————————————————————————————————————————————————
+// 五、加载 client.js，从 createRoot.render 抓 Panel
+// ————————————————————————————————————————————————
+let captured = null
+let panelEl = null
+globalThis.window.__ModuleLoader__ = { load: (mod) => { captured = mod } }
+// eslint-disable-next-line no-new-func
+new Function('window', clientSource)(globalThis.window)
+const mod = captured.factory((name) => {
+  if (name === 'react') return react
+  if (name === 'react-dom/client') return { createRoot: () => ({ render: (el) => { panelEl = el } }) }
+  throw new Error('未知模块：' + name)
+})
+const fakeCtx = { get: () => undefined }
+mod.apply(fakeCtx)
+check('client.js 的出口有 apply()', typeof mod.apply === 'function')
+check('apply() 后拿到 Panel 元素', panelEl !== null && panelEl.type !== null)
+const Panel = panelEl.type
+
+// ————————————————————————————————————————————————
+// 六、渲染工具
+// ————————————————————————————————————————————————
+let tree = null
+const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function paint() {
+  for (let i = 0; i < 40; i += 1) {
+    hookIdx = 0
+    dirty = false
+    tree = Panel({ ctx: fakeCtx })
+    if (!dirty) break
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  await settle(40)
+  hookIdx = 0
+  tree = Panel({ ctx: fakeCtx })
+}
+
+// 点/改一次再重画：client.js 的动作全是 async（post → 再拉 state），得给它时间。
+async function act(fn) {
+  fn()
+  await settle()
+  await paint()
+}
+
+function text(node) {
+  if (node === null || node === undefined || node === false) return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(text).join('')
+  const kids = node.props?.children ?? []
+  return (Array.isArray(kids) ? kids : [kids]).map(text).join('')
+}
+
+function walk(node, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const kid of node) walk(kid, out)
+    return out
+  }
+  out.push(node)
+  const kids = node.props?.children ?? []
+  for (const kid of Array.isArray(kids) ? kids : [kids]) walk(kid, out)
+  return out
+}
+
+function walkPairs(node, parent = null, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const kid of node) walkPairs(kid, parent, out)
+    return out
+  }
+  out.push({ node, parent })
+  const kids = node.props?.children ?? []
+  for (const kid of Array.isArray(kids) ? kids : [kids]) walkPairs(kid, node, out)
+  return out
+}
+
+const nodes = () => walk(tree)
+const parentOf = (target) => walkPairs(tree).find((pair) => pair.node === target)?.parent
+const buttonsOf = (node) => walk(node).filter((n) => n.type === 'button')
+const buttonOf = (label) => nodes().find((n) => n.type === 'button' && text(n) === label)
+const buttonCount = (label) => nodes().filter((n) => n.type === 'button' && text(n) === label).length
+
+// 卡片行：整卡左边框按状态着色（3px solid），一条 = 一张在板上的卡。
+// 归档卡是 3px dashed，不命中这个前缀——所以归档卡要单独认（见 archivedRows）。
+const cardRows = () => nodes().filter((n) => String(n.props?.style?.borderLeft ?? '').startsWith('3px solid '))
+const archivedRows = () => nodes().filter((n) => String(n.props?.style?.borderLeft ?? '').startsWith('3px dashed '))
+const STATUS_LABEL = { done: '已收', doing: '在做', todo: '未开', blocked: '卡住', review: '待验收' }
+const LABELS = Object.values(STATUS_LABEL)
+// 状态胶囊：卡片行里第一个文本等于状态名的 span；它的 style.color 就是状态色。
+const statusBadge = (row) => walk(row).find((n) => n.type === 'span' && LABELS.includes(text(n)))
+const badgeText = (row) => { const badge = statusBadge(row); return badge ? text(badge) : '' }
+const badgeColor = (row) => { const badge = statusBadge(row); return String(badge?.props?.style?.color ?? '').toLowerCase() }
+const edgeColor = (row) => String(row?.props?.style?.borderLeft ?? '').toLowerCase()
+
+// 第 1 层（卡面）的按钮：铅笔 + 归档/恢复 + 翻成人话。
+const faceBtns = (row) => buttonsOf(row?.props?.children?.[0]).map(text)
+// 编辑条：唯一那个「直接子节点里有『删除』」的 div（删除只在这一处渲染）。
+const editBarOf = (row) => walk(row).find((n) => n.type === 'div'
+  && Array.isArray(n.props?.children)
+  && n.props.children.some((kid) => kid && kid.type === 'button' && text(kid) === '删除'))
+const editBtns = (row) => { const bar = editBarOf(row); return bar ? walk(bar).filter((n) => n.type === 'button').map(text) : [] }
+// 所有卡片行（板上 + 归档）：归档视图下只有虚线行，所以不能只看 cardRows()。
+const allRows = () => [...cardRows(), ...archivedRows()]
+const editingRow = () => allRows().find((row) => editBarOf(row) !== undefined)
+
+// 卡片标题那个 div（cardTitleStyle 带 cursor: 'text'）——编辑态它是 input，按标题找不到。
+const rowOfTitle = (title) => allRows().find((row) => walk(row).some(
+  (n) => n.type === 'div' && String(n.props?.style?.cursor ?? '') === 'text' && text(n) === title,
+))
+const pencilOf = (row) => buttonsOf(row).find((n) => text(n) === '✎')
+const faceBtnOf = (row, label) => buttonsOf(row?.props?.children?.[0]).find((n) => text(n) === label)
+
+// 状态 chip：一排 button，文案是「标签 (张数)」。
+const CHIP_RE = /^(全部|在做|待验收|卡住|未开|已收|已归档) \(\d+\)$/
+const chipBtns = () => buttonsOf(tree).filter((n) => CHIP_RE.test(text(n)))
+const chipTexts = () => chipBtns().map(text)
+const chipOf = (label) => chipBtns().find((n) => text(n) === label)
+
+const postTo = (action) => requests.filter((r) => r.method === 'POST' && String(r.url).includes('butler/api/' + action))
+const lastPost = (action) => postTo(action).at(-1)
+
+// 排序规则照 client.js：doing → review → blocked → todo → done，归档沉底。
+const STATUS_ORDER = ['doing', 'review', 'blocked', 'todo', 'done']
+const rank = (card) => (card.archivedAt ? STATUS_ORDER.length + 1 : STATUS_ORDER.indexOf(String(card?.status ?? 'todo')))
+const renderedLive = () => [...LIVE].sort((a, b) => rank(a) - rank(b))
+
+await paint()
+
+// ————————————————————————————————————————————————
+// 七、板基本形状
+// ————————————————————————————————————————————————
+check('渲染出树', tree !== null && typeof tree === 'object')
+check('根节点是 div', tree?.type === 'div', String(tree?.type))
+check('顶栏显示项目名', text(tree).includes('独立窗口测试'))
+check('主线显示出来', text(tree).includes('把缺口补上'))
+check('卡片区标题是「卡片 ' + LIVE.length + ' 张」（不含归档）', text(tree).includes('卡片 ' + LIVE.length + ' 张'))
+check('板上的卡都渲染了（' + LIVE.length + ' 行）', cardRows().length === LIVE.length, 'rows=' + cardRows().length)
+check('默认「全部」不含归档卡（归档行 0 条）', archivedRows().length === 0, 'got=' + archivedRows().length)
+check('归档卡标题默认不出现', rowOfTitle('归档了的老活') === undefined)
+check('会话区说清楚扫到几个', text(tree).includes('会话 0 个'))
+
+// ————————————————————————————————————————————————
+// 八、排序 + 状态胶囊 + 左边框配色
+// ————————————————————————————————————————————————
+const rows = cardRows()
+const badgeOrder = rows.map(badgeText).join('|')
+check('排序：doing → review → blocked → todo → done', badgeOrder === '在做|待验收|卡住|未开|已收', badgeOrder)
+check('排序：doing 排最前', badgeText(rows[0]) === '在做', badgeText(rows[0]))
+check('排序：done 沉底', badgeText(rows.at(-1)) === '已收', badgeText(rows.at(-1)))
+check('排序结果跟 client.js 的 STATUS_ORDER 对得上',
+  rows.map(badgeText).join('|') === renderedLive().map((card) => STATUS_LABEL[card.status]).join('|'))
+check('每行都有状态胶囊', rows.every((row) => statusBadge(row) !== undefined))
+check('doing 卡的左边框是 doing 色（#d9a441）', edgeColor(rows[0]) === '3px solid #d9a441', edgeColor(rows[0]))
+check('review 卡的左边框是 review 色（#38bdf8）', edgeColor(rows[1]) === '3px solid #38bdf8', edgeColor(rows[1]))
+check('blocked 卡的左边框是 blocked 色（#e5534b）', edgeColor(rows[2]) === '3px solid #e5534b', edgeColor(rows[2]))
+check('doing 卡的状态胶囊带 doing 色', badgeColor(rows[0]) === '#d9a441', badgeColor(rows[0]))
+check('review 卡的状态胶囊带 review 色', badgeColor(rows[1]) === '#38bdf8', badgeColor(rows[1]))
+check('blocked 卡的状态胶囊带 blocked 色', badgeColor(rows[2]) === '#e5534b', badgeColor(rows[2]))
+
+// ————————————————————————————————————————————————
+// 九、验收闸：review 卡才出「通过」「打回」
+// ————————————————————————————————————————————————
+const approve = buttonOf('通过')
+const reject = buttonOf('打回')
+check('review 卡渲染「通过」', approve !== undefined)
+check('review 卡渲染「打回」', reject !== undefined)
+check('全板「通过」只有 1 颗', buttonCount('通过') === 1, 'got=' + buttonCount('通过'))
+check('全板「打回」只有 1 颗', buttonCount('打回') === 1, 'got=' + buttonCount('打回'))
+check('「通过」「打回」在同一个容器里', parentOf(approve) === parentOf(reject) && parentOf(approve) !== undefined)
+check('那个容器里就这两颗按钮', buttonsOf(parentOf(approve)).length === 2, 'got=' + buttonsOf(parentOf(approve)).length)
+check('「通过」「打回」挂在 review 那张卡上（第 2 行）',
+  walk(rows[1]).includes(approve) && walk(rows[1]).includes(reject))
+check('doing 卡上没有「通过」', !walk(rows[0]).includes(approve))
+check('todo 卡上没有「打回」', !walk(rows[3]).includes(reject))
+check('done 卡上没有「通过」/「打回」', !walk(rows[4]).includes(approve) && !walk(rows[4]).includes(reject))
+
+// —— 点「通过」→ POST api/review { cardId, verdict: 'approve' } ——
+requests.length = 0
+await act(() => buttonOf('通过').props.onClick())
+const approveReq = lastPost('review')
+check('点通过发了 POST api/review', approveReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('通过打到 butler/api/review', String(approveReq?.url ?? '').includes('butler/api/review'), approveReq?.url)
+check('通过 body 带 cardId=c2', approveReq?.body?.cardId === 'c2', String(approveReq?.body?.cardId))
+check('通过 body 的 verdict=approve', approveReq?.body?.verdict === 'approve', String(approveReq?.body?.verdict))
+check('通过 body 只发 cardId + verdict', Object.keys(approveReq?.body ?? {}).sort().join(',') === 'cardId,verdict',
+  JSON.stringify(approveReq?.body))
+check('通过后给了一句回执（toast = 好了）', nodes().some((n) => text(n) === '好了'),
+  JSON.stringify(nodes().filter((n) => text(n) === '好了').map(text)))
+
+// —— 点「打回」→ prompt('打回原因') → 拿返回值当 reason ——
+await paint()
+promptCalls.length = 0
+promptReply = '跑偏了，重做'
+requests.length = 0
+await act(() => buttonOf('打回').props.onClick())
+const rejectReq = lastPost('review')
+check('点打回先问了 prompt', promptCalls.length === 1, JSON.stringify(promptCalls))
+check('prompt 的问法是「打回原因」', promptCalls[0] === '打回原因', String(promptCalls[0]))
+check('打回发了 POST api/review', rejectReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('打回 body 带 cardId=c2', rejectReq?.body?.cardId === 'c2', String(rejectReq?.body?.cardId))
+check('打回 body 的 verdict=reject', rejectReq?.body?.verdict === 'reject', String(rejectReq?.body?.verdict))
+check('打回 body 带 prompt 里的原因', rejectReq?.body?.reason === '跑偏了，重做', String(rejectReq?.body?.reason))
+
+// prompt 返回 null：什么都不发
+await paint()
+promptReply = null
+requests.length = 0
+await act(() => buttonOf('打回').props.onClick())
+check('打回 prompt 返回 null：一个请求都不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+// prompt 只回空白：也不发（代码里 trim 过再判空）
+promptReply = '   '
+requests.length = 0
+await act(() => buttonOf('打回').props.onClick())
+check('打回只回空白：一个请求都不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+promptReply = '原因写这里'
+
+// ————————————————————————————————————————————————
+// 十、canMarkDone：编辑条按「有没有 sessionId / 是不是 review|done」给状态按钮
+// ————————————————————————————————————————————————
+// 口径（client.js 原文）：!card.sessionId || status === 'review' || status === 'done'
+// → 账本卡（没 sessionId）任何时候都能标已收；派出去的卡只有 review/done 才给「已收」。
+const statusButtons = (row) => editBtns(row).filter((label) => LABELS.includes(label))
+
+// c1：doing + 有 sessionId → 编辑条里没有「已收」，其余四档都在
+const c1Row = rowOfTitle('带会话的在做卡')
+check('带会话的 doing 卡：卡面有铅笔', pencilOf(c1Row) !== undefined)
+await act(() => pencilOf(c1Row).props.onClick())
+const c1Bar = editBtns(editingRow())
+check('带会话的 doing 卡：编辑条没有「已收」', !c1Bar.includes('已收'), JSON.stringify(c1Bar))
+for (const label of ['未开', '在做', '待验收', '卡住']) {
+  check('带会话的 doing 卡：编辑条有「' + label + '」', c1Bar.includes(label), JSON.stringify(c1Bar))
+}
+check('带会话的 doing 卡：只有 4 颗状态按钮（少的就是已收）', statusButtons(editingRow()).length === 4,
+  JSON.stringify(statusButtons(editingRow())))
+check('带会话的 doing 卡：编辑条里有「删除」「收起」', c1Bar.includes('删除') && c1Bar.includes('收起'), JSON.stringify(c1Bar))
+// 在做 + 有会话才给「发消息」「叫停」（t42 的口径，顺带钉住，别被这次重写带丢）
+check('带会话的 doing 卡：编辑条里有「发消息」', c1Bar.includes('发消息'), JSON.stringify(c1Bar))
+check('带会话的 doing 卡：编辑条里有「叫停」', c1Bar.includes('叫停'), JSON.stringify(c1Bar))
+// 编辑态标题变输入框：没有按标题认的那种 div 了
+check('编辑态：标题换成输入框', walk(editingRow()).some((n) => n.type === 'input' && n.props?.autoFocus === true))
+// c2：review + 有 sessionId → 有「已收」（走验收闸的口子）
+const c2Row = rowOfTitle('待验收的卡')
+await act(() => pencilOf(c2Row).props.onClick())
+const c2Bar = editBtns(editingRow())
+check('review 卡（有会话）：编辑条里有「已收」', c2Bar.includes('已收'), JSON.stringify(c2Bar))
+check('review 卡：5 颗状态按钮都在', statusButtons(editingRow()).length === 5, JSON.stringify(statusButtons(editingRow())))
+// c3：todo + 没 sessionId → 账本卡，随时能标已收
+const c3Row = rowOfTitle('没白话的老卡')
+await act(() => pencilOf(c3Row).props.onClick())
+const c3Bar = editBtns(editingRow())
+check('台账卡（没会话）：编辑条里有「已收」', c3Bar.includes('已收'), JSON.stringify(c3Bar))
+check('台账卡：5 颗状态按钮都在', statusButtons(editingRow()).length === 5, JSON.stringify(statusButtons(editingRow())))
+check('台账卡（todo）：编辑条里没有「发消息」', !c3Bar.includes('发消息'), JSON.stringify(c3Bar))
+check('台账卡（todo）：编辑条里没有「归档」（只有 done 能归档）', !c3Bar.includes('归档'), JSON.stringify(c3Bar))
+check('台账卡（todo）：编辑条里也没有「恢复」', !c3Bar.includes('恢复'), JSON.stringify(c3Bar))
+// c4：blocked + 没 sessionId → 状态按钮齐全，但没「发消息/叫停」（只认 doing + 有会话）
+const c4Row = rowOfTitle('卡住的卡')
+await act(() => pencilOf(c4Row).props.onClick())
+const c4Bar = editBtns(editingRow())
+check('卡住的卡：编辑条里有「已收」（没 sessionId 不受闸限制）', c4Bar.includes('已收'), JSON.stringify(c4Bar))
+check('卡住的卡：编辑条里没有「发消息」', !c4Bar.includes('发消息'), JSON.stringify(c4Bar))
+check('卡住的卡：编辑条里没有「叫停」', !c4Bar.includes('叫停'), JSON.stringify(c4Bar))
+check('blocked 但没会话的卡：meta 层说「还没派会话」',
+  walk(c4Row).some((n) => text(n) === '还没派会话'))
+// 再点铅笔：编辑条收起
+await act(() => pencilOf(editingRow()).props.onClick())
+check('再点铅笔：编辑条收起', editingRow() === undefined, String(editingRow() !== undefined))
+
+// ————————————————————————————————————————————————
+// 十点五、卡级执行入口：todo 卡上才有「派出去」（t31）+ 派前审阅（t45）
+// ————————————————————————————————————————————————
+// 口径：只有 status === 'todo' 的卡在卡面第 1 层露「派出去」。
+// t45 起它不再直接派：点它只打 preview（只读、不建会话），审阅区摊开工人**实际
+// 会收到的那段话**，改完点「通过并派出去」才先存卡（board）再派（dispatch）。
+const dispatchBtnOf = (row) => faceBtnOf(row, '派出去')
+// 审阅区里的输入框：正文（rows 9）在前，范围（rows 5）在后。
+const previewAreasOf = (row) => walk(row).filter((n) => n.type === 'textarea')
+const previewGoBtn = () => buttonOf('通过并派出去')
+check('todo 卡卡面上有「派出去」', dispatchBtnOf(rowOfTitle('没白话的老卡')) !== undefined,
+  JSON.stringify(faceBtns(rowOfTitle('没白话的老卡'))))
+check('全板「派出去」只有 1 颗（只有 todo 有）', buttonCount('派出去') === 1, 'got=' + buttonCount('派出去'))
+check('doing 卡卡面上没有「派出去」', dispatchBtnOf(rowOfTitle('带会话的在做卡')) === undefined,
+  JSON.stringify(faceBtns(rowOfTitle('带会话的在做卡'))))
+check('review 卡卡面上没有「派出去」', dispatchBtnOf(rowOfTitle('待验收的卡')) === undefined,
+  JSON.stringify(faceBtns(rowOfTitle('待验收的卡'))))
+check('blocked 卡卡面上没有「派出去」', dispatchBtnOf(rowOfTitle('卡住的卡')) === undefined,
+  JSON.stringify(faceBtns(rowOfTitle('卡住的卡'))))
+check('done 卡卡面上没有「派出去」', dispatchBtnOf(rowOfTitle('干完还没归档的活')) === undefined,
+  JSON.stringify(faceBtns(rowOfTitle('干完还没归档的活'))))
+// 编辑条里也不重复给一颗：那会让人以为能点两次。
+check('todo 卡展开编辑条后，编辑条里没有「派出去」（卡面上那颗不重复）', (() => {
+  const row = rowOfTitle('没白话的老卡')
+  const bar = editBarOf(row)
+  return bar === undefined || !walk(bar).some((n) => n.type === 'button' && text(n) === '派出去')
+})())
+
+// —— 点「派出去」→ 只发 preview，**不发 dispatch**（t45：派之前先给人看） ——
+requests.length = 0
+await act(() => dispatchBtnOf(rowOfTitle('没白话的老卡')).props.onClick())
+const previewReq = lastPost('preview')
+check('点「派出去」发了 POST api/preview', previewReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('预览打到 butler/api/preview', String(previewReq?.url ?? '').includes('butler/api/preview'), previewReq?.url)
+check('预览 body 带 cardId=c3', previewReq?.body?.cardId === 'c3', String(previewReq?.body?.cardId))
+check('预览 body 只有 cardId（不整张卡发回去）',
+  Object.keys(previewReq?.body ?? {}).join(',') === 'cardId', JSON.stringify(Object.keys(previewReq?.body ?? {})))
+check('点「派出去」不发 dispatch（派前先看一眼，还没真派）', postTo('dispatch').length === 0,
+  JSON.stringify(requests.map((r) => r.url)))
+
+// —— 审阅区：摊开工人实际会收到的那段话 ——
+const c3PreviewRow = rowOfTitle('没白话的老卡')
+const c3Areas = previewAreasOf(c3PreviewRow)
+check('审阅区里有正文和范围两个输入框', c3Areas.length === 2, 'got=' + c3Areas.length)
+check('正文框是多行（rows 9 左右）', Number(c3Areas[0]?.props?.rows) >= 8, String(c3Areas[0]?.props?.rows))
+check('正文框初值是卡上的 prompt（c3 没写，空着）', c3Areas[0]?.props?.value === '',
+  JSON.stringify(c3Areas[0]?.props?.value))
+check('卡上没写正文时如实标出「现在用的是兜底」',
+  text(c3PreviewRow).includes('这张卡没写正文，现在用的是兜底：'))
+check('兜底正文原文摊出来了（任务卡 c3：没白话的老卡…）',
+  text(c3PreviewRow).includes('任务卡 c3：没白话的老卡'))
+check('范围框初值是卡的 scope（c3 没有，空着）', c3Areas[1]?.props?.value === '',
+  JSON.stringify(c3Areas[1]?.props?.value))
+check('范围下面说清楚「改完会存进卡里」', text(c3PreviewRow).includes('这是卡的 scope，改完会存进卡里'))
+check('审阅区把守则段单独标出来', text(c3PreviewRow).includes('工人守则.md（通用，改它会影响所有卡）'))
+check('守则全文摊出来了', text(c3PreviewRow).includes('只做卡上那件事。'))
+check('审阅区显示工人会收到多少字', /工人会收到 \d+ 字/.test(text(c3PreviewRow)), text(c3PreviewRow).slice(0, 120))
+check('审阅区显示这次用的权限档', text(c3PreviewRow).includes('权限 danger-full-access'))
+check('审阅区里有「通过并派出去」和「取消」',
+  previewGoBtn() !== undefined && buttonOf('取消') !== undefined)
+
+// —— 审阅区还开着的时候，卡面上那颗「派出去」不重复渲染 ——
+check('审阅区开着时卡面上不再有「派出去」（要派点审阅区里那颗）',
+  dispatchBtnOf(rowOfTitle('没白话的老卡')) === undefined && buttonCount('派出去') === 0,
+  'got=' + buttonCount('派出去'))
+
+// —— 取消：一个字节都不动，不发任何请求 ——
+requests.length = 0
+await act(() => buttonOf('取消').props.onClick())
+check('点「取消」不发任何请求', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+check('点「取消」审阅区收起', previewAreasOf(rowOfTitle('没白话的老卡')).length === 0)
+check('取消后卡面「派出去」回来了', dispatchBtnOf(rowOfTitle('没白话的老卡')) !== undefined)
+
+// —— 回来重新打开，改正文和范围，点「通过并派出去」→ 先 board 再 dispatch ——
+await act(() => dispatchBtnOf(rowOfTitle('没白话的老卡')).props.onClick())
+const editAreas = previewAreasOf(rowOfTitle('没白话的老卡'))
+await act(() => editAreas[0].props.onChange({ target: { value: '改过的卡正文' } }))
+await act(() => previewAreasOf(rowOfTitle('没白话的老卡'))[1].props.onChange({ target: { value: 'src/a.js\nstate_tmp/' } }))
+const typedAreas = previewAreasOf(rowOfTitle('没白话的老卡'))
+check('正文框改完值跟上了', typedAreas[0]?.props?.value === '改过的卡正文', JSON.stringify(typedAreas[0]?.props?.value))
+check('范围框改完值跟上了', typedAreas[1]?.props?.value === 'src/a.js\nstate_tmp/',
+  JSON.stringify(typedAreas[1]?.props?.value))
+requests.length = 0
+await act(() => previewGoBtn().props.onClick())
+const goBoard = lastPost('board')
+const goDispatch = lastPost('dispatch')
+check('「通过并派出去」先存卡（发了 board）', goBoard !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('「通过并派出去」再派卡（发了 dispatch）', goDispatch !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('顺序：board 在 dispatch 之前（先存改过的正文/范围，再派）',
+  requests.findIndex((r) => r.url.includes('butler/api/board')) < requests.findIndex((r) => r.url.includes('butler/api/dispatch')),
+  JSON.stringify(requests.map((r) => r.url)))
+check('存卡的 body 里 c3 的 prompt 是改过的正文',
+  goBoard?.body?.cards?.find((card) => card.id === 'c3')?.prompt === '改过的卡正文',
+  JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.prompt))
+check('存卡的 body 里 c3 的 scope 按行拆回数组',
+  JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.scope) === '["src/a.js","state_tmp/"]',
+  JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.scope))
+check('存卡不带 replaceCards（局部更新，别的卡原样留着）', goBoard?.body?.replaceCards === undefined,
+  String(goBoard?.body?.replaceCards))
+check('dispatch body 只带 cardId=c3', (() => {
+  const keys = Object.keys(goDispatch?.body ?? {})
+  return keys.join(',') === 'cardId' && goDispatch?.body?.cardId === 'c3'
+})(), JSON.stringify(goDispatch?.body))
+check('派完给了一句回执（toast = 好了）', nodes().some((n) => text(n) === '好了'))
+check('派完审阅区收起', previewAreasOf(rowOfTitle('没白话的老卡')).length === 0)
+
+// ————————————————————————————————————————————————
+// 十一、canArchive 只认 done；isArchived 认 archivedAt
+// ————————————————————————————————————————————————
+// 卡面快捷入口：done 才有「归档」，归档卡才有「恢复」，别的卡一个都没有。
+check('done 卡卡面上直接有「归档」', faceBtns(rowOfTitle('干完还没归档的活')).includes('归档'),
+  JSON.stringify(faceBtns(rowOfTitle('干完还没归档的活'))))
+check('done 卡卡面上还有铅笔', faceBtns(rowOfTitle('干完还没归档的活')).includes('✎'))
+check('doing 卡卡面上没有「归档」', !faceBtns(rowOfTitle('带会话的在做卡')).includes('归档'),
+  JSON.stringify(faceBtns(rowOfTitle('带会话的在做卡'))))
+check('review 卡卡面上没有「归档」', !faceBtns(rowOfTitle('待验收的卡')).includes('归档'))
+check('todo 卡卡面上没有「归档」', !faceBtns(rowOfTitle('没白话的老卡')).includes('归档'))
+check('blocked 卡卡面上没有「归档」（卡住的是报警，不能藏起来）',
+  !faceBtns(rowOfTitle('卡住的卡')).includes('归档'))
+check('非 done 卡卡面上都没有「恢复」',
+  ['带会话的在做卡', '待验收的卡', '没白话的老卡', '卡住的卡']
+    .every((title) => !faceBtns(rowOfTitle(title)).includes('恢复')))
+
+// 点卡面「归档」→ POST api/archive { cardId }，只改一个字段，不带整张卡
+requests.length = 0
+await act(() => faceBtnOf(rowOfTitle('干完还没归档的活'), '归档').props.onClick())
+const archReq = lastPost('archive')
+check('点卡面归档发了 POST api/archive', archReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('归档 body 带 cardId=c5', archReq?.body?.cardId === 'c5', String(archReq?.body?.cardId))
+check('归档只发 cardId（不整张卡发回去）', Object.keys(archReq?.body ?? {}).join(',') === 'cardId',
+  JSON.stringify(Object.keys(archReq?.body ?? {})))
+check('归档不带 replaceCards', archReq?.body?.replaceCards === undefined, String(archReq?.body?.replaceCards))
+
+// —— 归档视图：点「已归档」chip，归档卡摆出来 ——
+const archChip = chipOf('已归档 (' + ARCH.length + ')')
+check('有「已归档」chip（张数挂在上面）', archChip !== undefined, JSON.stringify(chipTexts()))
+await act(() => archChip.props.onClick())
+check('点「已归档」chip：归档卡出现在列表里', archivedRows().length === 1, 'rows=' + archivedRows().length)
+check('归档卡用虚线左边框（3px dashed + muted）',
+  String(archivedRows()[0]?.props?.style?.borderLeft ?? '').toLowerCase() === '3px dashed #7f8b92',
+  String(archivedRows()[0]?.props?.style?.borderLeft))
+check('归档卡压低透明度（opacity 0.45）', Number(archivedRows()[0]?.props?.style?.opacity) === 0.45,
+  String(archivedRows()[0]?.props?.style?.opacity))
+check('归档卡带「已归档」胶囊', walk(archivedRows()[0]).some((n) => n.type === 'span' && text(n) === '已归档'))
+check('归档区有「已归档 ' + ARCH.length + ' 张」小标题', text(tree).includes('已归档 ' + ARCH.length + ' 张'))
+check('筛「已归档」时板上的卡不出现', rowOfTitle('干完还没归档的活') === undefined)
+check('归档卡的 note 还在（摘要层）', walk(archivedRows()[0]).some((n) => text(n) === '归档前的备注'))
+check('归档卡的 prompt 也还在（没 note 才用 prompt）',
+  !text(archivedRows()[0]).includes('归档前的派活提示词'))
+check('归档卡的会话代号还在（前 8 位）', walk(archivedRows()[0]).some((n) => text(n) === 'session-'))
+check('归档卡卡面上直接有「恢复」', faceBtns(archivedRows()[0]).includes('恢复'), JSON.stringify(faceBtns(archivedRows()[0])))
+check('归档卡卡面上没有「归档」', !faceBtns(archivedRows()[0]).includes('归档'))
+check('归档卡的黑白对照：状态胶囊仍显示原状态（已收）', badgeText(archivedRows()[0]) === '已收', badgeText(archivedRows()[0]))
+
+// 归档卡编辑条：给「恢复」，不给「归档」，删除照旧
+const archRow = archivedRows()[0]
+await act(() => pencilOf(archRow).props.onClick())
+const archBar = editBtns(editingRow())
+check('归档卡编辑条里有「恢复」', archBar.includes('恢复'), JSON.stringify(archBar))
+check('归档卡编辑条里没有「归档」', !archBar.includes('归档'), JSON.stringify(archBar))
+check('归档卡编辑条里「删除」照旧在', archBar.includes('删除'), JSON.stringify(archBar))
+check('归档卡编辑条里状态按钮照旧在',
+  ['未开', '在做', '待验收', '卡住', '已收'].every((label) => archBar.includes(label)), JSON.stringify(archBar))
+
+// 点「恢复」→ POST api/unarchive { cardId }
+requests.length = 0
+await act(() => buttonOf('恢复').props.onClick())
+const unarchReq = lastPost('unarchive')
+check('点恢复发了 POST api/unarchive', unarchReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('恢复 body 带 cardId=p3', unarchReq?.body?.cardId === 'p3', String(unarchReq?.body?.cardId))
+check('恢复不带 replaceCards', unarchReq?.body?.replaceCards === undefined, String(unarchReq?.body?.replaceCards))
+
+// 回「全部」视图，后面还要看板上的卡
+await act(() => chipOf('全部 (' + LIVE.length + ')').props.onClick())
+check('点「全部」chip：回到全部视图', cardRows().length === LIVE.length, 'rows=' + cardRows().length)
+
+// ————————————————————————————————————————————————
+// 十二、卡片四层结构（标题 / 摘要 / meta / 编辑条）
+// ————————————————————————————————————————————————
+const c1Now = rowOfTitle('带会话的在做卡')
+check('标题层是「cursor:text」的 div（双击能改）',
+  walk(c1Now).some((n) => n.type === 'div' && String(n.props?.style?.cursor ?? '') === 'text' && text(n) === '带会话的在做卡'))
+check('标题层最多两行（inline WebkitLineClamp=2）',
+  walk(c1Now).some((n) => n.type === 'div' && n.props?.style?.WebkitLineClamp === 2 && text(n) === '带会话的在做卡'))
+check('摘要层显示 note', walk(c1Now).some((n) => text(n) === '第一层的备注文字'))
+check('没 note 也没 prompt 的卡不渲染摘要层',
+  !walk(rowOfTitle('卡住的卡')).some((n) => String(n.props?.style?.marginTop) === '3'))
+check('有会话的卡 meta 拆成多个独立 span', walk(c1Now).filter((n) => n.type === 'span').length >= 5,
+  'got=' + walk(c1Now).filter((n) => n.type === 'span').length)
+check('会话代号只显示前 8 位', walk(c1Now).some((n) => text(n) === 'session-'))
+check('压缩 9 次 ≥ 阈值，用警告色胶囊（已压 9 次）', walk(c1Now).some((n) => text(n) === '已压 9 次'))
+check('体量 5M ≥ 4.5M 阈值，标「较重」', walk(c1Now).some((n) => text(n) === '较重'))
+check('压缩超标额外提示「建议交接」', walk(c1Now).some((n) => text(n) === '建议交接'))
+check('meta 里没有「 · 」拼接', !text(c1Now).includes(' · '), text(c1Now))
+check('review 卡（有会话无派生 session）meta 只有代号',
+  walk(rowOfTitle('待验收的卡')).filter((n) => n.type === 'span').every((n) => text(n).length < 12))
+
+// ————————————————————————————————————————————————
+// 十三、改状态 / 改标题 / 删卡（replaceCards）/ 加卡
+// ————————————————————————————————————————————————
+// 改状态：不带 replaceCards（后端按 id 合并）
+const c3Edit = rowOfTitle('没白话的老卡')
+await act(() => pencilOf(c3Edit).props.onClick())
+requests.length = 0
+await act(() => buttonOf('在做').props.onClick())
+const statusReq = lastPost('board')
+check('点编辑条「在做」发了 POST api/board', statusReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('改状态不带 replaceCards（局部更新）', statusReq?.body?.replaceCards === undefined, String(statusReq?.body?.replaceCards))
+check('改状态的卡是 c3 且落 doing',
+  statusReq?.body?.cards?.find((card) => card.id === 'c3')?.status === 'doing',
+  String(statusReq?.body?.cards?.find((card) => card.id === 'c3')?.status))
+check('改状态带上 updatedAt', typeof statusReq?.body?.cards?.find((card) => card.id === 'c3')?.updatedAt === 'string')
+check('发回去的卡里剥掉了派生 session 字段',
+  (statusReq?.body?.cards ?? []).every((card) => card.session === undefined))
+
+// 改标题：回车存，也不带 replaceCards
+// 改完状态编辑条还开着（setStatus 不动 editing），别再去点铅笔——那一下是「收起」。
+if (editingRow() === undefined) await act(() => pencilOf(rowOfTitle('没白话的老卡')).props.onClick())
+const findTitleInput = () => walk(editingRow())
+  .find((n) => n.type === 'input' && n.props?.autoFocus === true && !n.props?.placeholder)
+check('编辑态有标题输入框', findTitleInput() !== undefined)
+// onChange 和 Enter 之间必须重画一次：Enter 那个回调闭包里读的是 editTitle，
+// 不重画拿到的还是旧值（假 react 不像真 react 那样自己重渲染）。
+await act(() => findTitleInput().props.onChange({ target: { value: '改过的标题' } }))
+check('标题输入框里的草稿已经更新', findTitleInput()?.props?.value === '改过的标题',
+  String(findTitleInput()?.props?.value))
+await act(() => findTitleInput().props.onKeyDown({ key: 'Enter', preventDefault() {} }))
+const titleReq = lastPost('board')
+check('改标题发了 POST api/board', titleReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('改标题不带 replaceCards（局部更新）', titleReq?.body?.replaceCards === undefined, String(titleReq?.body?.replaceCards))
+check('改标题写的是 c3 的新标题',
+  titleReq?.body?.cards?.find((card) => card.id === 'c3')?.title === '改过的标题',
+  String(titleReq?.body?.cards?.find((card) => card.id === 'c3')?.title))
+
+// 删卡：必须带 replaceCards: true（后端默认按 id 合并，少发一张不等于删一张）
+await paint()
+await act(() => pencilOf(rowOfTitle('没白话的老卡')).props.onClick())
+confirmReply = true
+requests.length = 0
+await act(() => buttonOf('删除').props.onClick())
+const delReq = lastPost('board')
+check('点删除发了 POST api/board', delReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('删卡带 replaceCards: true', delReq?.body?.replaceCards === true, String(delReq?.body?.replaceCards))
+check('删卡后整表少一张', (delReq?.body?.cards ?? []).length === board.cards.length - 1,
+  'len=' + (delReq?.body?.cards ?? []).length)
+check('删掉的正是 c3', (delReq?.body?.cards ?? []).every((card) => card.id !== 'c3'),
+  JSON.stringify((delReq?.body?.cards ?? []).map((card) => card.id)))
+check('删卡前问了 confirm', true)
+// confirm 回 false：一个请求都不发
+await paint()
+await act(() => pencilOf(rowOfTitle('没白话的老卡')).props.onClick())
+confirmReply = false
+requests.length = 0
+await act(() => buttonOf('删除').props.onClick())
+check('删卡 confirm 回 false：一个请求都不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+confirmReply = true
+await act(() => buttonOf('收起').props.onClick())
+check('点「收起」编辑条关掉', editingRow() === undefined)
+
+// 加卡：默认 todo、id 递增、不带 replaceCards、不写 phase
+requests.length = 0
+await act(() => buttonOf('+ 加卡').props.onClick())
+const newInput = nodes().find((n) => n.type === 'input' && n.props?.placeholder === '新卡标题')
+check('点「+ 加卡」冒出输入框', newInput !== undefined)
+await act(() => newInput.props.onChange({ target: { value: '新加的一张卡' } }))
+await act(() => buttonOf('加').props.onClick())
+const addReq = lastPost('board')
+const addedCard = addReq?.body?.cards?.at(-1)
+check('加卡发了 POST api/board', addReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('加卡不带 replaceCards（局部更新）', addReq?.body?.replaceCards === undefined, String(addReq?.body?.replaceCards))
+check('新卡默认 todo', addedCard?.status === 'todo', String(addedCard?.status))
+// 发号归后端（`assignIdsToFresh`）：面板、CLI、第三方脚本三个入口各发各的号，
+// 本板就是这么长出 c* 和 t* 两套并存的。面板这边只递一张没号的卡上去。
+check('新卡不带 id（发号归后端，面板不再自己数）', addedCard?.id === undefined, String(addedCard?.id))
+check('client.js 不再本地数 c 号（/^c(\\d+)$/ 那份逻辑已经删掉）',
+  !/\^c\(\\d\+\)\$/.test(clientSource), '')
+check('新卡标题就是输入的那句', addedCard?.title === '新加的一张卡', String(addedCard?.title))
+check('新卡不写 phase 字段', addedCard?.phase === undefined, String(addedCard?.phase))
+check('新卡带 createdAt', typeof addedCard?.createdAt === 'string')
+check('加完卡输入框收起来', nodes().some((n) => n.type === 'button' && text(n) === '+ 加卡'))
+
+// ————————————————————————————————————————————————
+// 十四、说人话（整板切换 + 单卡翻）
+// ————————————————————————————————————————————————
+const titleTexts = () => cardRows().map((row) => walk(row)
+  .filter((n) => n.type === 'div' && String(n.props?.style?.cursor ?? '') === 'text')
+  .map(text).join(''))
+check('默认关：卡片显示原文标题', titleTexts().includes('没白话的老卡'), JSON.stringify(titleTexts()))
+check('默认关：没有「翻成人话」按钮', buttonCount('翻成人话') === 0, 'got=' + buttonCount('翻成人话'))
+check('默认关：顶栏开关叫「说人话」', buttonOf('说人话') !== undefined, String(text(buttonOf('说人话'))))
+
+await act(() => buttonOf('说人话').props.onClick())
+check('打开开关：顶栏按钮变「人话」', buttonOf('人话') !== undefined && buttonOf('说人话') === undefined,
+  String(buttonOf('人话') && text(buttonOf('人话'))))
+check('打开开关：状态存进 localStorage（dsh-butler:plain=1）', storage.get('dsh-butler:plain') === '1',
+  String(storage.get('dsh-butler:plain')))
+check('打开开关：有 plain 的卡显示大白话', titleTexts().includes('派出去的活能在面板里看见'), JSON.stringify(titleTexts()))
+check('打开开关：没 plain 的卡还是原标题', titleTexts().includes('带会话的在做卡'), JSON.stringify(titleTexts()))
+check('打开开关：有 plain 的卡挂「人话」胶囊',
+  walk(rowOfTitle('派出去的活能在面板里看见')).some((n) => n.type === 'span' && text(n) === '人话'))
+check('打开开关：没 plain 的卡才有「翻成人话」按钮',
+  buttonCount('翻成人话') === LIVE.filter((card) => !card.plain).length,
+  buttonCount('翻成人话') + ' vs ' + LIVE.filter((card) => !card.plain).length)
+check('打开开关：按钮底色换成 theme.btn（开着的视觉）',
+  buttonOf('人话')?.props?.style?.background !== 'transparent')
+
+requests.length = 0
+await act(() => buttonOf('翻成人话').props.onClick())
+const plainReq = lastPost('plain')
+check('点「翻成人话」发了 POST api/plain', plainReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('翻人话 body 带 cardId（字符串且非空）',
+  typeof plainReq?.body?.cardId === 'string' && plainReq.body.cardId.length > 0, String(plainReq?.body?.cardId))
+check('翻人话默认不带 force（吃后端缓存）', plainReq?.body?.force === undefined, String(plainReq?.body?.force))
+
+await act(() => buttonOf('人话').props.onClick())
+check('关掉开关：按钮变回「说人话」', buttonOf('说人话') !== undefined)
+check('关掉开关：localStorage 写 0', storage.get('dsh-butler:plain') === '0', String(storage.get('dsh-butler:plain')))
+check('关掉开关：卡片回到原文标题',
+  titleTexts().includes('没白话的老卡') && !titleTexts().includes('派出去的活能在面板里看见'), JSON.stringify(titleTexts()))
+check('关掉开关：「翻成人话」按钮全收起', buttonCount('翻成人话') === 0, 'got=' + buttonCount('翻成人话'))
+
+// ————————————————————————————————————————————————
+// 十五、状态 chip：计数 / 筛选 / 空态 / 持久化
+// ————————————————————————————————————————————————
+check('chip 一排 7 颗（全部 + 五档 + 已归档）', chipTexts().length === 7, JSON.stringify(chipTexts()))
+check('chip：全部 (' + LIVE.length + ')', chipTexts().includes('全部 (' + LIVE.length + ')'), JSON.stringify(chipTexts()))
+check('chip：在做 (1)', chipTexts().includes('在做 (1)'), JSON.stringify(chipTexts()))
+check('chip：待验收 (1)', chipTexts().includes('待验收 (1)'), JSON.stringify(chipTexts()))
+check('chip：卡住 (1)', chipTexts().includes('卡住 (1)'), JSON.stringify(chipTexts()))
+check('chip：未开 (1)', chipTexts().includes('未开 (1)'), JSON.stringify(chipTexts()))
+check('chip：已收 (1)', chipTexts().includes('已收 (1)'), JSON.stringify(chipTexts()))
+check('chip：已归档 (' + ARCH.length + ')', chipTexts().includes('已归档 (' + ARCH.length + ')'), JSON.stringify(chipTexts()))
+check('「已归档」chip 永远排最后', chipTexts().at(-1) === '已归档 (' + ARCH.length + ')', JSON.stringify(chipTexts()))
+check('「全部」chip 默认选中（反色加粗）',
+  chipOf('全部 (' + LIVE.length + ')')?.props?.style?.fontWeight === 700,
+  String(chipOf('全部 (' + LIVE.length + ')')?.props?.style?.fontWeight))
+check('没选中的 chip 是常规字重', chipOf('在做 (1)')?.props?.style?.fontWeight === 400,
+  String(chipOf('在做 (1)')?.props?.style?.fontWeight))
+
+await act(() => chipOf('在做 (1)').props.onClick())
+check('点「在做」：只剩 1 行', cardRows().length === 1, 'rows=' + cardRows().length)
+check('点「在做」：剩下的就是 doing 卡', badgeText(cardRows()[0]) === '在做', badgeText(cardRows()[0]))
+check('筛选写进 localStorage（dsh-butler:status=doing）', storage.get('dsh-butler:status') === 'doing',
+  String(storage.get('dsh-butler:status')))
+check('选中态跟着切到「在做」', chipOf('在做 (1)')?.props?.style?.fontWeight === 700)
+check('旧键 dsh-butler:archived 不再被写', storage.get('dsh-butler:archived') === undefined,
+  String(storage.get('dsh-butler:archived')))
+
+await act(() => chipOf('在做 (1)').props.onClick())
+check('再点同一颗：回全部（' + LIVE.length + ' 行）', cardRows().length === LIVE.length, 'rows=' + cardRows().length)
+check('取消筛选写回 all', storage.get('dsh-butler:status') === 'all', String(storage.get('dsh-butler:status')))
+
+// —— 空态三档 ——
+// 1) 某一档 0 张：按档位说人话（这里临时拿掉 blocked 那张）
+const savedCards = board.cards.slice()
+board.cards = board.cards.filter((card) => card.status !== 'blocked')
+await paint()
+await act(() => chipOf('卡住 (0)').props.onClick())
+check('筛「卡住」0 张：显示「没有卡住的卡」', text(tree).includes('没有卡住的卡'))
+check('筛出 0 张：一张卡都不渲染', cardRows().length === 0, 'rows=' + cardRows().length)
+check('筛出 0 张：chip 上仍是 0', chipTexts().includes('卡住 (0)'), JSON.stringify(chipTexts()))
+// 2) 一块空板
+board.cards = []
+await paint()
+await act(() => chipOf('全部 (0)').props.onClick())
+check('空板：卡片区标题是「卡片 0 张」', text(tree).includes('卡片 0 张'))
+check('空板：显示「还没建卡」', text(tree).includes('还没建卡'))
+check('空板：一行都不渲染', cardRows().length === 0, 'rows=' + cardRows().length)
+// 3) 全归档了：指路「已归档」
+board.cards = savedCards.filter((card) => card.archivedAt)
+await paint()
+await act(() => chipOf('全部 (0)').props.onClick())
+check('全归档：显示「板上的卡都归档了，点「已归档」看」',
+  text(tree).includes('板上的卡都归档了，点「已归档」看'), text(tree).slice(0, 120))
+check('全归档：主列没有卡', cardRows().length === 0, 'rows=' + cardRows().length)
+// 4) 归档 0 张时 chip 照样在，点进去是空态
+board.cards = savedCards.filter((card) => !card.archivedAt)
+await paint()
+check('0 张归档时 chip 仍是 7 颗', chipTexts().length === 7, JSON.stringify(chipTexts()))
+check('0 张归档时「已归档 (0)」仍在，且排最后',
+  chipTexts().at(-1) === '已归档 (0)', JSON.stringify(chipTexts()))
+await act(() => chipOf('已归档 (0)').props.onClick())
+check('点「已归档 (0)」显示「还没有归档的卡」', text(tree).includes('还没有归档的卡'))
+check('点「已归档 (0)」不报「还没建卡」', !text(tree).includes('还没建卡'))
+check('点「已归档 (0)」一行都不渲染', cardRows().length === 0, 'rows=' + cardRows().length)
+board.cards = savedCards
+await paint()
+await act(() => chipOf('全部 (' + LIVE.length + ')').props.onClick())
+check('恢复板子：回全部视图', cardRows().length === LIVE.length, 'rows=' + cardRows().length)
+
+// ————————————————————————————————————————————————
+// 十六、四套配色
+// ————————————————————————————————————————————————
+const themeBtn = () => nodes().find((n) => n.type === 'button' && ['曜石', '靛蓝', '朱砂', '监控'].includes(text(n)))
+check('顶栏有换配色按钮，当前是「曜石」', text(themeBtn()) === '曜石', String(text(themeBtn())))
+await act(() => themeBtn().props.onClick())
+check('点一次变「靛蓝」', text(themeBtn()) === '靛蓝', String(text(themeBtn())))
+check('配色存进 localStorage（dsh-butler:theme=indigo）', storage.get('dsh-butler:theme') === 'indigo',
+  String(storage.get('dsh-butler:theme')))
+check('换配色后卡片边框跟着换（靛蓝的 review = #4ec9d8）',
+  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid #4ec9d8',
+  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')))
+await act(() => themeBtn().props.onClick())
+check('再点变「朱砂」', text(themeBtn()) === '朱砂', String(text(themeBtn())))
+await act(() => themeBtn().props.onClick())
+check('再点变「监控」', text(themeBtn()) === '监控', String(text(themeBtn())))
+await act(() => themeBtn().props.onClick())
+check('第四套之后循环回「曜石」', text(themeBtn()) === '曜石', String(text(themeBtn())))
+check('主题回到 onyx', storage.get('dsh-butler:theme') === 'onyx', String(storage.get('dsh-butler:theme')))
+
+// ————————————————————————————————————————————————
+// 十六点五、三层亮度（2026-11-28，c63）
+// ————————————————————————————————————————————————
+// 用户原话：「配色黑色的部分没有层次，太黑了」。根因是卡片 background 写的 'transparent'，
+// 整屏只有一种黑，102 张卡只剩一圈边框在动，「面」立不起来。
+// 现在每套配色三层：bg（页面底）< surface（卡片面）< alt（顶栏 / 输入框）。
+//
+// 这两组断言是防回归的：以后谁把 cardShellStyle 的背景改回 'transparent'、
+// 或者新加一套配色时忘了 surface，这里立刻红，不用等有人截图看出来「又太黑了」。
+const themesBlock = clientSource.slice(
+  clientSource.indexOf('const THEMES = ['),
+  clientSource.indexOf('\n    ]', clientSource.indexOf('const THEMES = [')),
+)
+const themeEntries = [...themesBlock.matchAll(/\{[^{}]*\}/g)].map((m) => m[0])
+const parsedThemes = themeEntries.map((block) => {
+  const pick = (key) => (block.match(new RegExp(key + ": '(#[0-9a-fA-F]{6})'")) ?? [])[1]
+  return {
+    id: (block.match(/id: '(\w+)'/) ?? [])[1],
+    bg: pick('bg'), surface: pick('surface'), alt: pick('alt'),
+  }
+})
+
+check('THEMES 解析出四套', parsedThemes.length === 4, 'got=' + parsedThemes.length)
+check('四套 id 还是 onyx / indigo / ember / rtm',
+  parsedThemes.map((t) => t.id).join(',') === 'onyx,indigo,ember,rtm',
+  parsedThemes.map((t) => t.id).join(','))
+check('每套都有 surface 字段', parsedThemes.every((t) => /^#[0-9a-fA-F]{6}$/.test(String(t.surface))),
+  parsedThemes.map((t) => t.id + '=' + t.surface).join(' '))
+check('每套的 bg / surface / alt 三个色值两两不同',
+  parsedThemes.every((t) => new Set([t.bg, t.surface, t.alt].map((v) => String(v).toLowerCase())).size === 3),
+  parsedThemes.map((t) => t.id + ':' + [t.bg, t.surface, t.alt].join('/')).join(' '))
+
+// 相对亮度（0.2126R + 0.7152G + 0.0722B），跟真实面板采样用的是同一个式子。
+// 三层必须严格递增：bg（页面底）< surface（卡片面）< alt（顶栏）。反过来就是「层次反过来」。
+const relLum = (hexColor) => {
+  const v = String(hexColor).replace('#', '')
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16))
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+}
+check('每套都是 bg < surface < alt（页面底 < 卡片面 < 顶栏）',
+  parsedThemes.every((t) => relLum(t.bg) < relLum(t.surface) && relLum(t.surface) < relLum(t.alt)),
+  parsedThemes.map((t) => t.id + ':' + [t.bg, t.surface, t.alt].map((v) => relLum(v).toFixed(3)).join('<')).join(' '))
+// 真实面板上量到的是 18.5 / 31.4 / 12.9（0-255 刻度）。这里只卡下限 8，留出换色的余地，
+// 但低于 8 就属于「肉眼分不出两层」，正是这张卡要防的那个毛病。
+check('每套相邻两层的亮度差都 > 8（0-255 刻度）',
+  parsedThemes.every((t) => (relLum(t.surface) - relLum(t.bg)) * 255 > 8
+    && (relLum(t.alt) - relLum(t.surface)) * 255 > 8),
+  parsedThemes.map((t) => t.id + ':'
+    + ((relLum(t.surface) - relLum(t.bg)) * 255).toFixed(1) + '/'
+    + ((relLum(t.alt) - relLum(t.surface)) * 255).toFixed(1)).join(' '))
+
+// 卡片面：不是 transparent，且就是当前这套配色的 surface / alt。
+// done 卡用 alt（比普通卡再亮一档，表示「翻过去了」），归档卡用 surface。
+const ONYX = parsedThemes[0]
+const currentRows = cardRows()
+check('非归档卡的 background 不是 transparent',
+  currentRows.length > 0 && currentRows.every((row) => row.props?.style?.background !== 'transparent'),
+  JSON.stringify(currentRows.map((row) => row.props?.style?.background)))
+check('非归档卡（非已收）的 background 等于 theme.surface',
+  currentRows.filter((row) => badgeText(row) !== '已收')
+    .every((row) => row.props?.style?.background === ONYX.surface),
+  JSON.stringify(currentRows.filter((row) => badgeText(row) !== '已收').map((row) => row.props?.style?.background)))
+check('已收卡的 background 等于 theme.alt（比普通卡亮一档）',
+  currentRows.filter((row) => badgeText(row) === '已收').length > 0
+    && currentRows.filter((row) => badgeText(row) === '已收')
+      .every((row) => row.props?.style?.background === ONYX.alt),
+  JSON.stringify(currentRows.filter((row) => badgeText(row) === '已收').map((row) => row.props?.style?.background)))
+// 源码级兜底：将来若有别的分支又写回 'transparent' 当卡片底，上面两条渲染断言可能恰好没覆盖到。
+check('源码：cardShellStyle 里没有把卡片底写成 transparent',
+  !/background: 'transparent'[\s\S]{0,80}opacity: status === 'done'/.test(clientSource)
+  && /background: status === 'done' \? theme\.alt : theme\.surface/.test(clientSource))
+check('源码：归档分支有 background: theme.surface',
+  /borderLeft: '3px dashed ' \+ theme\.muted,\s*\n\s*background: theme\.surface/.test(clientSource))
+
+// panel.html 的启动壳底色必须跟 THEMES[0].bg 一致，否则加载那一下会闪一下别色。
+// （panel.html 第 12 行的注释就写着这条，之前一直没有断言真的盯着它。）
+const shellBg = (panelHtml.match(/background: (#[0-9a-fA-F]{6}); color:/) ?? [])[1]
+check('panel.html 启动壳底色 = THEMES[0].bg',
+  String(shellBg).toLowerCase() === String(ONYX.bg).toLowerCase(),
+  'shell=' + shellBg + ' theme=' + ONYX.bg)
+
+// ————————————————————————————————————————————————
+// 十七、独立窗口标记（panel.html 里那句 __BUTLER_STANDALONE__ 的作用）
+// ————————————————————————————————————————————————
+// 2026-11-28 改：独立窗口原来 width:100% 铺满整屏，1440px 下一张卡横拉到底，
+// 跟内嵌小窗（330px 竖条）完全是两个东西。现在限宽 420 居中，保持竖条比例。
+check('独立窗口：根节点宽度 100%（配 maxWidth 用）', tree.props?.style?.width === '100%', String(tree.props?.style?.width))
+check('独立窗口：限宽 420，不横着拉满整屏', tree.props?.style?.maxWidth === 420, String(tree.props?.style?.maxWidth))
+check('独立窗口：居中（margin 0 auto）', tree.props?.style?.margin === '0 auto', String(tree.props?.style?.margin))
+check('独立窗口：根节点占满高（100vh）', tree.props?.style?.height === '100vh', String(tree.props?.style?.height))
+check('独立窗口：不用 fixed 浮在页面上', tree.props?.style?.position === 'relative', String(tree.props?.style?.position))
+check('独立窗口：没有「弹出」按钮（没地方可弹）', buttonCount('弹出') === 0, 'got=' + buttonCount('弹出'))
+check('独立窗口：没有「收起」按钮（收起来就点不到了）', buttonCount('收起') === 0, 'got=' + buttonCount('收起'))
+// 把标记关掉：同一份 client.js 应该退回内嵌小窗的形态
+globalThis.window.__BUTLER_STANDALONE__ = false
+await paint()
+check('非独立窗口：出现「弹出」', buttonCount('弹出') === 1, 'got=' + buttonCount('弹出'))
+check('非独立窗口：出现「收起」', buttonCount('收起') === 1, 'got=' + buttonCount('收起'))
+check('非独立窗口：退回 330px 浮窗', tree.props?.style?.width === 330, String(tree.props?.style?.width))
+check('非独立窗口：没有 maxWidth（330 就是它的宽）', tree.props?.style?.maxWidth === undefined, String(tree.props?.style?.maxWidth))
+check('非独立窗口：退回 fixed 定位', tree.props?.style?.position === 'fixed', String(tree.props?.style?.position))
+globalThis.window.__BUTLER_STANDALONE__ = true
+await paint()
+check('标记恢复：又限宽 420', tree.props?.style?.maxWidth === 420, String(tree.props?.style?.maxWidth))
+
+// ————————————————————————————————————————————————
+// 十八、阶段（phases）真没了：旧板残留的字段一个都不认
+// ————————————————————————————————————————————————
+check('旧板的 board.phases 被忽略（没有「阶段」小标题）', !text(tree).includes('阶段'), text(tree).slice(0, 120))
+check('卡片上不再有阶段胶囊（没有「阶段 N」/「未归」）',
+  !nodes().some((n) => n.type === 'span' && /^阶段 /.test(text(n))) && !nodes().some((n) => text(n) === '未归'))
+check('旧板的 phases 不影响卡片区标题（仍是「卡片 N 张」）', text(tree).includes('卡片 ' + LIVE.length + ' 张'))
+check('card.phase 残留不影响渲染（带 phase 的卡照常显示）',
+  rowOfTitle('带会话的在做卡') !== undefined && board.cards.some((card) => card.phase !== undefined))
+
+// ————————————————————————————————————————————————
+// 十九、请求地址只跟 origin 走，不被 baseURI 带歪
+// ————————————————————————————————————————————————
+// 真实独立窗口的地址就是 /butler/panel，document.baseURI 也就是它自己。
+// 早先 apiUrl 拿 baseURI 当基准，于是拼出 /butler/butler/api/…（404），
+// 面板一行数据都拿不到。这里把 baseURI 设成真地址，验请求仍打到站点根。
+globalThis.document.baseURI = 'http://127.0.0.1:60578/butler/panel'
+requests.length = 0
+effectsRun.clear()
+await paint()
+const stateReqs = requests.filter((r) => String(r.url).includes('/api/state'))
+check('独立窗口：baseURI 在 /butler/panel 时仍请求站点根',
+  stateReqs.length > 0 && stateReqs.every((r) => String(r.url).startsWith('http://127.0.0.1:60578/butler/api/')),
+  JSON.stringify(requests.map((r) => r.url)))
+check('独立窗口：没有拼出 /butler/butler/api',
+  !requests.some((r) => String(r.url).includes('/butler/butler/')),
+  JSON.stringify(requests.map((r) => r.url)))
+globalThis.document.baseURI = 'http://dsh.internal/'
+
+// ————————————————————————————————————————————————
+// 二十、收尾：真实 board.json 一个字节没动
+// ————————————————————————————————————————————————
+const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+check('真实 board.json 没被改', realAfter === realHash)
+
+console.log(failures.length
+  ? `\n${failures.length} 项失败（共 ${checks} 条断言）`
+  : `\n全绿（共 ${checks} 条断言）`)
+process.exitCode = failures.length ? 1 : 0

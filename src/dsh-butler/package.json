@@ -1,0 +1,58 @@
+{
+  "name": "dsh-butler",
+  "version": "0.1.0",
+  "description": "DSH 管家小窗：读 board.json，显示项目主线 / 卡片 / 会话体量，可隐藏",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "connection"
+      ],
+      "platform": "web"
+    }
+  },
+  "license": "MIT",
+  "files": [
+    "index.js",
+    "client.js",
+    "panel.html",
+    "board-lock.js",
+    "data-dir.js",
+    "audit-log.js",
+    "cordis.patch.yml",
+    "vendor/",
+    "管家开机词.md",
+    "工人守则.md",
+    "butler-cli.mjs"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://example.invalid/dsh-butler.git"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "butler",
+    "board",
+    "kanban",
+    "task-board",
+    "agent",
+    "session"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "butler": "./butler-cli.mjs"
+  }
+}

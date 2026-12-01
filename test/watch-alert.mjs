@@ -1,0 +1,356 @@
+// 盯卡提醒（t25）+ 并发上限的离线测试：临时目录造 board + 造会话日志，
+// 绝不碰真实 board.json / 真实 ~/.dsh。
+//
+// 盯卡提醒验的是「异常不在角标里躺着，要推给管家」这条：
+//   1. 越界 → 往管家会话推一条，内容点明是哪张卡、碰了什么
+//   2. 正常（level=ok）→ 一条都不推（只报异常，不报平安）
+//   3. 同一张卡 30 分钟内只推一次（节流），第二次 settle 不再推
+//   4. 没有管家 → 不推，但要说清为什么
+//   5. 没有 sessionController → 不推，也不许崩
+// 外加（t60）：刚派出去的卡连读不产生 alert，派出满 15 分钟才报空转。
+// 并发上限验的是「一次别派太多」：
+//   6. 已经派满 3 张 → 第 4 张被拒，错误里点出是哪几张
+//   7. 重新派一张正在做的卡不算自己占名额
+//   8. maxConcurrentDoing = 0 → 不限
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import zlib from 'node:zlib'
+import { apply, encodeCwd } from '../src/dsh-butler/index.js'
+
+globalThis.setInterval = () => 0
+globalThis.clearInterval = () => {}
+
+const failures = []
+let checks = 0
+const check = (label, ok, extra = '') => {
+  checks += 1
+  console.log((ok ? 'PASS  ' : 'FAIL  ') + label + (extra ? '  ' + extra : ''))
+  if (!ok) failures.push(label)
+}
+
+const REAL_BOARD = new URL('../board.json', import.meta.url)
+const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+
+const WS = 'C:\\fake\\butler-alert-ws'
+const IN_SCOPE = ['src/dsh-butler/index.js', 'test/watch.mjs']
+const BUTLER = 'session-butler001'
+
+/** 造一条会话日志：多帧 zstd 拼接（跟真日志一个形状）。 */
+function makeLog(records, { frames = 4 } = {}) {
+  const lines = records.map((record) => JSON.stringify(record))
+  const chunks = []
+  const per = Math.max(1, Math.ceil(lines.length / frames))
+  for (let i = 0; i < lines.length; i += per) {
+    const slice = lines.slice(i, i + per).join('\n') + '\n'
+    chunks.push(zlib.zstdCompressSync(Buffer.from(slice, 'utf8')))
+  }
+  return Buffer.concat(chunks)
+}
+
+/** 造一套假 home + sessions + board。butler 传 null 就是「这个工区还没管家」。 */
+function makeSandbox(cards, { log = null, butler = BUTLER, sessionId = 'session-watch1' } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'butler-alert-'))
+  const home = join(root, 'dsh')
+  const sessionsRoot = join(home, 'sessions')
+  const boardPath = join(root, 'board.json')
+  const sessionDir = join(sessionsRoot, encodeCwd(WS), sessionId)
+  mkdirSync(sessionDir, { recursive: true })
+  mkdirSync(join(home, 'storages'), { recursive: true })
+  writeFileSync(join(home, 'storages', 'workspace.json'), JSON.stringify({ unit: 'v1', global: {}, tables: {} }), 'utf8')
+  const logFile = join(sessionDir, 'session.v4.jsonl.zstd')
+  if (log) writeFileSync(logFile, makeLog(log))
+  const board = { project: '盯卡提醒测试', cards }
+  if (butler) board.butler = { sessionId: butler, claimedAt: '2026-01-01T00:00:00.000Z' }
+  writeFileSync(boardPath, JSON.stringify(board, null, 2) + '\n', 'utf8')
+  return { root, home, sessionsRoot, boardPath, logFile, cleanup: () => rmSync(root, { recursive: true, force: true }) }
+}
+
+/**
+ * 起一次宿主。withController=false 用来验「宿主没提供 sessionController」那一支。
+ * DSH_HOME 整段有效到 restore()：settleCandidateBoardPaths 会读它找别的板。
+ */
+function makeHost(sandbox, { withController = true, extraConfig = {} } = {}) {
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = sandbox.home
+  const routes = []
+  const prompts = []
+  const creates = []
+  const renames = []
+  const base = {
+    connection: { requestRejection: () => undefined },
+    effect: (fn) => {
+      const dispose = fn()
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    webServer: { register: (route) => { routes.push(route); return { dispose() {} } } },
+  }
+  if (withController) {
+    base.sessionController = {
+      create: async (arg) => { creates.push(arg); return { sessionId: 'session-created' } },
+      prompt: async (request, signal) => { prompts.push({ request, signal }) },
+      cancel: async () => ({ accepted: true }),
+      rename: async (sessionId, label) => { renames.push({ sessionId, label }); return { title: label } },
+    }
+  }
+  apply(base, {
+    boardPath: sandbox.boardPath,
+    workspaceCwd: WS,
+    sessionsRoot: sandbox.sessionsRoot,
+    settleIntervalMs: 0,
+    ...extraConfig,
+  })
+  const restore = () => {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+  }
+  const route = routes.find((item) => item.kind === 'prefix' && item.path === '/butler/api')
+  const hit = async (path, body, method = 'POST') => {
+    let raw = ''
+    const res = { statusCode: 0, setHeader() {}, end(text) { raw = String(text) } }
+    const req = {
+      method,
+      url: '/butler/api/' + path,
+      on(event, fn) {
+        if (body && event === 'data') fn(Buffer.from(JSON.stringify(body)))
+        if (event === 'end') fn()
+      },
+    }
+    await route.handler(req, res)
+    return { status: res.statusCode, data: JSON.parse(raw) }
+  }
+  return { hit, restore, prompts, creates, renames }
+}
+
+const done = (host, box) => {
+  host.restore()
+  box.cleanup()
+}
+
+const readBoard = (path) => JSON.parse(readFileSync(path, 'utf8'))
+const cardOf = (path, id) => readBoard(path).cards.find((card) => card.id === id)
+
+let seq = 0
+const nextSeq = () => (seq += 1)
+
+function toolCall(name, args, { step = nextSeq(), time = 1793722355000 + seq * 1000 } = {}) {
+  return {
+    type: 'tool/call',
+    seq: nextSeq(),
+    time,
+    data: { turn: 3, step, callId: 'call_' + seq, name, arguments: JSON.stringify(args) },
+  }
+}
+
+/** 一轮还在跑的日志：有 turn/start、没 turn/end —— settle 走 running 分支。 */
+function runningLog(calls) {
+  return [
+    { type: 'session', seq: 0, data: { origin: 'main' } },
+    { type: 'turn/start', seq: nextSeq(), time: 1793722350000, data: { turn: 3 } },
+    { type: 'step/start', seq: nextSeq(), time: 1793722350100, data: { turn: 3, step: 1 } },
+    ...calls,
+  ]
+}
+
+// —— 1. 越界 → 推给管家 ——
+{
+  const log = runningLog([
+    toolCall('edit', { file_path: WS + '\\src\\dsh-butler\\index.js', old_string: 'a', new_string: 'b' }),
+    toolCall('write', { file_path: WS + '\\scripts\\butler.mjs', content: 'x' }),
+  ])
+  const box = makeSandbox([{ id: 'c1', title: '跑偏的活', status: 'doing', sessionId: 'session-watch1', scope: IN_SCOPE }], { log })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  check('越界：路由返回 ok', r.data?.ok === true, JSON.stringify(r.data?.error))
+  check('越界：回带一条 alert', Array.isArray(r.data?.alerts) && r.data.alerts.length === 1, JSON.stringify(r.data?.alerts))
+  check('越界：alert 指向那张卡', r.data?.alerts?.[0]?.id === 'c1', JSON.stringify(r.data?.alerts?.[0]))
+  check('越界：alert 记了 level', r.data?.alerts?.[0]?.level === 'out-of-scope', String(r.data?.alerts?.[0]?.level))
+  check('越界：alert 列出越界文件', (r.data?.alerts?.[0]?.outOfScope ?? []).includes('scripts/butler.mjs'), JSON.stringify(r.data?.alerts?.[0]?.outOfScope))
+  check('越界：alert 标了发送成功', r.data?.alerts?.[0]?.sent === true, JSON.stringify(r.data?.alerts?.[0]))
+  check('越界：真往管家会话推了一条', host.prompts.length === 1, 'got=' + host.prompts.length)
+  check('越界：推给的是管家那个会话', host.prompts[0]?.request?.sessionId === BUTLER, String(host.prompts[0]?.request?.sessionId))
+  check('越界：用的是 queue（提醒不紧急，排在管家这轮之后）', host.prompts[0]?.request?.mode === 'queue', String(host.prompts[0]?.request?.mode))
+  const text = String(host.prompts[0]?.request?.content?.[0]?.text ?? '')
+  check('越界：提醒里点了卡号', text.includes('c1'), text.slice(0, 60))
+  check('越界：提醒里点了卡标题', text.includes('跑偏的活'), text.slice(0, 60))
+  check('越界：提醒里说了越界', text.includes('越界'), text.slice(0, 60))
+  check('越界：提醒里给了处置办法（say / abort）', text.includes('say') && text.includes('abort'), text.slice(0, 120))
+  check('越界：卡上记了 alertedAt（下一轮据此节流）',
+    typeof cardOf(box.boardPath, 'c1').watch?.alertedAt === 'string',
+    String(cardOf(box.boardPath, 'c1').watch?.alertedAt))
+  check('越界：卡仍 doing（提醒不等于处置）', cardOf(box.boardPath, 'c1').status === 'doing',
+    cardOf(box.boardPath, 'c1').status)
+
+  // —— 2. 同一张卡 30 分钟内不再推 ——
+  const r2 = await host.hit('settle')
+  check('节流：第二轮没有 alert', (r2.data?.alerts ?? []).length === 0, JSON.stringify(r2.data?.alerts))
+  check('节流：第二轮没再推消息', host.prompts.length === 1, 'got=' + host.prompts.length)
+  check('节流：卡仍 doing', cardOf(box.boardPath, 'c1').status === 'doing', cardOf(box.boardPath, 'c1').status)
+
+  // —— 3. 真过了 30 分钟会再推一次 ——
+  const alertedAt = Date.parse(cardOf(box.boardPath, 'c1').watch.alertedAt)
+  const board = readBoard(box.boardPath)
+  board.cards[0].watch.alertedAt = new Date(alertedAt - 31 * 60_000).toISOString()
+  writeFileSync(box.boardPath, JSON.stringify(board, null, 2) + '\n', 'utf8')
+  const r3 = await host.hit('settle')
+  check('过了 30 分钟再推一次', (r3.data?.alerts ?? []).length === 1, JSON.stringify(r3.data?.alerts))
+  check('过了 30 分钟真的又推了消息', host.prompts.length === 2, 'got=' + host.prompts.length)
+  done(host, box)
+}
+
+// —— 4. 正常不报平安：写的就是 scope 里的文件 ——
+{
+  const log = runningLog([
+    toolCall('read', { file_path: WS + '\\test\\watch.mjs' }),
+    toolCall('edit', { file_path: WS + '\\src\\dsh-butler\\index.js', old_string: 'a', new_string: 'b' }),
+  ])
+  const box = makeSandbox([{ id: 'c1', title: '干得好好的', status: 'doing', sessionId: 'session-watch1', scope: IN_SCOPE }], { log })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  check('正常：watch.level 是 ok', cardOf(box.boardPath, 'c1').watch?.level === 'ok',
+    String(cardOf(box.boardPath, 'c1').watch?.level))
+  check('正常：一条 alert 都不发', (r.data?.alerts ?? []).length === 0, JSON.stringify(r.data?.alerts))
+  check('正常：没推任何消息（只报异常，不报平安）', host.prompts.length === 0, 'got=' + host.prompts.length)
+  done(host, box)
+}
+
+// —— 4b. 刚派出去的卡连读，一条 alert 都不发（t60：空转有最小观察窗）——
+// 现场实测：三张卡派出后 3~7 分钟各推一条「空转 0 分钟」。
+// 这里原样复现那种形状：派出 3 分钟、连读 10 步。
+{
+  const calls = []
+  for (let i = 0; i < 10; i += 1) {
+    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }))
+  }
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '刚派出去在摸底',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: new Date(Date.now() - 3 * 60_000).toISOString(),
+  }], { log: runningLog(calls) })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  check('刚派出：watch.level 是 ok', cardOf(box.boardPath, 'c1').watch?.level === 'ok',
+    String(cardOf(box.boardPath, 'c1').watch?.level))
+  check('刚派出：一条 alert 都不发', (r.data?.alerts ?? []).length === 0, JSON.stringify(r.data?.alerts))
+  check('刚派出：没推任何消息', host.prompts.length === 0, 'got=' + host.prompts.length)
+  done(host, box)
+}
+
+// —— 4c. 派出 16 分钟还在连读 → 照样推一条（真的卡死要报） ——
+{
+  const calls = []
+  for (let i = 0; i < 10; i += 1) {
+    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }))
+  }
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '真的卡住了',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: new Date(Date.now() - 16 * 60_000).toISOString(),
+  }], { log: runningLog(calls) })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  check('派出 16 分钟：level=stalled', cardOf(box.boardPath, 'c1').watch?.level === 'stalled',
+    String(cardOf(box.boardPath, 'c1').watch?.level))
+  check('派出 16 分钟：推了一条 alert', (r.data?.alerts ?? []).length === 1, JSON.stringify(r.data?.alerts))
+  check('派出 16 分钟：真的推了消息', host.prompts.length === 1, 'got=' + host.prompts.length)
+  done(host, box)
+}
+
+// —— 5. 没有管家：不推，但说清为什么 ——
+{
+  const log = runningLog([toolCall('write', { file_path: WS + '\\别的\\地方.mjs', content: 'x' })])
+  const box = makeSandbox([{ id: 'c1', title: '没有管家的工区', status: 'doing', sessionId: 'session-watch1', scope: IN_SCOPE }], { log, butler: null })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  check('没管家：仍然算出一条 alert', (r.data?.alerts ?? []).length === 1, JSON.stringify(r.data?.alerts))
+  check('没管家：sent=false', r.data?.alerts?.[0]?.sent === false, JSON.stringify(r.data?.alerts?.[0]))
+  check('没管家：原因说是还没管家', String(r.data?.alerts?.[0]?.why ?? '').includes('管家'),
+    String(r.data?.alerts?.[0]?.why))
+  check('没管家：没有推消息', host.prompts.length === 0, 'got=' + host.prompts.length)
+  check('没管家：卡上照样记了 watch', !!cardOf(box.boardPath, 'c1').watch)
+  done(host, box)
+}
+
+// —— 6. 宿主没提供 sessionController：不推，也不许崩 ——
+{
+  const log = runningLog([toolCall('write', { file_path: WS + '\\别的\\地方.mjs', content: 'x' })])
+  const box = makeSandbox([{ id: 'c1', title: '宿主没控制器', status: 'doing', sessionId: 'session-watch1', scope: IN_SCOPE }], { log })
+  const host = makeHost(box, { withController: false })
+  const r = await host.hit('settle')
+  check('没控制器：路由不崩（ok:true）', r.data?.ok === true, JSON.stringify(r.data?.error))
+  check('没控制器：sent=false', r.data?.alerts?.[0]?.sent === false, JSON.stringify(r.data?.alerts?.[0]))
+  check('没控制器：原因点名 sessionController',
+    String(r.data?.alerts?.[0]?.why ?? '').includes('sessionController'), String(r.data?.alerts?.[0]?.why))
+  done(host, box)
+}
+
+// —— 7. 并发上限：派满 3 张，第 4 张被拒 ——
+{
+  const cards = [
+    { id: 'c1', title: '在跑的活一', status: 'doing', sessionId: 's1' },
+    { id: 'c2', title: '在跑的活二', status: 'doing', sessionId: 's2' },
+    { id: 'c3', title: '在跑的活三', status: 'doing', sessionId: 's3' },
+    { id: 'c4', title: '排队想派的活', status: 'todo' },
+  ]
+  const box = makeSandbox(cards)
+  const host = makeHost(box)
+  const r = await host.hit('dispatch', { cardId: 'c4' })
+  check('派满 3 张时第 4 张被拒', r.data?.ok === false, JSON.stringify(r.data))
+  check('拒绝时说清上限是 3', String(r.data?.error ?? '').includes('上限 3'), String(r.data?.error))
+  check('拒绝时点出是哪几张在做', (r.data?.runningCards ?? []).length === 3, JSON.stringify(r.data?.runningCards))
+  check('拒绝时回带 maxConcurrentDoing', r.data?.maxConcurrentDoing === 3, String(r.data?.maxConcurrentDoing))
+  check('拒绝时没建会话', host.creates.length === 0, 'got=' + host.creates.length)
+  check('拒绝时 c4 还在 todo（没被偷偷改）', cardOf(box.boardPath, 'c4').status === 'todo',
+    cardOf(box.boardPath, 'c4').status)
+  check('拒绝时 c4 没被写 sessionId', cardOf(box.boardPath, 'c4').sessionId === undefined,
+    String(cardOf(box.boardPath, 'c4').sessionId))
+  done(host, box)
+}
+
+// —— 8. 重新派一张正在做的卡，不算自己占名额 ——
+{
+  const cards = [
+    { id: 'c1', title: '在跑的活一', status: 'doing', sessionId: 's1' },
+    { id: 'c2', title: '在跑的活二', status: 'doing', sessionId: 's2' },
+    { id: 'c3', title: '要重派的活', status: 'doing', sessionId: 's3' },
+  ]
+  const box = makeSandbox(cards)
+  const host = makeHost(box)
+  const r = await host.hit('dispatch', { cardId: 'c3' })
+  check('重派 doing 卡不被上限挡住', r.data?.ok === true, JSON.stringify(r.data))
+  check('重派确实建了新会话', host.creates.length === 1, 'got=' + host.creates.length)
+  check('重派后 c3 带新 sessionId', cardOf(box.boardPath, 'c3').sessionId === 'session-created',
+    String(cardOf(box.boardPath, 'c3').sessionId))
+  done(host, box)
+}
+
+// —— 9. maxConcurrentDoing = 0 → 不限（老行为） ——
+{
+  const cards = [
+    { id: 'c1', title: '在跑的活一', status: 'doing', sessionId: 's1' },
+    { id: 'c2', title: '在跑的活二', status: 'doing', sessionId: 's2' },
+    { id: 'c3', title: '在跑的活三', status: 'doing', sessionId: 's3' },
+    { id: 'c4', title: '第四张', status: 'todo' },
+  ]
+  const box = makeSandbox(cards)
+  const host = makeHost(box, { extraConfig: { maxConcurrentDoing: 0 } })
+  const r = await host.hit('dispatch', { cardId: 'c4' })
+  check('上限设 0 时第 4 张照样能派', r.data?.ok === true, JSON.stringify(r.data))
+  check('上限设 0 时 c4 推到 doing', cardOf(box.boardPath, 'c4').status === 'doing',
+    cardOf(box.boardPath, 'c4').status)
+  done(host, box)
+}
+
+// —— 收尾：真实 board 一个字节没动 ——
+const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+check('真实 board.json 没被改', realAfter === realHash)
+
+console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿')
+process.exitCode = failures.length ? 1 : 0

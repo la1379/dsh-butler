@@ -1,0 +1,2123 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-butler',
+  factory: (require) => {
+    var module = { exports: {} }
+    var exports = module.exports
+    Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
+
+    const react = require('react')
+    const { createRoot } = require('react-dom/client')
+
+    const h = react.createElement
+    const API = 'butler/api/'
+    const MOUNT_ID = 'dsh-butler-fab'
+    const THEME_KEY = 'dsh-butler:theme'
+    const POS_KEY = 'dsh-butler:pos'
+    // 「说人话」开关：开着的整板显示卡的大白话版（卡的 plain 字段），关着显示原标题。
+    const PLAIN_KEY = 'dsh-butler:plain'
+    // 状态筛选（t39）：存的是 chip 的档位（all / doing / review / blocked / todo / done / archived）。
+    // 跟主题、说人话一个路子存 localStorage，重开面板还是上次筛的那一档。
+    // 归档不再单独开一个「显示归档」开关：归档就是一种状态，跟别的状态并列成一颗 chip，
+    // 两个入口管同一件事只会互相打架（开关开着但筛选是「在做」时到底显示什么？说不清）。
+    // 所以 dsh-butler:archived 那个旧键整个删了，一个键管所有档位。
+    const STATUS_KEY = 'dsh-butler:status'
+    // 卡片排序：在动的排最前（一眼看到现在在干嘛），收了的沉底（历史记录，不常看）。
+    // 只比状态、不比时间，组内顺序靠 sort 的稳定性保住 board.json 里的原顺序。
+    const STATUS_ORDER = ['doing', 'review', 'blocked', 'todo', 'done']
+    // 筛出 0 张时的空态文案。按档位说人话，别让人以为板丢了。
+    const EMPTY_BY_STATUS = {
+      doing: '没有在做中的卡',
+      review: '没有待验收的卡',
+      blocked: '没有卡住的卡',
+      todo: '没有未开的卡',
+      done: '没有已收的卡',
+      archived: '还没有归档的卡',
+    }
+
+    // 四套深色。气质：近黑底 + 一根荧光信号色，照 NVIDIA 开发者面板那套走
+    //（黑底、亮绿、大字距的小标题、数字和代号一律等宽）。
+    //
+    // 一条硬规矩：**一套配色里只准有一个颜色是饱和的**。
+    // accent 独占饱和权，管交互（选中、管家、主操作）；五个状态色全部压到「能读但不抢眼」。
+    // 之前那四套的问题正是每个状态都给了饱和粉彩色，满屏小胶囊互相抢，这就是看着廉价的主因。
+    // review（待验收）走青蓝，跟 doing 的琥珀拉开；done 走灰绿，一眼区分「收进来的」和「正在推进的」。
+    const THEMES = [
+      {
+        // 三层亮度，别再一片黑：bg（页面）< surface（卡片面）< alt（顶栏/输入框）。
+        // 原来卡片是 transparent 压在 bg 上，整屏只有一种黑，102 张卡看不出「面」，
+        // 只剩一圈边框在动——那就是「太黑没层次」的来源。
+        id: 'onyx', name: '曜石',
+        bg: '#0a0c0d', surface: '#1a1f22', alt: '#262c31', border: '#333c41',
+        text: '#e8ecee', muted: '#7f8b92', accent: '#76b900', btn: '#1a2410',
+        done: '#82988a', doing: '#d9a441', todo: '#5d6b72', blocked: '#e5534b',
+        review: '#38bdf8',
+      },
+      {
+        id: 'indigo', name: '靛蓝',
+        bg: '#0b0e13', surface: '#1b222c',
+        alt: '#272f3b', border: '#37414f', text: '#e7ebf2',
+        muted: '#8592a4', accent: '#6f9dfb', btn: '#172136',
+        done: '#7a9a8e', doing: '#d9a441', todo: '#5c6779', blocked: '#e05a63',
+        review: '#4ec9d8',
+      },
+      {
+        id: 'ember', name: '朱砂',
+        bg: '#100d0b', surface: '#221c18',
+        alt: '#2e2621', border: '#40342d', text: '#f0e9e2',
+        muted: '#9c8d82', accent: '#e2894a', btn: '#2a1d15',
+        done: '#8a9a76', doing: '#e0b055', todo: '#7a6c62', blocked: '#e06a5a',
+        review: '#4fc0b8',
+      },
+      // 监控那套保留原来的语义色（绿=好、橙=跑、红=坏），只把底压黑、边框压细
+      {
+        id: 'rtm', name: '监控',
+        bg: '#080d15', surface: '#141c2a',
+        alt: '#1d2735', border: '#2f3b4b', text: '#e8eef7',
+        muted: '#7f8fa6', accent: '#38bdf8', btn: '#132033',
+        done: '#22C55E', doing: '#F59E0B', todo: '#64748b', blocked: '#EF4444',
+        review: '#22d3ee',
+      },
+    ]
+
+    const MONO = 'ui-monospace, "Cascadia Code", Consolas, monospace'
+    // 拉丁字母走 Segoe，中文落到雅黑：比 system-ui 单排在 Windows 上稳。
+    const SANS = 'system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei", sans-serif'
+    const STATUS_LABEL = { done: '已收', doing: '在做', todo: '未开', blocked: '卡住', review: '待验收' }
+
+// 自动结算标记（t32）：会话跑完后插件自己把卡从「在做」推走，settleReason 记着为什么。
+// 只在这张卡确实被结算过（有 settledAt）时才显示——手工 move 的卡不该挂着这个戳。
+const SETTLE_LABEL = {
+  completed: '会话跑完',
+  error: '会话报错',
+  aborted: '会话中止',
+  interrupted: '会话中断',
+  blocked: '会话卡住',
+}
+const settleText = (card) => {
+  if (!card?.settledAt) return ''
+  const label = SETTLE_LABEL[card.settleReason] ?? ('会话 ' + String(card.settleReason ?? ''))
+  return label + ' · 自动结算'
+}
+    // 阈值来源：参考/上下文阈值.md，实测 18 个压缩会话
+    const COMPACTION_WARN = 8
+    const BYTES_WARN = 4.5 * 1024 * 1024
+    // 会话列表默认露几条。会话多的工区（实测有一个 61 个）全摆出来会把面板撑满，
+    // 卡片区被挤到看不见；按 mtime 倒序取前 N 条，「刚开的新会话」一定在里面。
+    const SESSION_LIMIT = 12
+
+    // 当前工作区根。每次取数时动态算（用户可能随时切会话）。
+    // 注意：client 侧的 session 视图不暴露 cwd，不能拿 cwd 匹配 workspace.path；
+    // 只能按「当前前台会话 id 落在哪个 workspace 的 sessionIds 里」反查，取它的 path。
+    // 拿不到（无 workspaces 服务 / 找不到匹配 / 异常）就空串，回落现行为。
+    let BTX = null
+
+    function currentWorkspacePath() {
+      // 独立窗口（panel.html）里没有 workspaces/sessions 服务，工作区只能靠 URL 带。
+      // 只在独立窗口里认这个参数：内嵌小窗所在的页面是 DSH 自己的地址，
+      // 它上面的 ?ws= 跟管家没关系，别被它带歪。
+      if (isStandalone()) {
+        try {
+          const fromUrl = new URLSearchParams(location.search).get('ws')
+          if (fromUrl) return fromUrl
+        } catch { /* 没有 search，走下面的反查 */ }
+      }
+      try {
+        const s = BTX?.get?.('sessions')
+        const w = BTX?.get?.('workspaces')
+        const byId = s?.list?.getSnapshot?.()?.byId
+        if (!byId) return ''
+        const curId = Object.values(byId).find((c) => (c?.retainedBy?.mainView ?? 0) > 0)?.id
+        if (!curId) return ''
+        const items = w?.list?.getSnapshot?.()?.items ?? []
+        const hit = items.find((it) => Array.isArray(it?.sessionIds) && it.sessionIds.includes(curId))
+        return hit?.path ?? ''
+      } catch {
+        return ''
+      }
+    }
+
+    function apiUrl(path) {
+      const origin = (typeof location !== 'undefined' && location.origin) || 'http://dsh.internal'
+      // 用 origin 而不是 baseURI：内嵌小窗所在页面 baseURI 是站点根，拼出来正好对；
+      // 独立窗口是 /butler/panel，baseURI 拼相对路径会变成 /butler/butler/api/…（404）。
+      return new URL(path, origin + '/').href
+    }
+
+    // 独立窗口（panel.html 那个壳）里没有 DSH 的 connection 上下文，fence 一律 403。
+    // 壳会把板目录的 .butler-token 内联进页面；有它就带上，走 fence 留的那条
+    // 「loopback + token」窄路。内嵌小窗里没有这个全局变量，行为不变。
+    function authToken() {
+      try {
+        return String(window.__BUTLER_TOKEN__ ?? '')
+      } catch { return '' }
+    }
+
+    // 独立窗口里整页都是它：不该再是右下角那个 330px 浮窗，也不该有「弹出」按钮。
+    function isStandalone() {
+      try {
+        return window.__BUTLER_STANDALONE__ === true
+      } catch { return false }
+    }
+
+    async function call(action, init) {
+      const ws = currentWorkspacePath()
+      const url = apiUrl(API + action) + (ws ? '?ws=' + encodeURIComponent(ws) : '')
+      const opts = { ...(init ?? {}) }
+      const token = authToken()
+      if (token) {
+        opts.headers = { ...(opts.headers ?? {}), 'x-butler-token': token }
+      }
+      const res = await fetch(url, opts)
+      const body = await res.json()
+      // 把 HTTP 状态码挂在返回体上：fence 拦下来的 403 也是 JSON
+      // （{ok:false, error:'forbidden'}），光看 error 分不出「没权限」还是别的。
+      // 只在是对象时挂，别把数组/字符串搞变形。
+      if (body && typeof body === 'object' && !Array.isArray(body)) body.status = res.status
+      return body
+    }
+
+    function fmtBytes(bytes) {
+      if (!bytes) return '0'
+      if (bytes < 1024) return bytes + 'B'
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(0) + 'K'
+      return (bytes / 1024 / 1024).toFixed(1) + 'M'
+    }
+
+    function ago(mtime) {
+      if (!mtime) return ''
+      const diff = Date.now() - mtime
+      if (diff < 60_000) return '刚刚'
+      if (diff < 3_600_000) return Math.floor(diff / 60_000) + ' 分钟前'
+      if (diff < 86_400_000) return Math.floor(diff / 3_600_000) + ' 小时前'
+      return Math.floor(diff / 86_400_000) + ' 天前'
+    }
+
+    // —— 复制开机词的失败文案（t43）——
+    // 后端 ok:false 时原来直接把 error 甩出来，403 就只有一个 forbidden，
+    // 用户看不出是「没开机词」还是「环境不让调接口」。分档成一句人话。
+    // status 来自 call() 挂上去的那个字段（兼容 statusCode 的写法）。
+    function bootwordErrorText(body) {
+      const status = Number(body?.status ?? body?.statusCode ?? 0)
+      const raw = String(body?.error ?? '').trim()
+      if (status === 403 || /forbidden/i.test(raw)) {
+        return '这个环境不让页面直接调接口（403），复制不了开机词。改用独立小窗试，或者手动打开 管家开机词.md 复制。'
+      }
+      return raw || '拿不到开机词'
+    }
+
+    // —— 一键复制开机词（t41）——
+    // navigator.clipboard 只在安全上下文（https / localhost / 127.0.0.1）里可用，
+    // DSH 的 Web 壳虽然一般是 loopback，但独立小窗、被反代、或者权限被拒的时候
+    // 它会直接 undefined 或抛 NotAllowedError。所以下面这套是「先试新的，再退旧的，
+    // 都失败就把全文摆出来让人自己选」——三档兜底，绝不出现「点了没反应」。
+    //
+    // 返回值：'clipboard' 用新 API 成了 / 'exec' 用旧 execCommand 成了 /
+    //         'manual' 只能手动选（调用方负责把全文显示出来）
+    async function copyText(text) {
+      const value = String(text ?? '')
+      if (!value) return 'manual'
+      try {
+        if (navigator?.clipboard?.writeText) {
+          await navigator.clipboard.writeText(value)
+          return 'clipboard'
+        }
+      } catch { /* 权限被拒 / 非安全上下文：往下试 */ }
+      // 旧路子：塞一个不可见 textarea 进去选中再 execCommand('copy')。
+      // 这个方法在新浏览器里已废弃，但非 HTTPS 下它往往是唯一能用的。
+      try {
+        const area = document.createElement('textarea')
+        area.value = value
+        area.setAttribute('readonly', '')
+        area.style.position = 'fixed'
+        area.style.top = '-1000px'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        const ok = document.execCommand && document.execCommand('copy')
+        document.body.removeChild(area)
+        if (ok) return 'exec'
+      } catch { /* 也不成，落到手动档 */ }
+      return 'manual'
+    }
+
+    // —— 复制开机词的失败文案（t43）——
+    // 后端 ok:false 时原来直接把 error 甩出来，403 就只有一个 forbidden，
+    // 用户看不出是「没开机词」还是「环境不让调接口」。分档成一句人话。
+    function bootwordErrorText(status, body) {
+      const raw = String(body?.error ?? '').trim()
+      if (status === 403 || /forbidden/i.test(raw)) {
+        return '这个环境不让页面直接调接口（403），复制不了开机词。改用独立小窗试，或者手动打开 管家开机词.md 复制。'
+      }
+      return raw || '拿不到开机词'
+    }
+
+    function readPos() {
+      try {
+        const raw = localStorage.getItem(POS_KEY)
+        if (!raw) return null
+        const pos = JSON.parse(raw)
+        if (typeof pos?.x === 'number' && typeof pos?.y === 'number') return pos
+      } catch { /* ignore */ }
+      return null
+    }
+
+    // 卡片编辑条用的几个样式。小、圆角、选中反色。
+    const STATUS_KEYS = ['todo', 'doing', 'review', 'done', 'blocked']
+
+    // 验收闸（前端这半）：带 sessionId 的卡是「派出去干的活」，不能自己结账。
+    // 正常路径是推到 review，等人在面板点「通过」（走 reviewCard 路由）；
+    // 所以编辑条里只给 review（和已经 done）的卡留「已收」按钮，别让人顺手点一下就绕过。
+    // 台账卡（没 sessionId）不受这条限制，跟 scripts/butler.mjs 和宿主 mergeBoard 一个口径。
+    const canMarkDone = (card) => {
+      const status = String(card?.status ?? 'todo')
+      return !card?.sessionId || status === 'review' || status === 'done'
+    }
+    const statusKeysFor = (card) => (canMarkDone(card) ? STATUS_KEYS : STATUS_KEYS.filter((key) => key !== 'done'))
+
+    // 能归档的状态白名单，跟后端 ARCHIVABLE_STATUSES 同一套口径：只有干完的卡。
+    // blocked 故意不放行——它是「卡住了要人来看」的报警，归档它等于把报警关掉。
+    // review 也不行：还没结账的活不能自己藏起来。要清掉一张没救的卡那是「删除」的活。
+    const canArchive = (card) => String(card?.status ?? 'todo') === 'done'
+    // 归档标记：卡上带 archivedAt 就是归档了（缺失=在板上），跟 dispatchedAt 一个风格。
+    const isArchived = (card) => Boolean(card?.archivedAt)
+
+    // 能不能「给这个会话发消息 / 叫停」（t42）。
+    // 只认「在做 + 真有会话」：没 sessionId 的台账卡没人在听；review/done 已经跑完了，
+    // 再往里塞话只会让它无端开一轮新活（steer 的 wakeup 会唤醒空闲会话）。
+    // 归档卡一律不给——它连看板都不在主列里。
+    const canSay = (card) => String(card?.status ?? '') === 'doing'
+      && Boolean(String(card?.sessionId ?? '').trim())
+      && !isArchived(card)
+
+    // —— 状态排序（t39） ——
+    // 排序键：doing(0) → review(1) → blocked(2) → todo(3) → done(4) → 归档(5)。
+    // 归档卡不管自己什么状态一律排最后：它是「留着看记录」的，不该插在还在推进的活中间。
+    // 认不出的状态（脏数据）跟 todo 同档，别让一张怪卡跑到最前面。
+    function statusRank(card) {
+      if (isArchived(card)) return STATUS_ORDER.length + 1
+      const status = String(card?.status ?? 'todo')
+      const idx = STATUS_ORDER.indexOf(status)
+      return idx >= 0 ? idx : STATUS_ORDER.indexOf('todo')
+    }
+
+    // 稳定排序：只比状态档位，同档的保持 board.json 里的原顺序（Array.prototype.sort
+    // 在 V8 里是稳定的，不用自己加序号）。不改原数组，返回新数组。
+    function sortCards(list) {
+      return [...(list ?? [])].sort((a, b) => statusRank(a) - statusRank(b))
+    }
+
+    // —— 状态筛选（t39） ——
+    // 一排 chip：全部 / 在做 / 待验收 / 卡住 / 未开 / 已收 / 已归档。
+    // 每颗带自己的张数；点一颗只看那类，再点同一颗回全部。
+    // 「已归档」不是 status 的一种，而是 archivedAt 的标记，单独一个档位名 archived。
+    // 「全部」只算板上的卡（不含归档），跟 chips 的张数能对上：全部 = 五档之和。
+    function statusChips(cards) {
+      const list = cards ?? []
+      const live = list.filter((card) => !isArchived(card))
+      const archivedCount = list.length - live.length
+      const chips = [{ key: 'all', label: '全部', count: live.length }]
+      for (const key of STATUS_ORDER) {
+        chips.push({
+          key,
+          label: STATUS_LABEL[key] ?? key,
+          count: live.filter((card) => String(card?.status ?? 'todo') === key).length,
+        })
+      }
+      // 归档 chip 永远在（t38）：一颗 0 也留着。
+      // 原来是「有归档卡才出现」，结果成了死循环——想试归档得先看到 chip，
+      // chip 又要有人先归档过才出现。用户两次报「没看到筛选已归档」，病根就在这。
+      // 0 的时候点进去有现成空态「还没有归档的卡」，不会读成板丢了。
+      chips.push({ key: 'archived', label: '已归档', count: archivedCount })
+      return chips
+    }
+
+    // 按档位筛。all 和空值都当「不筛」，但归档卡默认不进列（跟 t33 的默认行为一致）——
+    // 想看归档就点「已归档」那颗 chip。其余档位只在板上的卡里挑。
+    function filterCards(cards, filter) {
+      const list = cards ?? []
+      if (filter === 'archived') return list.filter((card) => isArchived(card))
+      const live = list.filter((card) => !isArchived(card))
+      if (!filter || filter === 'all') return live
+      return live.filter((card) => String(card?.status ?? 'todo') === filter)
+    }
+
+    // 读上次筛到哪一档。认不出的档位（旧值 / 手改坏了）一律回全部，别把板筛成空白。
+    // 只认 dsh-butler:status 一个键：归档并进 chip 之后，不再有第二个开关要记。
+    function readStatusFilter() {
+      try {
+        const saved = localStorage.getItem(STATUS_KEY)
+        if (saved && (saved === 'all' || saved === 'archived' || STATUS_ORDER.includes(saved))) return saved
+      } catch { /* ignore */ }
+      return 'all'
+    }
+
+    // 空态文案。三种情况分开说，别让人以为板丢了：
+    //   一块空板 → 还没建卡；全归档了 → 指路「已归档」chip；其余按档位说「没有 XX 的卡」。
+    function emptyText(cards, filter) {
+      const list = cards ?? []
+      if (list.length === 0) return '还没建卡'
+      if ((!filter || filter === 'all') && list.every((card) => isArchived(card))) {
+        return '板上的卡都归档了，点「已归档」看'
+      }
+      return EMPTY_BY_STATUS[filter] ?? '这一档没有卡'
+    }
+
+    function editInputStyle(theme) {
+      return {
+        width: '100%', padding: '3px 6px', borderRadius: 4, fontSize: 12,
+        fontFamily: SANS, background: theme.alt, color: theme.text,
+        border: '1px solid ' + theme.accent + '66', outline: 'none',
+        WebkitAppRegion: 'no-drag',
+      }
+    }
+
+    function editBtnStyle(theme, color, active) {
+      return {
+        padding: '1px 7px', borderRadius: 4, fontSize: 11, cursor: 'pointer',
+        fontFamily: SANS, WebkitAppRegion: 'no-drag',
+        color: active ? theme.bg : color,
+        background: active ? color : 'transparent',
+        border: '1px solid ' + (active ? color : theme.border),
+        fontWeight: active ? 700 : 400,
+        opacity: active ? 1 : 0.8,
+      }
+    }
+
+    function plainBtnStyle(theme, color) {
+      return {
+        padding: '1px 8px', borderRadius: 4, fontSize: 11, cursor: 'pointer',
+        fontFamily: SANS, WebkitAppRegion: 'no-drag',
+        color, background: 'transparent', border: '1px solid ' + theme.border,
+        opacity: 0.85,
+      }
+    }
+
+    // 平时只露一个淡铅笔，不抢卡片标题的视线。
+    function pencilStyle(theme) {
+      return {
+        flex: '0 0 auto', padding: '0 4px', borderRadius: 3, cursor: 'pointer',
+        fontSize: 11, lineHeight: '16px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+        color: theme.muted, background: 'transparent',
+        border: '1px solid transparent', opacity: 0.4,
+      }
+    }
+
+    // 卡面上的「快捷入口」（t38）：归档 / 恢复 / 派出去。小、淡、无框。
+    // 归档不是危险操作，用警告色会让人以为点下去会丢东西。
+    // 去掉了虚线框：卡面上三层已经够了，再加框就又变回「满屏小方块」。
+    function cardActStyle(theme) {
+      return {
+        flex: '0 0 auto', padding: '0 5px', borderRadius: 3, cursor: 'pointer',
+        fontSize: 10.5, lineHeight: '16px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+        color: theme.muted, background: 'transparent',
+        border: '1px solid transparent', opacity: 0.72,
+        letterSpacing: 0.2,
+      }
+    }
+
+    // —— 卡片 4 层结构 ——
+    // 第 1 层的小胶囊：状态 / 「有人话」/ 已归档。
+    // 描边只留一丝（color + 33），底色几乎透明——胶囊是标签，不是按钮，不该比标题显眼。
+    function badgeStyle(color) {
+      return {
+        flex: '0 0 auto', padding: '0 5px', borderRadius: 3, fontSize: 10,
+        lineHeight: '15px', fontFamily: SANS, whiteSpace: 'nowrap',
+        letterSpacing: 0.3,
+        color, background: color + '12', border: '1px solid ' + color + '33',
+        WebkitAppRegion: 'no-drag',
+      }
+    }
+
+    // 第 4 层里需要提醒的那几项（压缩超标 / 体量超标 / 建议交接）：警告色小胶囊。
+    function warnTagStyle(theme) {
+      return {
+        flex: '0 0 auto', padding: '0 5px', borderRadius: 999, fontSize: 11,
+        lineHeight: '15px', color: theme.doing,
+        border: '1px solid ' + theme.doing + '88', background: 'transparent',
+      }
+    }
+
+    // 整卡外壳：按状态给左边一条色杠（3px），其余三边只留一丝描边。
+    // 一条色杠比一圈边框安静得多：101 张卡排在一起时，右边不会砌成一片蜂窝。
+    // hover 恢复 1 靠 Panel 里的 hoverCard state 模拟——内联 style 写不了 :hover。
+    // 归档卡再压一档（0.45）+ 虚线：比 done 更弱，一眼看出「这活已经收进档案了」。
+    function cardShellStyle(theme, status, hovered, archived) {
+      const tinted = status === 'review' || status === 'doing' || status === 'blocked'
+      const edge = status === 'review' ? theme.review
+        : status === 'doing' ? theme.doing
+        : status === 'blocked' ? theme.blocked
+        : theme.border
+      // 归档卡是「留着看记录」的东西，不该跟板上还在推进的活抢视线：
+      // 用中性描边（不按状态上色）+ 虚线 + 低透明度，hover 也不恢复成 1。
+      if (archived) {
+        return {
+          marginBottom: 5, padding: '6px 8px', borderRadius: 4,
+          border: '1px dashed ' + theme.border,
+          borderLeft: '3px dashed ' + theme.muted,
+          background: theme.surface,
+          opacity: 0.45,
+          transition: 'opacity .12s ease, border-color .12s ease',
+        }
+      }
+      return {
+        marginBottom: 5, padding: '6px 8px', borderRadius: 4,
+        border: '1px solid ' + (tinted ? edge + '2e' : theme.border),
+        borderLeft: '3px solid ' + edge,
+        // 卡片比页面亮一层（surface），已收卡更亮一点（alt）表示「翻过去了」；
+        // 悬停再加一丝 accent 描边，不用放大、不用投影。
+        background: status === 'done' ? theme.alt : theme.surface,
+        opacity: status === 'done' && !hovered ? 0.55 : 1,
+        transition: 'opacity .12s ease, border-color .12s ease, background .12s ease',
+      }
+    }
+
+    // 第 2 层标题：13px/600，最多两行。长标题不再被 nowrap 直接截掉半截。
+    // letterSpacing 收到 -0.1：中文正文不需要字距，收紧一点反而更像成品。
+    function cardTitleStyle(theme) {
+      return {
+        marginTop: 2, fontSize: 13, fontWeight: 600, lineHeight: 1.4,
+        letterSpacing: -0.1,
+        color: theme.text, cursor: 'text', wordBreak: 'break-word',
+        overflow: 'hidden', display: '-webkit-box',
+        WebkitLineClamp: 2, WebkitBoxOrient: 'vertical',
+      }
+    }
+
+    // 第 3 层摘要：12px 次要色，同样两行。
+    function cardNoteStyle(theme) {
+      return {
+        marginTop: 3, fontSize: 11.5, lineHeight: 1.5, color: theme.muted,
+        wordBreak: 'break-word',
+        overflow: 'hidden', display: '-webkit-box',
+        WebkitLineClamp: 2, WebkitBoxOrient: 'vertical',
+      }
+    }
+
+    // 第 4 层：每项独立一个 span，靠 gap 分组，不再用「 · 」拼成一行。
+    // 代号 / 体量 / 时间这类数字走等宽——数字对齐了整套界面才像工具，不像手账。
+    function cardMetaStyle(theme) {
+      return {
+        display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center',
+        marginTop: 5, fontSize: 10, fontFamily: MONO,
+        letterSpacing: 0.2, color: theme.muted, opacity: 0.9,
+      }
+    }
+
+    // —— 派卡前审阅区（t45）——
+    // 位置跟编辑条同一层级：卡片下方、卡壳之内。用一道虚线把它跟卡面分开，
+    // 让它读起来像「这张卡临时摊开的一层」，不是卡上又多了一行。
+    // 颜色只用 theme.*，一个十六进制都不写死——四套主题都得跟着走。
+    function previewWrapStyle(theme) {
+      return {
+        marginTop: 6, paddingTop: 6, borderTop: '1px dashed ' + theme.border,
+        display: 'flex', flexDirection: 'column', gap: 5,
+      }
+    }
+
+    // 审阅区里的输入框：正文、范围都用它。底色比卡再暗一档（alt 在暗色主题下更深），
+    // 让人一眼看出这是「能改的地方」而不是又一截展示文字。
+    function previewInputStyle(theme) {
+      return {
+        width: '100%', boxSizing: 'border-box', resize: 'vertical',
+        padding: '5px 7px', borderRadius: 4, fontSize: 11.5, lineHeight: 1.55,
+        fontFamily: SANS, color: theme.text, background: theme.alt,
+        border: '1px solid ' + theme.border, outline: 'none',
+        WebkitAppRegion: 'no-drag', wordBreak: 'break-word',
+      }
+    }
+
+    // 守则那一段是只读的：改它会影响所有卡，所以面板上只给看、给滚，不给编辑。
+    function previewReadonlyStyle(theme) {
+      return {
+        ...previewInputStyle(theme),
+        maxHeight: 120, overflowY: 'auto', resize: 'none',
+        color: theme.muted, whiteSpace: 'pre-wrap', opacity: 0.95,
+      }
+    }
+
+    // 审阅区的说明文字：比正文再淡一档，字号也小一档。
+    function previewHintStyle(theme) {
+      return { fontSize: 10.5, lineHeight: 1.5, color: theme.muted, opacity: 0.9 }
+    }
+
+    function Panel({ ctx }) {
+      const [open, setOpen] = react.useState(() => {
+        try { return localStorage.getItem('dsh-butler:open') !== '0' } catch { return true }
+      })
+      const [themeIndex, setThemeIndex] = react.useState(() => {
+        try {
+          const idx = THEMES.findIndex((item) => item.id === localStorage.getItem(THEME_KEY))
+          return idx >= 0 ? idx : 0
+        } catch { return 0 }
+      })
+      const [pos, setPos] = react.useState(readPos)
+      const [dragging, setDragging] = react.useState(false)
+      const [data, setData] = react.useState(null)
+      const [busy, setBusy] = react.useState('')
+      const [toast, setToast] = react.useState('')
+      // 卡片编辑：editing = 正在编辑的卡 id（null 表示没有）；editTitle 是输入框草稿。
+      const [editing, setEditing] = react.useState(null)
+      const [editTitle, setEditTitle] = react.useState('')
+      // 加卡：adding 为真时卡片区底部冒出一行输入框。
+      const [adding, setAdding] = react.useState(false)
+      const [newTitle, setNewTitle] = react.useState('')
+      // 说人话：plainMode 为真时整板显示卡的大白话版；translating 是正在翻的卡 id。
+      const [plainMode, setPlainMode] = react.useState(() => {
+        try { return localStorage.getItem(PLAIN_KEY) === '1' } catch { return false }
+      })
+      const [translating, setTranslating] = react.useState('')
+      // 鼠标停在哪个卡上：done 的卡平时压暗，hover 时恢复——内联 style 写不了 :hover。
+      const [hoverCard, setHoverCard] = react.useState(null)
+      // 状态筛选（t39）：'all' = 全看，其余是 chip 的档位。存 localStorage，
+      // 重开面板还是上次筛的那一档（上次筛「在做」，下次打开还在「在做」，符合预期）。
+      const [statusFilter, setStatusFilter] = react.useState(readStatusFilter)
+      // 开张：opening 是正在开张的会话 id（按钮转圈用）；
+      // bootword 拿到开机词全文后存在这里——「手动复制」那档要把全文摆出来让人选。
+      const [opening, setOpening] = react.useState('')
+      const [bootword, setBootword] = react.useState(null)
+      // 会话列表默认只露最新的 SESSION_LIMIT 条，剩下的点「展开」才摆出来。
+      const [showAllSessions, setShowAllSessions] = react.useState(false)
+      // 派卡前预览（t45）：点「派出去」先摊开工人**实际会收到的那段话**，改完点
+      // 「通过并派出去」才真派。preview 为 null = 没有展开的审阅区。
+      // 形如 { cardId, text, segments, permission, fromCardPrompt, bytes, body, scopeText }，
+      // 后两个是正文/范围的草稿：改了不立刻写盘，点通过才存进卡里。
+      const [preview, setPreview] = react.useState(null)
+      const [previewLoading, setPreviewLoading] = react.useState('')
+
+      const boxRef = react.useRef(null)
+      const headerRef = react.useRef(null)
+      const posRef = react.useRef(pos)
+      posRef.current = pos
+      const theme = THEMES[themeIndex]
+
+      react.useEffect(() => {
+        let alive = true
+        let timer = null
+        const tick = async () => {
+          try {
+            const next = await call('state')
+            if (alive) setData(next)
+          } catch (error) {
+            if (alive) setData({ ok: false, error: String(error) })
+          }
+        }
+        // 页面不可见就停掉轮询（宿主那边的 state() 不便宜）；变回可见立刻补一次再重新起表。
+        const start = () => {
+          if (timer) return
+          tick()
+          timer = setInterval(tick, 10000)
+        }
+        const stop = () => {
+          if (!timer) return
+          clearInterval(timer)
+          timer = null
+        }
+        const onVisibility = () => {
+          if (document.hidden) stop()
+          else start()
+        }
+        start()
+        document.addEventListener('visibilitychange', onVisibility)
+        return () => {
+          alive = false
+          stop()
+          document.removeEventListener('visibilitychange', onVisibility)
+        }
+      }, [])
+
+      // 标题栏的按下用原生监听，绕开 React 合成事件在某些壳里被吞掉的情况。
+      react.useEffect(() => {
+        const el = headerRef.current
+        if (!el) return undefined
+        const onDown = (event) => {
+          if (event.target?.closest?.('button')) return
+          startDrag(event)
+        }
+        el.addEventListener('pointerdown', onDown)
+        return () => el.removeEventListener('pointerdown', onDown)
+      }, [open])
+
+      // 会话标题只有客户端拿得到（宿主那边只看得到 id 和文件大小）。
+      // 定期报给宿主存进 titles.json，独立小窗才能显示「这个会话在干什么」。
+      const titlesRef = react.useRef('')
+      react.useEffect(() => {
+        const report = async () => {
+          try {
+            const svc = ctx?.get?.('sessions') ?? ctx?.sessions
+            const snap = svc?.list?.getSnapshot?.()
+            const byId = snap?.byId ?? {}
+            const titles = {}
+            for (const [id, row] of Object.entries(byId)) {
+              if (row?.displayTitle) titles[id] = row.displayTitle
+            }
+            if (!Object.keys(titles).length) return
+            const key = JSON.stringify(titles)
+            if (key === titlesRef.current) return
+            const res = await call('titles', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ titles }),
+            })
+            if (res?.ok) titlesRef.current = key
+          } catch { /* 拿不到 sessions 服务就算了，小窗退回显示 id */ }
+        }
+        report()
+        // 标题上报同理：页面不可见就不必跑。
+        let timer = null
+        const start = () => {
+          if (timer) return
+          report()
+          timer = setInterval(report, 8000)
+        }
+        const stop = () => {
+          if (!timer) return
+          clearInterval(timer)
+          timer = null
+        }
+        const onVisibility = () => {
+          if (document.hidden) stop()
+          else start()
+        }
+        start()
+        document.addEventListener('visibilitychange', onVisibility)
+        return () => {
+          stop()
+          document.removeEventListener('visibilitychange', onVisibility)
+        }
+      }, [])
+
+      const toggle = () => {
+        setOpen((prev) => {
+          const next = !prev
+          try { localStorage.setItem('dsh-butler:open', next ? '1' : '0') } catch { /* ignore */ }
+          return next
+        })
+      }
+
+      const cycleTheme = () => {
+        const next = (themeIndex + 1) % THEMES.length
+        setThemeIndex(next)
+        try { localStorage.setItem(THEME_KEY, THEMES[next].id) } catch { /* ignore */ }
+      }
+
+      // 点一颗 chip：切到那一档；再点同一颗 = 取消筛选，回全部。
+      const pickStatus = (key) => {
+        setStatusFilter((prev) => {
+          const next = prev === key && key !== 'all' ? 'all' : key
+          try { localStorage.setItem(STATUS_KEY, next) } catch { /* ignore */ }
+          return next
+        })
+      }
+
+      // 说人话开关：整板切换，状态存 localStorage（跟主题一个路子，重开面板还是上次的档）。
+      const togglePlain = () => {
+        setPlainMode((prev) => {
+          const next = !prev
+          try { localStorage.setItem(PLAIN_KEY, next ? '1' : '0') } catch { /* ignore */ }
+          return next
+        })
+      }
+
+      // 翻一张卡：后端调模型并写进卡的 plain 字段，回来后重拉 state 就地换掉标题。
+      // 后端已经把「有缓存不重翻」「失败不写盘」都做了，这里只管发请求和转圈。
+      const translateCard = async (card) => {
+        if (translating) return
+        setTranslating(card.id)
+        setToast('')
+        try {
+          const res = await call('plain', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ cardId: card.id }),
+          })
+          if (res?.ok && res.plain) {
+            setToast('翻好了')
+            setData(await call('state'))
+          } else {
+            setToast(res?.error || '没翻成')
+          }
+        } catch (error) {
+          setToast(String(error))
+        } finally {
+          setTranslating('')
+        }
+      }
+
+      // DOM 元素永远离不开自己那个窗口，想放到 DSH 窗口外面只能另开一个窗口。
+      const popOut = () => {
+        let origin = ''
+        try {
+          const transport = window.__DSH_TRANSPORT__
+          if (transport?.streamBaseUrl) origin = new URL(transport.streamBaseUrl).origin
+        } catch { /* ignore */ }
+        if (!origin && /^https?:/.test(location.origin)) origin = location.origin
+        // 弹出窗口没有 client 上下文（拿不到 ctx），工作区只能靠 URL 上的 ws 带过去。
+        const ws = currentWorkspacePath()
+        window.open(
+          origin + '/butler/panel' + (ws ? '?ws=' + encodeURIComponent(ws) : ''),
+          'dsh-butler-panel',
+          'width=360,height=640,menubar=no,toolbar=no,location=no,status=no',
+        )
+      }
+
+      // 拖标题栏搬家。用 pointer 事件 + setPointerCapture：
+      // 即使指针滑出窗口也照样收得到 move，比 mousedown 稳。
+      // 独立窗口里整页铺满，没有「搬到哪」这回事，直接不响应。
+      const startDrag = (event) => {
+        if (isStandalone()) return
+        if (event.button !== 0 && event.pointerType === 'mouse') return
+        const el = boxRef.current
+        if (!el) return
+        const rect = el.getBoundingClientRect()
+        const offset = { x: event.clientX - rect.left, y: event.clientY - rect.top }
+        const target = event.currentTarget
+
+        setDragging(true)
+        event.preventDefault()
+        event.stopPropagation()
+        try { target.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
+
+        const move = (ev) => {
+          const maxX = Math.max(4, window.innerWidth - rect.width - 4)
+          const maxY = Math.max(4, window.innerHeight - 48)
+          const x = Math.min(maxX, Math.max(4, ev.clientX - offset.x))
+          const y = Math.min(maxY, Math.max(4, ev.clientY - offset.y))
+          posRef.current = { x, y }
+          setPos({ x, y })
+        }
+        const up = () => {
+          document.removeEventListener('pointermove', move, true)
+          document.removeEventListener('pointerup', up, true)
+          document.removeEventListener('pointercancel', up, true)
+          setDragging(false)
+          try {
+            if (posRef.current) localStorage.setItem(POS_KEY, JSON.stringify(posRef.current))
+          } catch { /* ignore */ }
+        }
+        document.addEventListener('pointermove', move, true)
+        document.addEventListener('pointerup', up, true)
+        document.addEventListener('pointercancel', up, true)
+      }
+
+      const post = async (action, body) => {
+        setBusy(action + JSON.stringify(body))
+        setToast('')
+        try {
+          const res = await call(action, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+          setToast(res?.ok ? '好了' : (res?.error || '失败了'))
+          if (res?.ok) setData(await call('state'))
+        } catch (error) {
+          setToast(String(error))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // —— 开张 + 一键复制开机词 ——
+      // 「开张」= 任命管家 + 建板 + 把开机词直接推进那个会话，一步到位。
+      // 原来这里是「任命为管家」+「复制开机词」两步人手接上的流程（t41），
+      // 现在合成一步：用户点一下，那个新会话自己就知道该干什么了。
+      // 「复制开机词」按钮留着——想把开机词给别人、想自己改两句再发时还用得上。
+      //
+      // 不自动改会话标题：用户可能还要用那个会话干别的，悄悄改名比不改更烦人。
+      const openWorkspace = async (sessionId) => {
+        if (!sessionId || opening) return
+        setOpening(sessionId)
+        setToast('')
+        try {
+          const res = await call('open', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId }),
+          })
+          if (!res?.ok) {
+            // 失败分档：后端回 step 就说明「开了一半」（板子和管家已经好，
+            // 只是开机词没推进去），别让用户以为一点没动、再点一次。
+            setToast(res?.error || '没开成')
+            if (res?.step) setData(await call('state'))
+            return
+          }
+          const who = String(sessionId).slice(0, 8)
+          const how = res?.bootwordBundled
+            ? '（用的是插件自带的通用默认，想单独定制就在这个工作区放一份 管家开机词.md）'
+            : ''
+          // project.md 只在这次真新建了才提一句。已经有的话说了等于废话。
+          const proj = res?.projectFile?.created ? '，顺手建了 project.md 骨架' : ''
+          setToast(res?.already
+            ? '它本来就是管家，开机词已经补进去了：' + who + proj
+            : '开张好了：' + who + ' 当管家，开机词已经推进那个会话' + proj + how)
+          setData(await call('state'))
+        } catch (error) {
+          setToast(String(error))
+        } finally {
+          setOpening('')
+        }
+      }
+
+      // 复制开机词：先问后端要全文，再往剪贴板塞。剪贴板三条路都不通时把全文摆出来
+      // （面板里出现一块可选中文本），让人自己 Ctrl+C——比一句「复制失败」有用。
+      //
+      // t43：后端现在会先找工作区那份，没有再退到插件自带的通用默认（body.bundled），
+      // 所以「在别的工区点了没反应」这个老问题从根上没了。失败时的文案也分档：
+      // 403 说人话，别的原样透传后端那句中文。
+      const copyBootword = async () => {
+        setBusy('bootword')
+        setToast('')
+        try {
+          const res = await call('bootword')
+          if (!res?.ok) {
+            setToast(bootwordErrorText(res))
+            return
+          }
+          const how = await copyText(res.text)
+          if (how === 'manual') {
+            setBootword(res.text)
+            setToast('这个环境不让写剪贴板，开机词已经摊在下面了，自己选一下复制')
+            return
+          }
+          setBootword(null)
+          setToast(res?.bundled
+            ? '开机词复制好了（用的是插件自带的通用默认，想单独定制就在这个工作区放一份 管家开机词.md）'
+            : '开机词复制好了，粘到管家会话里就行')
+        } catch (error) {
+          setToast(String(error))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // —— 卡片编辑 ——
+      // 后端 mergeBoard 对 cards 默认是「按 id 合并」：没在请求里提到的卡原样留着。
+      // 想删卡必须显式带 replaceCards: true 走整表替换，见下面的 removeCard。
+      // 但 state() 返回的卡多带一个派生的 session 字段（会话体量/压缩次数，不是板里的数据），
+      // 原样发回去会把 board.json 写脏，必须先剥掉。剩下字段（sessionId/claimedAt/prompt/
+      // note…）一个不落地发回，才不会冲掉后端的东西。
+      const bareCards = (list) => (list ?? []).map(({ session, ...rest }) => rest)
+
+      // 改之前重新拉一次 state 再改：面板 10 秒轮询，别人（CLI/另一个窗口）可能刚改过板，
+      // 拿旧快照整表覆盖会把那次改动吞掉。
+      // replaceCards 只给删卡用：删卡是「这张卡不该在了」，必须整表替换才表达得出来；
+      // 改标题/改状态/加卡都是局部改动，不带这个标记，后端会把没提到的卡原样留着。
+      const patchCards = async (mutate, doneText, options = {}) => {
+        setBusy('cards')
+        setToast('')
+        try {
+          const fresh = await call('state')
+          const latest = fresh?.board?.cards
+          // 拉不到板就别发：拿空数组过去，整表替换会把卡全删了。
+          if (!Array.isArray(latest)) {
+            setToast(fresh?.error || '读不到板，没敢改')
+            return false
+          }
+          const cards = mutate(bareCards(latest))
+          if (!Array.isArray(cards)) {
+            setToast('没改成')
+            return false
+          }
+          const body = { cards }
+          if (options.replaceCards === true) body.replaceCards = true
+          const res = await call('board', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '没改成')
+            // 撞验收闸时宿主仍然把别的卡的改动落了盘（回 409 + 已写的 board），
+            // 不刷一次面板就会一直显示旧状态，让人以为整批都没生效。
+            if (Array.isArray(res?.rejected) && res.rejected.length > 0) {
+              try { setData(await call('state')) } catch { /* 刷不动就维持原样 */ }
+            }
+            return false
+          }
+          setToast(doneText || '好了')
+          setData(await call('state'))
+          // 成功时把响应原样返回（不是 true）：加卡要读后端发的号，
+          // 其余调用方只判真假，`if (ok)` 照样成立。
+          return res
+        } catch (error) {
+          setToast(String(error))
+          return false
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // 统一改一处：找到这张卡，打上补丁，其余原样。
+      const patchCard = (cards, id, fields) =>
+        cards.map((item) => (item.id === id ? { ...item, ...fields } : item))
+
+      // —— 派卡前预览（t45）——
+      // 以前点「派出去」后端立刻建会话、把「卡正文 + 范围 + 守则」拼起来发过去，
+      // 人在派之前一个字都看不到。问题全在派出去之后才暴露（前提写错、scope 漏了
+      // 临时目录、兜底正文太干），只能 abort 重来。现在先摊开给人看、能改，
+      // 点「通过并派出去」才真派——跟 Plannotator「先审计划再放行」一个路子。
+      //
+      // 只读：这一步行只打 preview 路由，它不写盘、不建会话。改的草稿留在
+      // preview.body / preview.scopeText 里，点通过时才随 board 存回卡上。
+      const openPreview = async (card) => {
+        if (previewLoading) return
+        setPreviewLoading(card.id)
+        setToast('')
+        try {
+          const res = await call('preview', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ cardId: card.id }),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '预览拉不到，没敢派')
+            return
+          }
+          const draftBody = String(card.prompt ?? '')
+          const draftScope = Array.isArray(card.scope) ? card.scope.join('\n') : ''
+          setPreview({
+            cardId: card.id,
+            text: String(res.text ?? ''),
+            segments: res.segments ?? {},
+            permission: String(res.permission ?? ''),
+            fromCardPrompt: res.fromCardPrompt === true,
+            bytes: Number(res.bytes ?? 0),
+            // 草稿初值取卡上现在写的：卡上没有就空着，顺手把那句兜底正文标出来，
+            // 让人知道「空着不等于工人什么都不收到」。
+            body: draftBody,
+            scopeText: draftScope,
+            // 初值留一份，用来判断「改没改」——只影响那行提示，不影响发什么。
+            origBody: draftBody,
+            origScope: draftScope,
+          })
+        } catch (error) {
+          setToast(String(error))
+        } finally {
+          setPreviewLoading('')
+        }
+      }
+
+      // 取消：一个字节都不动。草稿只在 preview 里，卡上的 prompt/scope 没碰过。
+      const cancelPreview = () => {
+        setPreview(null)
+        setPreviewLoading('')
+      }
+
+      // 通过：先把改过的正文/范围存回卡里（沿用整板合并那条老路，不新造保存通道），
+      // 存住了才派。顺序是有意的——存失败就不派，免得派出去的那段话跟卡上写的不一致。
+      const confirmDispatch = async () => {
+        if (!preview || previewLoading) return
+        const cardId = preview.cardId
+        const promptText = String(preview.body ?? '')
+        const scopeList = String(preview.scopeText ?? '')
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+        setPreviewLoading(cardId)
+        try {
+          const saved = await patchCards(
+            (cards) => patchCard(cards, cardId, { prompt: promptText, scope: scopeList }),
+            '正文和范围存好了',
+          )
+          if (!saved) return
+          await post('dispatch', { cardId })
+          setPreview(null)
+        } finally {
+          setPreviewLoading('')
+        }
+      }
+
+      const startEdit = (card) => {
+        setEditing(card.id)
+        setEditTitle(String(card.title ?? ''))
+        setAdding(false)
+      }
+
+      const cancelEdit = () => {
+        setEditing(null)
+        setEditTitle('')
+      }
+
+      // 改标题：整表发回，但后端按 id 合并，所以只有这一张真换标题。标题不许空。
+      const saveTitle = async (card) => {
+        const title = String(editTitle ?? '').trim()
+        if (!title) {
+          setToast('标题不能空')
+          return
+        }
+        if (title === String(card.title ?? '')) {
+          cancelEdit()
+          return
+        }
+        const ok = await patchCards(
+          (cards) => patchCard(cards, card.id, { title, updatedAt: new Date().toISOString() }),
+          '标题改了',
+        )
+        if (ok) cancelEdit()
+      }
+
+      // 改状态：todo / doing / review / done / blocked 之间直接切。
+      // 带会话的卡不给直接落 done（验收闸）：编辑条本来就不显示这个按钮，
+      // 这里再挡一道，防止别的入口把状态硬塞进来。
+      const setStatus = async (card, status) => {
+        if (String(card.status ?? 'todo') === status) return
+        if (status === 'done' && !canMarkDone(card)) {
+          setToast('派出去的活不能自己结账，先推「待验收」等人点通过')
+          return
+        }
+        await patchCards(
+          (cards) => patchCard(cards, card.id, { status, updatedAt: new Date().toISOString() }),
+          '状态改成「' + (STATUS_LABEL[status] ?? status) + '」',
+        )
+      }
+
+      // 删卡：必须二次确认。sessionId 跟着卡一起没了，但会话本身不动。
+      // 后端默认是「按 id 合并」，少发一张不等于删掉一张——这里必须显式带
+      // replaceCards: true 走整表替换，删卡才真的落盘。
+      const removeCard = async (card) => {
+        const yes = window.confirm('删掉这张卡？\n' + (card.title ?? card.id) + '\n\n会话不会被删，只是不再挂在管家板上。')
+        if (!yes) return
+        const ok = await patchCards(
+          (cards) => cards.filter((item) => item.id !== card.id),
+          '卡删了',
+          { replaceCards: true },
+        )
+        if (ok) cancelEdit()
+      }
+
+      // 归档：把卡收进档案。跟删除的分工——
+      //   归档 = 干完了想留记录，卡还在 board.json（只多一个 archivedAt），随时能恢复；
+      //   删除 = 写错了/重复了/纯噪音，真删，走 replaceCards 整表替换，删了就没了。
+      // 所以归档不二次确认（可恢复、风险低），删除保留确认。
+      // 走 api/archive 而不是 POST board：只认 cardId、只改一个字段，
+      // 不用把整张卡的快照发回去，也就碰不到别的卡。
+      const archiveOne = async (card) => {
+        setBusy('archive')
+        setToast('')
+        try {
+          const res = await call('archive', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ cardId: card.id }),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '没归档成')
+            return false
+          }
+          setToast(res?.already ? '这张卡早就归档了' : '归档了（记录还在，随时能恢复）')
+          setData(await call('state'))
+          return true
+        } catch (error) {
+          setToast(String(error))
+          return false
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // 恢复：把 archivedAt 删掉，卡回到板上。同样不二次确认。
+      const unarchiveOne = async (card) => {
+        setBusy('unarchive')
+        setToast('')
+        try {
+          const res = await call('unarchive', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ cardId: card.id }),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '没恢复成')
+            return false
+          }
+          setToast('恢复到板上了')
+          setData(await call('state'))
+          return true
+        } catch (error) {
+          setToast(String(error))
+          return false
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // —— 给派出去的会话发一句话 / 叫停（t42）——
+      // dispatch 建出来的是**真实会话**，不是子代理：`send_message` 到不了它
+      // （实测报 `subagent "xxx" is unavailable`），改卡的 note 又要等它下次读卡。
+      // 走 POST api/say 直接把话递进那个会话的输入队列，默认 mode=steer
+      // （插到下一步边界，当前这一步跑完就带上——这才是「中途纠方向」）。
+      const sayToCard = async (card) => {
+        const sessionId = String(card?.sessionId ?? '')
+        if (!sessionId) {
+          setToast('这张卡还没有会话，先派卡')
+          return false
+        }
+        const text = String(window.prompt('要对这个会话说什么？\n（默认插话，它在下一步就看得到）') ?? '').trim()
+        if (!text) return false
+        setBusy('say')
+        setToast('')
+        try {
+          const res = await call('say', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ cardId: card.id, text }),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '没发出去')
+            return false
+          }
+          setToast('已发给会话 ' + sessionId.slice(0, 8))
+          return true
+        } catch (error) {
+          setToast(String(error))
+          return false
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // 叫停：会话停了会写 turn/end(reason.kind=aborted)，下一轮结算把卡退回「未开」。
+      // 这里**不顺手改卡的状态**——状态归结算一条路管，两处都写迟早对不上。
+      const abortCard = async (card) => {
+        const sessionId = String(card?.sessionId ?? '')
+        if (!sessionId) {
+          setToast('这张卡还没有会话')
+          return false
+        }
+        const yes = window.confirm('叫停这个会话？\n' + (card.title ?? card.id) + '\n\n它会停在这一步，卡等下一轮结算退回「未开」可重派。')
+        if (!yes) return false
+        setBusy('abort')
+        setToast('')
+        try {
+          const res = await call('abort', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ cardId: card.id }),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '没叫停成')
+            return false
+          }
+          setToast('已叫停会话 ' + sessionId.slice(0, 8) + '，卡等下一轮结算退回「未开」')
+          return true
+        } catch (error) {
+          setToast(String(error))
+          return false
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // 加卡：**不发号**。发号归后端（`assignIdsToFresh`）：面板、CLI、第三方脚本
+      // 三个入口各发各的号，本板就是这么长出 c* 和 t* 两套并存的。
+      // 这里只把「一张没 id 的卡」递上去，拿回来的 board 里就是后端发的号。
+      // 默认 todo。
+      const addCard = async () => {
+        const title = String(newTitle ?? '').trim()
+        if (!title) {
+          setToast('先写个标题')
+          return
+        }
+        const now = new Date().toISOString()
+        // 不带 id：后端给号。带上 createdAt 让它排到末尾、跟新卡一个样子。
+        const draft = { title, status: 'todo', createdAt: now, updatedAt: now }
+        const res = await patchCards((cards) => [...cards, draft], '加了一张卡')
+        if (res) {
+          // 合并语义把新卡追加在末尾，所以最后一张就是它。
+          // 后端如果换了号（撞号），res.renumbered 里也有一份，但以板为准最稳。
+          const list = res?.board?.cards ?? []
+          const last = list[list.length - 1]
+          const added = String(last?.id ?? '')
+          const bumped = (res?.renumbered ?? []).find((item) => item.to === added)
+          setToast(bumped ? '加了 ' + added + '（原来的 ' + bumped.from + ' 号被占了，换了这个）' : '加了 ' + added)
+          setNewTitle('')
+          setAdding(false)
+        }
+      }
+
+      // 标题轴打标（v1 手动）。kind: 'handed'=给源会话标【已交接】，'cont'=给接手会话标【续】。
+      // 权限点：接手方补标源会话【已交接】需要对该会话 rename 的写权限。宿主 title 路由
+      // 走 sessionController.rename，够不够权由宿主权限投影决定。为避免「接手会话已失权/被归档
+      // 后补标不成功」，这里把【已交接】摆在交接动作里手动先打（趁源会话在被交接瞬间还有权限）。
+      const markRelay = async (kind, sessionId) => {
+        if (!board?.mainline) {
+          setToast('没有主线名，没法打标')
+          return
+        }
+        setBusy('relay')
+        setToast('')
+        try {
+          const res = await call('title', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, kind, mainline: board.mainline }),
+          })
+          setToast(res?.ok ? '已打标' : (res?.error || '打标失败'))
+          if (res?.ok) setData(await call('state'))
+        } catch (error) {
+          setToast(String(error))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // 没拖过就贴右下角；拖过就按记下的坐标。
+      // 独立窗口里不浮动、不定位，但要限宽居中。
+      //
+      // 2026-11-28 改：原来 standalone 直接 width:100% 铺满整屏，1440px 宽时
+      // 一张卡横着拉到底、正文一行能放 100 多个字，跟内嵌小窗（330px 竖条）
+      // 完全是两个东西。用户反馈「比例得一样」。现在独立窗口按最大 420px
+      // 居中——比内嵌 330 稍宽（整页看卡片描述别太憋），但保持竖条比例。
+      const standalone = isStandalone()
+      const STANDALONE_MAX_W = 420
+      const placement = standalone
+        ? { width: '100%', maxWidth: STANDALONE_MAX_W, height: '100vh', margin: '0 auto' }
+        : pos
+          ? { left: pos.x, top: pos.y }
+          : { right: 16, bottom: 16 }
+
+      // 内嵌小窗的浮层外壳：绝对固定在 DSH 页面右下角，可拖。
+      // 独立窗口里这套不能要——position:fixed + 半透明阴影 + 只占一小块，
+      // 在空白页上就是「面板飘在中间、周围一大片空的」。
+      const shell = standalone
+        ? {
+            position: 'relative', fontFamily: SANS,
+            border: 'none', boxShadow: 'none',
+            pointerEvents: 'auto', userSelect: 'none',
+          }
+        : {
+            position: 'fixed', zIndex: 2147483000, fontFamily: SANS,
+            border: '1px solid ' + theme.border,
+            boxShadow: '0 16px 40px rgba(0,0,0,0.5), 0 0 0 1px rgba(255,255,255,0.02)',
+            // Electron 壳里，处在拖拽区（-webkit-app-region: drag）下面的元素收不到按下事件，
+            // 必须显式声明自己是 no-drag 才能拖得动。
+            pointerEvents: 'auto',
+            WebkitAppRegion: 'no-drag',
+            userSelect: 'none',
+          }
+
+      if (!open && !standalone) {
+        // 数量 = 有卡片认领的会话数，不是工作区总数
+        const ownedCount = (data?.board?.cards ?? []).filter((card) => card.session || card.sessionId).length
+        // 收起后固定回右下角原位置：展开是「你刚拖到哪」，收起是「它本来在哪」。
+        return h('div', {
+          ref: boxRef,
+          style: {
+            ...shell, right: 16, bottom: 16,
+            padding: '6px 12px', borderRadius: 999, cursor: 'pointer',
+            background: theme.bg, color: theme.text, fontSize: 12,
+            display: 'flex', alignItems: 'center', gap: 6,
+          },
+          onClick: toggle,
+          title: '打开管家',
+        },
+          h('span', { style: { color: theme.accent } }, '◆'),
+          '管家',
+          ownedCount > 0
+            ? h('span', { style: { color: theme.muted } }, ownedCount)
+            : null,
+        )
+      }
+
+      const board = data?.board
+      const sessions = data?.sessions ?? []
+      const cards = board?.cards ?? []
+      // 归档卡不进列也不进分母：state 照常返回它们（带 archivedAt），由前端决定藏不藏。
+      // 这样「归档视图」只是前端一个筛选档位的事，接口不用动，别的调用方（CLI/小窗）也看得见全量。
+      const liveCards = cards.filter((card) => !isArchived(card))
+      // 阶段（phases）已经整个去掉：板只认状态 + 归档，卡多了就归档，不再归阶段。
+      // t39：状态筛选 + 排序。先按档位筛，筛出来的再按状态排——
+      // 筛完每类只剩一种状态，排序其实退化，但顺序上必须先筛后排，逻辑才对。
+      // 「已归档」档位把归档卡摆出来（取代了原来那个「显示归档」开关），排在 done 后面。
+      const chips = statusChips(cards)
+      const visibleCards = sortCards(filterCards(cards, statusFilter))
+      const shownArchived = visibleCards.filter((card) => isArchived(card))
+      const shownLive = visibleCards.filter((card) => !isArchived(card))
+      // 会话列表（t41）：原来只列「有卡认领的会话」，用户没法在这里开一个新会话
+      //（新会话还没派活，一个卡都没有）。改成列这个工作区的**全部会话**：
+      // 开张要能从列表里点到它，光靠「派过活的」那几条根本点不到。
+      // 每条都带「开张」按钮（= 当管家 + 推开机词），当前管家那一行整行高亮 + 「管家」胶囊。
+      // 有卡认领的会话（派过活的）：只在行上打一个「派过活」小标，不再决定列不列。
+      const owned = cards
+        .map((card) => card.session || (card.sessionId ? sessions.find((s) => s.id === card.sessionId) : undefined))
+        .filter(Boolean)
+      const ownedBytes = sessions.reduce((sum, item) => sum + (item.bytes || 0), 0)
+      const ownedIds = new Set(owned.map((session) => session.id))
+      const butler = board?.butler && typeof board.butler === 'object' ? board.butler : {}
+      const butlerId = String(butler.sessionId ?? '')
+      const butlerClaimedAt = String(butler.claimedAt ?? '')
+      // 会话多的工作区（实测有一个 61 个）全列出来会把面板撑满，卡片区被挤下去。
+      // 默认只露最新的 SESSION_LIMIT 条（collectSessions 已经按 mtime 倒序，
+      // 「刚开的新会话」天然排在最前，要开张它一定看得到），当前管家那一条永远保留。
+      // 剩下的点「展开全部 N 个」再摆出来。
+      const shownSessions = showAllSessions
+        ? sessions
+        : sessions.slice(0, SESSION_LIMIT).concat(
+            butlerId && !sessions.slice(0, SESSION_LIMIT).some((item) => item.id === butlerId)
+              ? sessions.filter((item) => item.id === butlerId)
+              : [],
+          )
+      const hiddenSessions = Math.max(0, sessions.length - shownSessions.length)
+      const proposals = (board?.proposals ?? []).filter((item) => item.status === 'pending')
+
+      // 一张卡的渲染体。主列表和归档区共用：归档卡走 cardShellStyle 的 archived 分支
+      // （更低透明度 + 虚线边框），编辑条里把「归档」换成「恢复」，其余一模一样——
+      // 归档卡上的 note / 派活提示词 / 会话代号都还在，本来就该原样显示。
+      const cardNode = (card) => {
+        const status = card.status ?? 'todo'
+        const archived = isArchived(card)
+        const color = theme[status] ?? theme.todo
+        const session = card.session
+        const compactions = session?.compactions || 0
+        const compactWarn = compactions >= COMPACTION_WARN
+        // 压缩超标或体量超标只作提示，不整卡变红、不作强提醒。
+        const heavy = (session?.bytes || 0) >= BYTES_WARN
+        const isEditing = editing === card.id
+        // 说人话开着 = 有 plain 就显示 plain，没有就还是原标题（下面再给个翻的按钮）。
+        const hasPlain = String(card.plain ?? '').trim()
+        const showPlain = plainMode && hasPlain
+        // 第 3 层摘要：note 优先，其次 prompt 前 100 字；两样都没有就整层不渲染。
+        const summary = String(card.note ?? '').trim()
+          || String(card.prompt ?? '').trim().slice(0, 100)
+        // tooltip 还给标题本身：完整标题 + note 摘要。「双击改标题」不再占着它。
+        const tip = [card.title, String(card.note ?? '').trim()].filter(Boolean).join('\n')
+        // 卡面快捷入口给不给（t38）：只有「没展开编辑条」+「干完了」或「已归档」。
+        // 展开编辑条时不给——那里面本来就有一份，两处同时出现会让人以为能点两次。
+        // 这个标记还决定第 1 层谁挂 marginLeft:auto（谁在右边谁推），保证铅笔始终贴最右。
+        const cardAct = !isEditing && (archived || canArchive(card))
+        return h('div', {
+          key: card.id,
+          style: cardShellStyle(theme, status, hoverCard === card.id, archived),
+          onMouseEnter: () => setHoverCard(card.id),
+          onMouseLeave: () => setHoverCard((prev) => (prev === card.id ? null : prev)),
+        },
+          // 第 1 层：状态 / 已归档 / 有人话，都是小胶囊；铅笔挂最右。
+          h('div', {
+            key: 'top',
+            style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' },
+          },
+            h('span', { key: 'status', style: badgeStyle(color) }, STATUS_LABEL[status] ?? '未开'),
+            // 归档标记：虚线中性胶囊，跟「人话」一个路子。归档卡的视觉本来就压到 0.45，
+            // 有个字面标记就不用只靠淡来认。
+            archived && h('span', {
+              key: 'archivedmark',
+              title: '这张卡已归档（' + String(card.archivedAt ?? '') + '），不在主看板上；点铅笔能恢复',
+              style: {
+                ...badgeStyle(theme.muted),
+                background: 'transparent', borderStyle: 'dashed',
+              },
+            }, '已归档'),
+            hasPlain && h('span', {
+              key: 'plainmark',
+              title: '这张卡有白话版本（顶栏「说人话」开关能切）',
+              style: {
+                ...badgeStyle(theme.muted),
+                background: 'transparent', borderStyle: 'dashed',
+              },
+            }, '人话'),
+            // 说人话开着但这张卡还没翻过：给一个小按钮就地翻，转圈时禁用。
+            // 关掉开关就不显示，免得平时也占地方。
+            plainMode && !isEditing && !hasPlain && h('button', {
+              key: 'translate',
+              title: '让模型把这张卡翻成一句大白话（翻完存进卡里，下次不再调模型）',
+              disabled: translating === card.id,
+              onClick: () => translateCard(card),
+              style: {
+                padding: '0 6px', borderRadius: 4, fontSize: 10, cursor: 'pointer',
+                fontFamily: SANS, WebkitAppRegion: 'no-drag',
+                color: theme.muted, background: 'transparent',
+                border: '1px dashed ' + theme.border,
+              },
+            }, translating === card.id ? '翻着…' : '翻成人话'),
+            // 卡级执行入口（t31）：未开的卡直接在卡面上派出去，不用再走 CLI。
+            // 只给「未开」——在做 / 待验收 / 已收 / 卡住都已经有会话或已经了结，
+            // 再点一次等于重开一摊活，不该摆在卡面上。
+            // t45 起它不再直接派：先开审阅区（下面那块），让人看清楚工人会收到什么。
+            // 审阅区开着时卡面上不再留这颗（跟编辑条一个道理：两处同时出现会让人
+            // 以为能点两次），要派就点审阅区里那颗「通过并派出去」。
+            !archived && status === 'todo' && !(preview && preview.cardId === card.id) && h('button', {
+              key: 'dispatch',
+              title: '先看工人会收到什么，改完再派（不会立刻建会话）',
+              disabled: previewLoading === card.id,
+              onClick: () => openPreview(card),
+              style: cardActStyle(theme),
+            }, previewLoading === card.id ? '拉着…' : '派出去'),
+            // 卡面快捷入口（t38）：干完的卡直接给「归档」，归档卡给「恢复」。
+            // 不用展开编辑条——清板子时会连着归档一堆，藏进编辑条等于每次都点三下。
+            // 编辑条展开时不重复渲染：那里面已经有一份，两处同时出现会让人以为能点两次。
+            cardAct && (archived
+              ? h('button', {
+                  key: 'unarchive',
+                  title: '把这张卡放回板上（记录一直没丢）',
+                  onClick: () => unarchiveOne(card),
+                  style: { ...cardActStyle(theme), marginLeft: 'auto' },
+                }, '恢复')
+              : h('button', {
+                  key: 'archive',
+                  title: '干完了，收进档案（卡还在板上，记录都留着，随时能恢复）',
+                  onClick: () => archiveOne(card),
+                  style: { ...cardActStyle(theme), marginLeft: 'auto' },
+                }, '归档')),
+            // 铅笔：点开编辑条（改状态 / 删卡）。双击标题也能进来。
+            // 卡面上有归档/恢复时它不挂 auto：那个由快捷入口推到最右，铅笔跟在后面。
+            h('button', {
+              key: 'edit',
+              title: isEditing ? '收起编辑条' : '改这张卡',
+              onClick: () => (isEditing ? cancelEdit() : startEdit(card)),
+              style: cardAct ? pencilStyle(theme) : { ...pencilStyle(theme), marginLeft: 'auto' },
+            }, '✎'),
+          ),
+          // 第 2 层：标题，13px/600，最多两行。
+          // 编辑态：标题变输入框，回车存、Esc 撤，失焦不自动存（免得点「删」时先存一遍）。
+          isEditing
+            ? h('input', {
+                value: editTitle,
+                autoFocus: true,
+                style: editInputStyle(theme),
+                onChange: (event) => setEditTitle(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    saveTitle(card)
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    cancelEdit()
+                  }
+                },
+              })
+            : h('div', {
+                key: 'title',
+                style: cardTitleStyle(theme),
+                title: tip,
+                onDoubleClick: () => startEdit(card),
+              }, showPlain ? card.plain : card.title),
+          // 第 3 层：摘要（note 优先，其次 prompt 前 100 字），没有就整层不渲染。
+          !isEditing && summary && h('div', {
+            key: 'summary',
+            style: cardNoteStyle(theme),
+            title: summary,
+          }, summary),
+          // 第 4 层：每项独立一个 span，靠 gap 分组，不再用「 · 」拼成一行。
+          // 一个都没有（没派会话也没代号）就整层不渲染，别留一条空行。
+          (() => {
+            const items = []
+            // 卡号放最前面：这是卡在板上的唯一身份，人报错、写备注、派活都靠它。
+            // 以前面板只显示会话代号（sessionId 前 8 位），卡号一个都不露——
+            // 于是「会话里有编号、板上的卡看不见」两套编号对着不上，看着就乱。
+            // 后端换过号的卡带 idWas，原号用一个上标虚线胶囊标出来，不用翻备注也能看出「这张原来是 c5」。
+            const cardId = String(card.id ?? '')
+            if (cardId) {
+              items.push(h('span', {
+                key: 'cardid',
+                title: card.idWas
+                  ? '卡号 ' + cardId + '（原来写的 ' + card.idWas + ' 号被别人占了，自动换成了现在这个）'
+                  : '卡号（板上的唯一身份，报错、写备注、派活都用它）',
+                style: { fontFamily: MONO, opacity: 0.85, letterSpacing: 0.2 },
+              }, cardId))
+              if (card.idWas) {
+                items.push(h('span', {
+                  key: 'idwas',
+                  title: '这张卡原来写的号：' + card.idWas,
+                  style: {
+                    ...badgeStyle(theme.muted),
+                    background: 'transparent', borderStyle: 'dashed',
+                  },
+                }, '原 ' + card.idWas))
+              }
+            }
+            if (card.sessionId) {
+              items.push(h('span', {
+                key: 'sid',
+                title: '会话代号（认人用，不是链接）',
+                style: { fontFamily: MONO, opacity: 0.75 },
+              }, card.sessionId.slice(0, 8)))
+            }
+            // 自动结算标记：会话跑完后插件自己把卡推走，这里说清楚是「为什么推的」，
+            // 免得用户以为是自己或别人动了这张卡。虚线中性胶囊，跟「已归档」一个路子。
+            if (settleText(card)) {
+              items.push(h('span', {
+                key: 'settled',
+                title: '这张卡由执行结算自动改的状态（' + String(card.settledAt) + '），原因：' + String(card.settleReason ?? ''),
+                style: {
+                  ...badgeStyle(theme.muted),
+                  background: 'transparent', borderStyle: 'dashed',
+                },
+              }, settleText(card)))
+            }
+            if (session) {
+              items.push(h('span', { key: 'bytes', title: '这个会话的日志体量' }, fmtBytes(session.bytes)))
+              if (compactions > 0) {
+                items.push(compactWarn
+                  ? h('span', { key: 'cmp', style: warnTagStyle(theme) }, '已压 ' + compactions + ' 次')
+                  : h('span', { key: 'cmp' }, '已压 ' + compactions + ' 次'))
+              }
+              if (heavy) items.push(h('span', { key: 'heavy', style: { color: theme.doing } }, '较重'))
+              if (compactWarn) items.push(h('span', { key: 'handoff', style: { color: theme.doing } }, '建议交接'))
+              items.push(h('span', { key: 'ago', style: { marginLeft: 'auto' } }, ago(session.mtime)))
+            } else if (status === 'doing' || status === 'blocked') {
+              items.push(h('span', { key: 'nosession' }, '还没派会话'))
+            }
+            return items.length > 0 && h('div', { key: 'meta', style: cardMetaStyle(theme) }, items)
+          })(),
+          // 编辑条：状态按钮 + 删卡（二次确认）。平时不显示，省地方。
+          // 带会话的卡少一个「已收」：那一步只能由人在验收条上点「通过」。
+          isEditing && h('div', {
+            style: { marginTop: 5, display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' },
+          },
+            statusKeysFor(card).map((key) => h('button', {
+              key,
+              title: '改成「' + STATUS_LABEL[key] + '」',
+              onClick: () => setStatus(card, key),
+              style: editBtnStyle(theme, theme[key] ?? theme.todo, status === key),
+            }, STATUS_LABEL[key])),
+            // 归档 / 恢复：归档是常规操作（点一下就完，可恢复，风险低），所以不二次确认。
+            // 只有干完的卡（done）才给「归档」；归档卡换成「恢复」。
+            // 用中性色（theme.muted）——归档不是危险操作，别用警告色吓人。
+            archived
+              ? h('button', {
+                  key: 'unarchive',
+                  title: '把这张卡放回板上（记录一直没丢）',
+                  onClick: () => unarchiveOne(card),
+                  style: plainBtnStyle(theme, theme.muted),
+                }, '恢复')
+              : canArchive(card) && h('button', {
+                  key: 'archive',
+                  title: '干完了，收进档案（卡还在板上，记录都留着，随时能恢复）',
+                  onClick: () => archiveOne(card),
+                  style: plainBtnStyle(theme, theme.muted),
+                }, '归档'),
+            // 给派出去的会话发消息 / 叫停（t42）：只在「在做」且真有会话的卡上出现。
+            // 别的时候没意义：还没派（没 sessionId）、跑完了（review/done）都没人听。
+            canSay(card) && h('button', {
+              key: 'say',
+              title: '给这个会话补一句话（默认插话：它当前这一步跑完就看得到）',
+              onClick: () => sayToCard(card),
+              style: plainBtnStyle(theme, theme.doing),
+            }, '发消息'),
+            canSay(card) && h('button', {
+              key: 'abort',
+              title: '叫停这个会话（会问一次；卡等下一轮结算退回「未开」可重派）',
+              onClick: () => abortCard(card),
+              style: plainBtnStyle(theme, theme.blocked),
+            }, '叫停'),
+            h('button', {
+              title: '删掉这张卡（会问一次，删了就没了——只想清走请用「归档」）',
+              onClick: () => removeCard(card),
+              style: {
+                marginLeft: 'auto', padding: '1px 8px', borderRadius: 5, fontSize: 11,
+                cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+                color: theme.blocked, background: 'transparent',
+                border: '1px solid ' + theme.blocked + '66',
+              },
+            }, '删除'),
+            h('button', {
+              title: '不改了',
+              onClick: cancelEdit,
+              style: plainBtnStyle(theme, theme.muted),
+            }, '收起'),
+          ),
+          // 验收闸：只有 review 的卡才给人点。派出去的活推到 review 就停，
+          // 人在面板点「通过」才落 done；点「打回」退回去并留一句原因。
+          status === 'review' && h('div', {
+            style: { marginTop: 5, display: 'flex', gap: 6 },
+          },
+            h('button', {
+              style: {
+                padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 11,
+                background: theme.accent, color: theme.bg, fontWeight: 700,
+                border: '1px solid ' + theme.accent, fontFamily: SANS,
+              },
+              title: '验收通过，卡落 done',
+              onClick: () => post('review', { cardId: card.id, verdict: 'approve' }),
+            }, '通过'),
+            h('button', {
+              style: {
+                padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 11,
+                background: 'transparent', color: theme.muted,
+                border: '1px solid ' + theme.border, fontFamily: SANS,
+              },
+              title: '退回 todo，要写一句原因',
+              onClick: () => {
+                const reason = String(window.prompt('打回原因') ?? '').trim()
+                if (!reason) return
+                post('review', { cardId: card.id, verdict: 'reject', reason })
+              },
+            }, '打回'),
+          ),
+          // 派卡前审阅区（t45）：跟编辑条同一层级——卡片下方、卡壳之内。
+          // 摊开的是工人**实际会收到的那段话**（卡正文 + 范围 + 守则，后端拼好的原文），
+          // 不是面板自己再拼一遍：两处各拼一次，迟早拼出不一样的东西。
+          preview && preview.cardId === card.id && (() => {
+            const edited = preview.body !== preview.origBody || preview.scopeText !== preview.origScope
+            const rulesText = String(preview.segments?.rules ?? '')
+            const fallbackText = String(preview.segments?.card ?? '')
+            return h('div', { key: 'preview', style: previewWrapStyle(theme) },
+              // 顶部一行：字数 + 权限档 + 两颗按钮，一眼看完「这次派出去是什么规格」。
+              h('div', {
+                style: { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' },
+              },
+                h('span', {
+                  style: { fontSize: 10.5, fontFamily: MONO, color: theme.text, letterSpacing: 0.2 },
+                }, '工人会收到 ' + preview.bytes + ' 字' + (edited ? '（改过，字数按原样算）' : '')),
+                h('span', {
+                  style: { fontSize: 10.5, fontFamily: MONO, color: theme.accent },
+                  title: '这张卡派出去会用这个权限档',
+                }, preview.permission ? '权限 ' + preview.permission : '权限 不设'),
+                h('button', {
+                  key: 'previewGo',
+                  title: '先把正文和范围存回卡里，再建会话派出去',
+                  disabled: previewLoading === card.id,
+                  onClick: () => confirmDispatch(),
+                  style: {
+                    marginLeft: 'auto', padding: '2px 9px', borderRadius: 3, cursor: 'pointer',
+                    fontSize: 11, fontFamily: SANS, fontWeight: 700,
+                    background: theme.accent, color: theme.bg,
+                    border: '1px solid ' + theme.accent,
+                  },
+                }, previewLoading === card.id ? '派着…' : '通过并派出去'),
+                h('button', {
+                  key: 'previewCancel',
+                  title: '不派了，卡上一个字节都不动',
+                  onClick: cancelPreview,
+                  style: plainBtnStyle(theme, theme.muted),
+                }, '取消'),
+              ),
+              // 卡正文：能改。卡上没有 prompt 时如实说「现在用的是兜底」，并摊出那句兜底原文。
+              h('div', {
+                key: 'bodyBox',
+                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+              },
+                h('textarea', {
+                  rows: 9,
+                  value: preview.body,
+                  placeholder: fallbackText,
+                  style: previewInputStyle(theme),
+                  onChange: (event) => setPreview({ ...preview, body: String(event.target.value ?? '') }),
+                }),
+                !preview.fromCardPrompt && h('div', { style: previewHintStyle(theme) },
+                  '这张卡没写正文，现在用的是兜底：' + fallbackText),
+              ),
+              // 范围：一行一个路径，改完会随正文一起存回卡里。
+              h('div', {
+                key: 'scopeBox',
+                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+              },
+                h('textarea', {
+                  rows: 5,
+                  value: preview.scopeText,
+                  placeholder: '一行一个路径，不写就是不限',
+                  style: previewInputStyle(theme),
+                  onChange: (event) => setPreview({ ...preview, scopeText: String(event.target.value ?? '') }),
+                }),
+                h('div', { style: previewHintStyle(theme) },
+                  '这是卡的 scope，改完会存进卡里'),
+              ),
+              // 守则：只读。改它会影响所有卡，所以面板上只给看、给滚。
+              h('div', {
+                key: 'rulesBox',
+                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+              },
+                h('div', { style: previewHintStyle(theme) },
+                  '工人守则.md（通用，改它会影响所有卡）'),
+                rulesText
+                  ? h('div', { style: previewReadonlyStyle(theme) }, rulesText)
+                  : h('div', { style: previewHintStyle(theme) }, '没有守则文件，这次只发正文和范围'),
+              ),
+            )
+          })(),
+        )
+      }
+
+      // 小标题条：title 可以是字符串，也可以是一组元素（会话区那个小标题要挂一颗
+      // 「复制开机词」按钮，所以得能塞子节点进去）。
+      // 小标题照 NVIDIA 那套做：极小字号 + 大字距 + 全大写手感，靠字距而不是靠加粗撑层级。
+      // 中文没有大小写，就靠「小、淡、宽」三件事把它压下去，让内容是主角。
+      const section = (title, body) => h('div', {
+        style: { padding: '10px 13px', borderTop: '1px solid ' + theme.border },
+      }, h('div', {
+        style: {
+          color: theme.muted, fontSize: 10, letterSpacing: 1.2, marginBottom: 7,
+          fontWeight: 600, textTransform: 'uppercase',
+          display: 'flex', alignItems: 'center', gap: 6,
+        },
+      }, title), body)
+
+      return h('div', {
+        ref: boxRef,
+        style: {
+          ...shell, ...placement,
+          ...(standalone ? {} : { width: 330, maxHeight: '62vh' }),
+          display: 'flex',
+          flexDirection: 'column',
+          ...(standalone ? { overflow: 'hidden' } : { borderRadius: 6, overflow: 'hidden' }),
+          background: theme.bg, color: theme.text, fontSize: 12,
+          userSelect: dragging ? 'none' : 'auto',
+        },
+      },
+        h('div', {
+          ref: headerRef,
+          style: {
+            display: 'flex', alignItems: 'center', gap: 7, padding: '10px 13px',
+            background: theme.alt,
+            borderBottom: '1px solid ' + theme.border,
+            cursor: standalone ? 'default' : (dragging ? 'grabbing' : 'grab'),
+            userSelect: 'none', touchAction: 'none', WebkitAppRegion: 'no-drag',
+          },
+          title: standalone ? '管家' : '按住这里拖',
+        },
+          h('span', {
+            style: {
+              color: theme.muted, fontSize: 10, letterSpacing: 1, lineHeight: 1,
+              opacity: 0.45, marginRight: -2,
+            },
+          }, '⠿'),
+          // 品牌点：整块面板只有这里和「选中态」用饱和 accent，别的地方一律不抢。
+          h('span', {
+            style: {
+              width: 6, height: 6, borderRadius: 1, flex: '0 0 auto',
+              background: theme.accent, boxShadow: '0 0 8px ' + theme.accent + '99',
+            },
+          }),
+          h('span', {
+            style: { fontWeight: 600, letterSpacing: 0.2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+          }, board?.project || '管家'),
+          h('span', {
+            style: { color: theme.muted, fontSize: 9, fontFamily: MONO, opacity: 0.55, letterSpacing: 0.5 },
+            title: '客户端版本',
+          }, '0.1.0'),
+          // 「弹出」和「收起」只对内嵌小窗有意义：独立窗口自己就是一个窗口，
+          // 没有可弹出去的地方，也不该能把自己收成一个胶囊（收起来就再也点不到了）。
+          standalone ? null : h('button', {
+            style: {
+              marginLeft: 'auto', padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
+              background: 'transparent', color: theme.muted, fontSize: 10.5,
+              border: '1px solid ' + theme.border, fontFamily: SANS, opacity: 0.85,
+            },
+            title: '弹成独立窗口，能拖到 DSH 外面',
+            onPointerDown: (ev) => ev.stopPropagation(),
+            onClick: popOut,
+          }, '弹出'),
+          h('button', {
+            style: {
+              ...(standalone ? { marginLeft: 'auto' } : {}),
+              padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
+              background: 'transparent', color: theme.muted, fontSize: 10.5,
+              border: '1px solid ' + theme.border, fontFamily: SANS, opacity: 0.85,
+            },
+            title: '换配色',
+            onPointerDown: (ev) => ev.stopPropagation(),
+            onClick: cycleTheme,
+          }, theme.name),
+          // 说人话：整板在「原文 / 大白话」之间切。开关状态记在 localStorage。
+          h('button', {
+            style: {
+              padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
+              background: plainMode ? theme.accent + '22' : 'transparent',
+              color: plainMode ? theme.accent : theme.muted, fontSize: 10.5,
+              border: '1px solid ' + (plainMode ? theme.accent + '88' : theme.border), fontFamily: SANS,
+            },
+            title: plainMode ? '现在显示的是大白话，点一下看原文' : '标题太技术了？点一下翻成大白话',
+            onPointerDown: (ev) => ev.stopPropagation(),
+            onClick: togglePlain,
+          }, plainMode ? '人话' : '说人话'),
+          standalone ? null : h('button', {
+            style: {
+              padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
+              background: 'transparent', color: theme.muted, fontSize: 10.5,
+              border: '1px solid ' + theme.border, fontFamily: SANS, opacity: 0.85,
+            },
+            onPointerDown: (ev) => ev.stopPropagation(),
+            onClick: toggle,
+          }, '收起'),
+        ),
+
+        h('div', { style: { overflow: 'auto', flex: '1 1 auto' } },
+          section('主线',
+            h('div', { style: { lineHeight: 1.55 } },
+              board?.mainline || (data?.error ?? '读不到 board.json')),
+          ),
+
+          section('卡片 ' + liveCards.length + ' 张', [
+            // 状态筛选（t39）：一排 chip，每颗带张数。点一颗只看那类，再点同一颗回全部。
+            // 归档不再单独开一个「显示归档」开关：归档就是一种状态，跟别的状态并列。
+            h('div', {
+              key: '__chips',
+              style: { display: 'flex', flexWrap: 'wrap', gap: 3, marginBottom: 8 },
+            }, chips.map((chip) => {
+              const on = statusFilter === chip.key
+              const color = chip.key === 'all' ? theme.accent : (theme[chip.key] ?? theme.muted)
+              return h('button', {
+                key: chip.key,
+                title: on ? '再点一下取消筛选，回全部' : '只看「' + chip.label + '」的卡',
+                onClick: () => pickStatus(chip.key),
+                style: {
+                  padding: '1px 7px', borderRadius: 3, fontSize: 10.5, cursor: 'pointer',
+                  fontFamily: SANS, WebkitAppRegion: 'no-drag', letterSpacing: 0.2,
+                  // 选中态：用该类自己的颜色点亮，没选中就只有一丝描边。
+                  // 数字跟标签一样大——那一排主要是「点哪一档」，不是看统计。
+                  color: on ? theme.bg : color,
+                  background: on ? color : 'transparent',
+                  border: '1px solid ' + (on ? color : theme.border),
+                  fontWeight: on ? 700 : 400,
+                  opacity: on ? 1 : 0.85,
+                },
+              }, chip.label + ' (' + chip.count + ')')
+            })),
+            // 空态：筛出 0 张时按档位说人话，别让人以为板丢了。
+            visibleCards.length === 0
+              ? h('div', { key: '__empty', style: { color: theme.muted } }, emptyText(cards, statusFilter))
+              : shownLive.map(cardNode),
+            // 归档区：只有「已归档」档位才摆出来。样式靠 cardNode 里的 archived 分支区分。
+            shownArchived.length > 0 && h('div', {
+              key: '__archhead',
+              style: { color: theme.muted, fontSize: 10, margin: '6px 0 5px', letterSpacing: 0.4 },
+            }, '已归档 ' + shownArchived.length + ' 张'),
+            shownArchived.map(cardNode),
+            // 加卡：底部一行。默认 todo，不归任何阶段（阶段这个概念已经去掉）。
+            adding
+              ? h('div', { key: '__adding', style: { display: 'flex', gap: 5, marginTop: 2 } },
+                  h('input', {
+                    value: newTitle,
+                    autoFocus: true,
+                    placeholder: '新卡标题',
+                    style: editInputStyle(theme),
+                    onChange: (event) => setNewTitle(event.target.value),
+                    onKeyDown: (event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault()
+                        addCard()
+                      } else if (event.key === 'Escape') {
+                        event.preventDefault()
+                        setAdding(false)
+                        setNewTitle('')
+                      }
+                    },
+                  }),
+                  h('button', {
+                    title: '存下这张卡',
+                    onClick: addCard,
+                    style: editBtnStyle(theme, theme.accent, false),
+                  }, '加'),
+                  h('button', {
+                    title: '不加了',
+                    onClick: () => { setAdding(false); setNewTitle('') },
+                    style: plainBtnStyle(theme, theme.muted),
+                  }, '算了'),
+                )
+              : h('button', {
+                  key: '__add',
+                  title: '加一张卡（默认未开）',
+                  onClick: () => {
+                    setEditing(null)
+                    setNewTitle('')
+                    setAdding(true)
+                  },
+                  style: {
+                    marginTop: 4, padding: '2px 9px', borderRadius: 6, fontSize: 11,
+                    cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+                    color: theme.muted, background: 'transparent',
+                    border: '1px dashed ' + theme.border,
+                  },
+                }, '+ 加卡'),
+          ]),
+
+          proposals.length > 0 && section('提议 ' + proposals.length + ' 张 · 要你点头',
+            proposals.map((proposal) => h('div', { key: proposal.id, style: { marginBottom: 9 } },
+              h('div', { style: { lineHeight: 1.45 } }, proposal.title),
+              proposal.why && h('div', {
+                style: { color: theme.muted, fontSize: 11, marginTop: 2, lineHeight: 1.4 },
+              }, proposal.why),
+              h('div', { style: { marginTop: 5, display: 'flex', gap: 6 } },
+                h('button', {
+                  style: {
+                    padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 11,
+                    background: theme.btn, color: theme.text,
+                    border: '1px solid ' + theme.accent + '77', fontFamily: SANS,
+                  },
+                  onClick: () => post('dispatch', { cardId: proposal.id }),
+                }, '派卡'),
+                h('button', {
+                  style: {
+                    padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 11,
+                    background: 'transparent', color: theme.muted,
+                    border: '1px solid ' + theme.border, fontFamily: SANS,
+                  },
+                  onClick: () => post('board', {
+                    proposals: (board.proposals ?? []).map((item) =>
+                      item.id === proposal.id ? { ...item, status: 'dropped' } : item),
+                  }),
+                }, '划掉'),
+              ),
+            )),
+          ),
+
+          section([
+            h('span', { key: 'label' }, '会话 ' + sessions.length + ' 个 · 共 ' + fmtBytes(ownedBytes)),
+            // 一键复制开机词（t41）：开张会自动把开机词推进会话，
+            // 这个按钮留给「想把开机词给别人 / 想自己改两句再发」的场合。
+            h('button', {
+              key: 'bootword',
+              title: '把 管家开机词.md 的全文复制到剪贴板（开张时会自动推进会话，这个按钮是手动备份用）',
+              disabled: busy === 'bootword',
+              onClick: copyBootword,
+              style: {
+                marginLeft: 'auto', padding: '1px 7px', borderRadius: 6, fontSize: 11,
+                cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+                background: 'transparent', color: theme.accent,
+                border: '1px dashed ' + theme.accent + '88',
+              },
+            }, busy === 'bootword' ? '取着…' : '复制开机词'),
+          ], [
+            sessions.length === 0
+              ? h('div', { key: 'empty', style: { color: theme.muted } },
+                  '这个工作区没扫到会话（新开的会话要等它落盘才有）')
+              : shownSessions.map((session) => {
+                const compactions = session.compactions || 0
+                const compactWarn = compactions >= COMPACTION_WARN
+                const isButler = Boolean(butlerId) && session.id === butlerId
+                const claimedByCard = ownedIds.has(session.id)
+                return h('div', {
+                  key: session.id,
+                  // 当前管家那一行整行高亮：左边一条 accent 竖线 + 淡底，一眼认出来。
+                  // 其余行保持原样，别把「管家」这件事变成满屏颜色。
+                  style: {
+                    marginBottom: 5, minWidth: 0, padding: '2px 5px', borderRadius: 5,
+                    borderLeft: '2px solid ' + (isButler ? theme.accent : 'transparent'),
+                    background: isButler ? theme.accent + '14' : 'transparent',
+                  },
+                },
+                  h('div', {
+                    style: {
+                      display: 'flex', gap: 6, alignItems: 'center', minWidth: 0,
+                    },
+                  },
+                    h('span', {
+                      style: {
+                        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                        color: session.title ? theme.text : theme.muted,
+                        fontWeight: isButler ? 600 : 400,
+                      },
+                      title: session.title || session.id,
+                    }, session.title || ('会话 ' + session.id.slice(0, 8))),
+                    // 「管家」胶囊：当前管家的字面标记，不只靠高亮认。
+                    isButler && h('span', {
+                      key: 'butlermark',
+                      title: '这个会话现在是管家（认领于 ' + String(butlerClaimedAt || '未知') + '）',
+                      style: {
+                        flex: '0 0 auto', padding: '0 6px', borderRadius: 999, fontSize: 10,
+                        lineHeight: '15px', color: theme.accent,
+                        border: '1px solid ' + theme.accent,
+                        background: theme.accent + '1a',
+                      },
+                    }, '管家'),
+                    // 有卡认领的会话（派过活的）给个中性小标，跟「管家」区分开：
+                    // 一个是身份，一个是「这个会话手上有活」。
+                    claimedByCard && h('span', {
+                      key: 'claimed',
+                      title: '有卡片认领着这个会话（派过活）',
+                      style: { flex: '0 0 auto', color: theme.muted, fontSize: 10 },
+                    }, '派过活'),
+                    // 开张按钮（key 沿用 appoint，类名找得到它）：已经是管家的那颗
+                    // 变成禁用态「已开张」，点了不会有反应（不设成「取消任命」——
+                    // 误点一下把管家清掉，代价比多看一眼大）。
+                    h('button', {
+                      key: 'appoint',
+                      title: isButler
+                        ? '这个会话已经是管家了'
+                        : '开张：让这个会话当管家（写进 board.json），并把开机词直接推进去',
+                      disabled: isButler || opening === session.id,
+                      onClick: () => openWorkspace(session.id),
+                      style: {
+                        marginLeft: 'auto', flex: '0 0 auto', padding: '0 6px', borderRadius: 5,
+                        fontSize: 10, lineHeight: '16px', fontFamily: SANS,
+                        WebkitAppRegion: 'no-drag',
+                        cursor: isButler ? 'default' : 'pointer',
+                        color: isButler ? theme.accent : theme.muted,
+                        background: isButler ? theme.accent + '1a' : 'transparent',
+                        border: '1px ' + (isButler ? 'solid ' + theme.accent : 'dashed ' + theme.border),
+                        opacity: isButler ? 1 : 0.85,
+                      },
+                    }, opening === session.id ? '开张中…' : (isButler ? '已开张' : '开张')),
+                  ),
+                  h('div', {
+                    style: {
+                      display: 'flex', gap: 8, color: theme.muted, fontSize: 10,
+                      fontFamily: MONO,
+                    },
+                  },
+                    h('span', null, session.id.slice(0, 8)),
+                    // 原来这里有两个手动打标按钮（【续】/【已交接】），已删。
+                    // 理由：作用只是给会话标题加前缀，看完就忘，不改变任何实际状态；
+                    // panel.html 当初写独立窗口时就没加这两个按钮；
+                    // 宿主已有自动打标——交接档写 board.relayPending，新会话认领时
+                    // processRelayAuto 会自动给源会话标【已交接】、接手会话标【续】。
+                    // markRelay 函数和 title 路由保留，自动打标链路还要用 buildRelayLabel。
+                    h('span', {
+                      style: {
+                        marginLeft: 'auto',
+                        color: theme.muted,
+                      },
+                    }, fmtBytes(session.bytes)),
+                    compactions > 0 && h('span', {
+                      style: { color: compactWarn ? theme.doing : theme.muted },
+                    }, '已压 ' + compactions + ' 次' + (compactWarn ? ' · 建议交接' : '')),
+                    h('span', { style: { width: 56, textAlign: 'right' } }, ago(session.mtime)),
+                  ),
+                )}),
+            // 折叠提示：还有几个会话没摆出来。点一下展开（按 mtime 倒序，新的在前）。
+            (hiddenSessions > 0 || showAllSessions && sessions.length > SESSION_LIMIT) && h('button', {
+              key: 'more',
+              onClick: () => setShowAllSessions((prev) => !prev),
+              style: {
+                marginTop: 2, padding: '1px 7px', borderRadius: 5, fontSize: 10,
+                cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+                color: theme.muted, background: 'transparent',
+                border: '1px dashed ' + theme.border,
+              },
+            }, showAllSessions
+              ? '收起（只看最新的 ' + SESSION_LIMIT + ' 个）'
+              : '展开全部 ' + sessions.length + ' 个（还有 ' + hiddenSessions + ' 个没列）'),
+            // 剪贴板写不进去时（非 HTTPS / 权限被拒）把全文摊在这里让人自己选，
+            // 比只回一句「复制失败」有用得多。只在 manual 档出现，平时不占地方。
+            bootword && h('div', {
+              key: 'bootwordtext',
+              style: { marginTop: 6 },
+            },
+              h('div', {
+                style: { color: theme.muted, fontSize: 10, marginBottom: 3 },
+              }, '开机词全文（全选复制）：'),
+              h('textarea', {
+                readOnly: true,
+                value: bootword,
+                rows: 8,
+                onFocus: (event) => event.target.select(),
+                style: {
+                  width: '100%', padding: '4px 6px', borderRadius: 5, fontSize: 10,
+                  fontFamily: MONO, lineHeight: 1.5, resize: 'vertical',
+                  background: theme.alt, color: theme.text,
+                  border: '1px solid ' + theme.border, outline: 'none',
+                  WebkitAppRegion: 'no-drag',
+                },
+              }),
+            ),
+          ]),
+
+          toast && h('div', { style: { padding: '6px 13px', color: theme.doing } }, toast),
+        ),
+      )
+    }
+
+    function apply(ctx) {
+      if (document.getElementById(MOUNT_ID)) return
+      // 只存 ctx，工作区根交给 currentWorkspacePath() 每次现算（会话随时可能切走）。
+      BTX = ctx
+      const host = document.createElement('div')
+      host.id = MOUNT_ID
+      document.body.appendChild(host)
+      createRoot(host).render(h(Panel, { ctx }))
+    }
+
+    exports.apply = apply
+    exports.inject = ['connection', 'sessions', 'workspaces']
+    return module.exports
+  },
+})

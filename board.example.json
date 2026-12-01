@@ -1,0 +1,30 @@
+{
+  "project": "我的项目（示例）",
+  "mainline": "把这份模板改成你自己的：改 project / mainline，删掉示例卡换成真卡，另存为 board.json",
+  "butler": {},
+  "cards": [
+    {
+      "id": "example-1",
+      "title": "示例：改掉 project 和 mainline",
+      "status": "todo",
+      "created": "2026-01-01T00:00:00.000Z",
+      "note": "这是示例，删掉换成你自己的。todo = 还没开工。id 故意用 example- 开头：板上的卡号从 c1 起，示例卡不占号，删掉也不会留洞。用 CLI 建卡（node scripts/butler.mjs add \"标题\"）它会自己发号。"
+    },
+    {
+      "id": "example-2",
+      "title": "示例：把这张卡换成你自己要做的事",
+      "status": "todo",
+      "created": "2026-01-01T00:00:00.000Z",
+      "note": "这是示例，删掉换成你自己的。写清「做什么、已知什么、走哪条路、怎么算验收」，派给工人时才不用来回问。"
+    },
+    {
+      "id": "example-3",
+      "title": "示例：把这份模板另存为 board.json",
+      "status": "done",
+      "created": "2026-01-01T00:00:00.000Z",
+      "note": "这是示例，删掉换成你自己的。done = 已经收工；不想看历史就归档（面板上的「归档」或 CLI 的 archive）。"
+    }
+  ],
+  "proposals": [],
+  "updated": "2026-01-01T00:00:00.000Z"
+}

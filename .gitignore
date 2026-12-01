@@ -1,0 +1,33 @@
+node_modules/
+dist/
+*.log
+*.tgz
+_tmp/
+titles.json
+session-titles.json
+session-compaction.json
+# 本地派卡凭据，绝不能提交
+.butler-token
+# board.json 的跨进程写锁 + 写请求幂等账本（运行时产物，见 src/dsh-butler/board-lock.js）
+*.lock
+*.lock.stale-*
+*.idem.json
+board.json.tmp-*
+# 板本身是本机数据：真实卡、真实会话 id 全在里面。
+# 新用户要的是 board.example.json，不是别人机器上的板。
+board.json
+# 改板前的备份。每次改卡都会生成一份，不进 git：
+# 2026-11-07 清掉 12 个旧备份时发现它们全被跟踪着，占了快 1MB。
+# 保留最近三个够用，历史版本在 git 里本来就有。
+board.json.bak-*
+# 交接档 / 审计流水 / 运行态目录：都是本机运行时产物，不是源码
+handoff/
+audit/
+state/
+state_tmp/
+# 临时探针 / 一次性脚本
+.tmp-*.mjs
+board.json.probe*
+__probe*
+# 审计流水的旧备份，也不进 git
+*.jsonl.bak-*

@@ -1,0 +1,3987 @@
+import { randomUUID } from 'node:crypto'
+import { realpathSync, statSync } from 'node:fs'
+import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import zlib from 'node:zlib'
+import { appendAutoApprove } from './audit-log.js'
+import { withFileLock } from './board-lock.js'
+import { isGeneratedId, nextId, usedNumbers } from './card-ids.js'
+import { resolveDataDir } from './data-dir.js'
+
+export const name = 'dsh-butler'
+// sessionController 故意不写进这里：inject 是强依赖，宿主没这个服务的话整个插件都起不来，
+// 而面板（state/board/titles/panel）根本不需要它。改成 apply 里用 ctx.inject 软订阅，
+// 宿主有就拿到手，没有就只是派卡/改名这两条路报「不可用」，插件照常起。
+export const inject = ['webServer', 'connection']
+
+const ROUTE = '/butler/api'
+const HERE = dirname(fileURLToPath(import.meta.url))
+// 压缩次数不需要秒级新鲜度，60 秒一次够用，避免每轮轮询重解日志。
+const COMPACTION_TTL_MS = 60_000
+
+// —— 执行结算（t32）——
+// 会话跑完要在会话日志里留一条 turn/end，卡据此从「在做」推到「待验收」。
+// 结算不是实时需求（等人来看的活），60 秒一轮足够，别去挤 state 的响应时间。
+const SETTLE_INTERVAL_MS = 60_000
+// 一轮最多结算多少张卡 / 多少块板：卡多的时候不能把整轮拉成几十秒。
+const SETTLE_MAX_CARDS = 20
+const SETTLE_MAX_BOARDS = 20
+// 只读日志尾部这么多字节。turn/end 是最后写的，尾部一定够；读到的是「最近几轮」，
+// 正好也是判断「最后有没有配对 turn/end」要的那一段。
+const SETTLE_TAIL_BYTES = 512 * 1024
+// 日志多久没动就认作断了。实测 952 个真实轮次里，一轮之内的最长静默是 9 分 19 秒
+// （等一个慢工具回话），所以 30 分钟留了三倍余量，正常跑着的会话不会被误判成中断。
+const SETTLE_STALE_MS = 30 * 60 * 1000
+// —— 三档判活 ——
+// 刚派出去的会话不能被判死：派卡到会话落盘、起第一个 turn 之间有一段窗口，
+// 这段时间里日志文件可能还不存在、或者刚建好还是空的，任何「没活动」的判定都是假的。
+const SESSION_START_GRACE_MS = 30_000
+// 待结算的卡在「会话已经不在跑」之后还要静默多久才算超时。
+// 跟 SETTLE_STALE_MS（30 分钟兜底上限）不是一回事：那个是「多久没动就认作断了」，
+// 这个是「已经确认它不在了，再等多久就收摊」，所以更短。
+const STALE_PENDING_SETTLE_MS = 10 * 60_000
+// 结算那把锁的超时。结算在锁里要读最多 SETTLE_MAX_CARDS 张卡的会话日志（每张最多读
+// 512KB 尾巴），默认 10 秒不够；超时会让整轮结算白跑（settleRound 吞错，看着像「没结算」）。
+// 60 秒够 20 张卡慢慢读，又不至于真出问题时要人等太久。
+const SETTLE_LOCK_TIMEOUT_MS = 60_000
+// turn/end 的 reason.kind → 卡该去的状态。
+// 实测（全机 4272 条 turn/end）只有下面五种：
+//   completed 4084 / error 89 / aborted 72 / interrupted 26 / blocked 1
+// 前四种是任务卡里定的口径（completed → review，其余 → todo 可重派）。
+// 第五种 blocked 是实测多出来的（seq 929 那一条）：这一轮是被卡住的（等审批/等人回话），
+// 会话已经不在跑，但也不是「干完了」，更不是「报错」。板上本来就有 blocked 这个档位，
+// 语义一模一样（「卡住了，要人来看」的报警，不是终态），所以直接落到 blocked，
+// 比让它永远停在 doing、用户根本不知道要来看，强得多。
+// 表里没有的 kind（宿主以后又加了新值）一律不结算——认不出就不猜。
+const SETTLE_KIND_STATUS = {
+  completed: 'review',
+  error: 'todo',
+  aborted: 'todo',
+  interrupted: 'todo',
+  blocked: 'blocked',
+}
+
+// —— 卡监督（t44）——
+// settle 每轮只回答「跑完没有」，running 一律跳过，等于不看它在干什么。
+// 这里补的是「读日志尾部 → 看最近碰了哪些文件 → 跟卡上的 scope 比」。
+//
+// 连续多少步没写过文件就算空转。8 步是量出来的：本工区的工人改一次源码通常是
+// 读(3~5 步) + 写(1~2 步) 这样交替，一轮活里最长的一次纯读段是 6 步；
+// 取 8 给两倍余量，正常干活不会被误报成空转。
+const WATCH_STALL_STEPS = 8
+// 空转判定的最小观察窗：派出后这段时间内即使连续读也不报。
+// 理由：工人开局必然要摸清现状（读卡、读 scope、读要改的文件、读测试口径），
+// 8 步门槛在派出后两分钟就满足了，实测每条提醒都是误报。
+// 15 分钟 = 一次正常「摸清+动手」的节奏；真的卡死的卡在 15 分钟后照样报。
+const WATCH_STALL_MIN_AGE_MS = 15 * 60_000
+// card.watch.recentTools 记几个工具名。5 个够看出「它在干嘛」（读?搜?跑命令?），
+// 又不至于把 watch 撑成一份日志。
+const WATCH_RECENT_TOOLS = 5
+
+// —— 盯卡提醒（t25）——
+// 光有角标不够：角标得有人去看 board 才看得见，而「想起来去看 board」正是
+// 这个项目反复栽跟头的那件事（11-04 两次，一次四小时没人看）。
+// 所以异常要主动推给管家会话，不指望人想起来。
+//
+// 同一张卡多久最多提醒一次。30 分钟对齐「每半小时抽查一次」的节奏：
+// 提醒次数跟人该看的次数一致，多了就是刷屏，少了就漏。
+const WATCH_ALERT_GAP_MS = 30 * 60_000
+
+// 会写文件的工具：只有这些算「这一步写了东西」。
+// 为什么只认写：守则明说「读到就够了」，读别处的文件是允许的；
+// 把读也算进越界，每张卡都会因为读 board.json / AGENTS.md 立刻报 out-of-scope，
+// 那份报警就没用了。空转同理——「只在读」本来就是空转的定义。
+const WATCH_WRITE_TOOLS = new Set([
+  'write', 'edit', 'multiedit', 'multi_edit', 'apply_patch', 'applypatch',
+  'create_file', 'str_replace_editor', 'delete_file', 'move_file', 'notebook_edit',
+])
+// 命令行工具：工具名本身看不出写没写，得看命令内容（见 WATCH_SHELL_WRITE_RE）。
+// 注意：这里只用来判「这一步算不算写过」，**不从命令串里抽路径**——
+// 工人守则要求跑 scripts/sync-plugin.ps1 同步 profile，那个路径天生在 scope 外，
+// 从命令串抽路径会让每次合法同步都报越界，报警就没人看了。
+const WATCH_SHELL_TOOLS = new Set(['pwsh', 'powershell', 'bash', 'sh', 'shell', 'run_command', 'terminal', 'exec', 'cmd'])
+// 命令行里出现这些就是在写盘：重定向、PowerShell 的写文件 cmdlet、常见的复制/移动/删除、
+// git 落盘动作（add/commit 会动 .git 索引和工作区）。
+const WATCH_SHELL_WRITE_RE = /(^|[\s;|&(])(set-content|out-file|add-content|new-item|copy-item|move-item|remove-item|rename-item|mkdir|touch|tee|cp|mv|rm)\b|\s>>?\s|\|\s*out-file\b|git\s+(add|commit|checkout|apply|stash)\b/i
+// 参数里哪些键装的是文件路径。工具不同叫法不同：file_path / path / dir / target / files。
+const WATCH_PATH_KEY_RE = /^(path|paths|file|files|file_path|filepath|file_paths|notebook_path|dir|directory|folder|cwd|target|targets|destination|dest|source|sources|output|out)$/i
+
+/** $DSH_HOME，默认 ~/.dsh */
+function dshHome() {
+  return process.env.DSH_HOME || join(homedir(), '.dsh')
+}
+
+/**
+ * DSH 的核心状态文件。**只读，绝不写**——写坏了整个工作区列表会崩。
+ * global.archivedSessionIds 记着「用户已经归档、不想再看到」的会话。
+ */
+function workspaceStatePath() {
+  return join(dshHome(), 'storages', 'workspace.json')
+}
+
+/**
+ * 会话 id 有两种写法：目录名可能是裸 uuid，也可能是 `session-<uuid>`；
+ * 归档表里统一是后者。比较前把前缀抹掉，两边才对得上。
+ */
+export function normalizeSessionId(value) {
+  return String(value ?? '').replace(/^session-/, '')
+}
+
+/**
+ * 读归档会话 id 集合。文件不存在 / JSON 坏了 / 字段缺失 / 类型不对，
+ * 一律当空集合——读失败只能少过滤，不能把整个会话列表拖挂。
+ * 读盘容错风格照 readTitles/readCompactionCache：catch 掉返回兜底值。
+ */
+export async function readArchivedSessionIds() {
+  try {
+    const state = await readJson(workspaceStatePath())
+    const ids = state?.global?.archivedSessionIds
+    if (!Array.isArray(ids)) return new Set()
+    return new Set(ids.map(normalizeSessionId).filter(Boolean))
+  } catch {
+    return new Set()
+  }
+}
+
+/**
+ * 会话目录按 cwd 编码：`--` + 路径（盘符冒号去掉、分隔符变 `-`、
+ * 非 [A-Za-z0-9._-] 的字符写成 `~` + 4 位大写十六进制）+ `--`。
+ * 例：C:\Users\x\default-workspace -> --C-Users-x-default-workspace--
+ */
+export function encodeCwd(cwd) {
+  const norm = String(cwd).replace(/[\\/]+$/, '')
+  let out = ''
+  for (const ch of norm) {
+    if (ch === '\\' || ch === '/') {
+      out += '-'
+    } else if (ch === ':') {
+      continue
+    } else if (/[A-Za-z0-9._-]/.test(ch)) {
+      out += ch
+    } else {
+      out += '~' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')
+    }
+  }
+  return '--' + out + '--'
+}
+
+const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
+
+/**
+ * 会话日志是「多帧 zstd 拼接」的 jsonl，Node 一次只解第一帧，
+ * 所以按魔数切开一帧一帧解。只读文件头，够拿到标题和第一句人话。
+ */
+async function readSessionHead(file, maxBytes = 262144) {
+  const handle = await open(file, 'r')
+  try {
+    const buf = Buffer.alloc(maxBytes)
+    const { bytesRead } = await handle.read(buf, 0, maxBytes, 0)
+    return buf.subarray(0, bytesRead)
+  } finally {
+    await handle.close()
+  }
+}
+
+function decodeFrames(buf, maxFrames = 40) {
+  const starts = []
+  for (let i = 0; i + 4 <= buf.length; i += 1) {
+    if (
+      buf[i] === ZSTD_MAGIC[0] && buf[i + 1] === ZSTD_MAGIC[1] &&
+      buf[i + 2] === ZSTD_MAGIC[2] && buf[i + 3] === ZSTD_MAGIC[3]
+    ) {
+      starts.push(i)
+    }
+  }
+  let text = ''
+  for (let i = 0; i < Math.min(starts.length, maxFrames); i += 1) {
+    const from = starts[i]
+    const to = i + 1 < starts.length ? starts[i + 1] : buf.length
+    try {
+      text += zlib.zstdDecompressSync(buf.subarray(from, to)).toString('utf8')
+    } catch {
+      /* 切歪了，跳过这一帧 */
+    }
+  }
+  return text
+}
+
+const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()
+
+// 标题轴（参考 09 篇 §4）。接力轴前缀放最前、主线名永远在尾段。
+// 字节预算（最保守档 ≤59，覆盖宿主的 min(80−前缀,64)）：
+//   整条 label = 前缀 + 主线名，控制在 ≤59 字节内 → 主线名预算 = 59 − 前缀字节。
+//   【续】=3B → 主线 ≤56B；【已交接】=15B → 主线 ≤44B。两条都落进「最终形态
+//   带【完成】【续】共 21B 前缀 ⇒ 80−21=59」那一档之内，不会被宿主再截一次。
+const RELAY_PREFIX = { cont: '【续】', handed: '【已交接】' }
+const RELAY_LABEL_BYTES = 59
+
+// 派卡时给会话起的标题（t43）：「卡id · 卡标题」。
+// 为什么也要卡字节：标题栏是同一个宿主字段，超了会被它自己再截一次，
+// 那时候截断点落在哪就不由我们决定了（可能把「·」切成半个字符）。
+// 用跟交接轴一样的 59B 预算，最保守档，跟 RELAY_LABEL_BYTES 一个理由。
+const DISPATCH_TITLE_BYTES = 59
+
+/** 按 UTF-8 字节上限截断，不把中文/emoji 切成半个字符 */
+export function truncateUtf8Bytes(text, maxBytes) {
+  let str = String(text ?? '')
+  while (Buffer.byteLength(str, 'utf8') > maxBytes && str.length > 0) {
+    str = str.slice(0, -1)
+  }
+  return str
+}
+
+/** 拼交接轴标签：前缀(接力轴)+ 净化后的主线名(尾段)。kind: 'cont'=【续】/ 'handed'=【已交接】 */
+export function buildRelayLabel(kind, mainline) {
+  const prefix = RELAY_PREFIX[kind] ?? '【续】'
+  const baseBudget = RELAY_LABEL_BYTES - Buffer.byteLength(prefix, 'utf8')
+  const base = truncateUtf8Bytes(clean(mainline), baseBudget)
+  return { prefix, mainline: base, label: prefix + base }
+}
+
+/** 从会话日志头部认人：子代理有 label，普通会话有 title，兜底用第一句人话 */
+export function summarizeSessionText(text) {
+  let label = ''
+  let title = ''
+  let firstUser = ''
+  let origin = ''
+  for (const line of text.split('\n')) {
+    if (!line) continue
+    let record
+    try {
+      record = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (record.type === 'session') {
+      origin = record.origin ?? ''
+    } else if (record.type === 'subagent/descriptor') {
+      label = record.data?.label ?? label
+    } else if (record.type === 'session/title') {
+      title = record.data?.title ?? title
+    } else if (record.type === 'user/message' && !firstUser) {
+      const joined = (record.data?.content ?? []).map((part) => part?.text ?? '').join(' ')
+      if (joined && !joined.startsWith('<system-reminder>')) firstUser = joined
+    }
+  }
+  return { label: clean(label), title: clean(title), firstUser: clean(firstUser), origin }
+}
+
+async function describeSession(file) {
+  try {
+    return summarizeSessionText(decodeFrames(await readSessionHead(file)))
+  } catch {
+    return { label: '', title: '', firstUser: '', origin: '' }
+  }
+}
+
+const ZSTD_MAGIC_BUF = Buffer.from(ZSTD_MAGIC)
+
+/** 全量切帧：日志里可能有假魔数，切歪的帧往后并一帧重试，仍解不开就跳过 */
+function decodeAllFrames(buf) {
+  const starts = []
+  let at = buf.indexOf(ZSTD_MAGIC_BUF)
+  while (at >= 0) {
+    starts.push(at)
+    at = buf.indexOf(ZSTD_MAGIC_BUF, at + 1)
+  }
+  let text = ''
+  let i = 0
+  while (i < starts.length) {
+    let stepped = false
+    for (let span = 1; span <= 4 && i + span <= starts.length; span += 1) {
+      const from = starts[i]
+      const to = i + span < starts.length ? starts[i + span] : buf.length
+      try {
+        text += zlib.zstdDecompressSync(buf.subarray(from, to)).toString('utf8')
+        i += span
+        stepped = true
+        break
+      } catch {
+        /* 切歪了（假魔数），并上下一帧再试 */
+      }
+    }
+    if (!stepped) i += 1
+  }
+  return text
+}
+
+/**
+ * 读日志尾部（默认最后 512KB）。turn/end 是会话跑完才写的，只在尾部，
+ * readSessionHead 那种读头的办法永远看不到它。
+ *
+ * 从末尾往前读，但起点要往前挪到最近一个 zstd 魔数上：尾巴里第一帧几乎必然是被
+ * 截断的半帧，硬解只会抛错；对齐到魔数以后，除了那一帧（解不开，decodeAllFrames
+ * 自己会跳过）之外都是完整帧。
+ *
+ * 文件比 maxBytes 小时整份读，等于「小日志走全量」，不特殊处理。
+ */
+async function readSessionTail(file, maxBytes = SETTLE_TAIL_BYTES) {
+  const handle = await open(file, 'r')
+  try {
+    const { size } = await handle.stat()
+    if (size <= 0) return { buf: Buffer.alloc(0), complete: true }
+    const want = Math.min(size, Math.max(4, maxBytes))
+    const from = size - want
+    const buf = Buffer.alloc(want)
+    const { bytesRead } = await handle.read(buf, 0, want, from)
+    const sliced = buf.subarray(0, bytesRead)
+    // 从头开始读的（文件本来就小）：第一个魔数就在 0 位，不用挪。
+    if (from === 0) return { buf: sliced, complete: true }
+    // 截断读：把起点对齐到魔数，前面那半帧直接丢掉。
+    const at = sliced.indexOf(ZSTD_MAGIC_BUF)
+    if (at < 0) return { buf: Buffer.alloc(0), complete: false }
+    return { buf: sliced.subarray(at), complete: false }
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * 从一段解压出来的 jsonl 里找「最后一个轮次事件」。
+ *
+ * 判活只认 turn/start 和 turn/end 的先后：
+ *   - 最后一条是 turn/end → 这一轮结束了，按 reason.kind 结算
+ *   - 最后一条是 turn/start → 新的一轮还在跑，**不结算**
+ *   - 一条都没有 → 没得判断，不结算
+ * 别的记录（step/tool/assistant…）一概不看：它们跟「跑没跑完」没有确定关系。
+ */
+export function findLastTurnEvent(text) {
+  let last = null
+  for (const line of String(text ?? '').split('\n')) {
+    if (!line || !line.includes('turn/')) continue
+    let record
+    try {
+      record = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (record?.type === 'turn/start') {
+      last = { kind: 'start', turn: record.data?.turn ?? null, time: record.time ?? null }
+    } else if (record?.type === 'turn/end') {
+      last = {
+        kind: 'end',
+        turn: record.data?.turn ?? null,
+        time: record.time ?? null,
+        reason: String(record.data?.reason?.kind ?? ''),
+      }
+    }
+  }
+  return last
+}
+
+/**
+ * 最后一条轮次事件之后，输入队列里还排着活吗。
+ *
+ * 为什么需要：findLastTurnEvent 只看 turn/start 和 turn/end 的先后，可日志里还有第三种
+ * 跟「马上要起新轮」直接相关的记录——agent/inbox/spliced（一条排队消息插进输入队列）。
+ * 真实的顺序是
+ *   turn/end → agent/inbox/spliced → （窗口）→ 新的 turn/start
+ * 窗口里最后一条**轮次**事件仍然是 turn/end，只认轮次事件的判活就会把这段误判成「这一轮结束了」。
+ * 实测本工区 31 个会话：46 个这样的窗口，中位 73.7 秒、26 个超过 60 秒——正好能落进
+ * settle 的 60 秒一轮里，所以在结算前必须再看一眼队列。
+ *
+ * data.target 的两种语义（证据在下面 say/queue 那段注释里）：
+ *   next-turn = followup/queue，排到这一轮后面
+ *   next-step = steer，插到下一步边界
+ * 两种都算「队列里有活」。
+ *
+ * **只认 inserted 非空的记录**：实测同一个 type 也用来表示「队列里的东西被取走了」，
+ * 那种记录带 removedCount、inserted 是空数组（本工区真日志里就这么写的）。把它也算成
+ * 排队中的活，那就成了「跑完的轮次永远判不出结束」，方向正好反了。
+ *
+ * 纯函数：不读文件、不解析时间字符串、不做 IO。坏行跳过，跟 findLastTurnEvent 一个口径。
+ *
+ * @returns {{queued: boolean, count: number, targets: string[], lastSeq: number|null, lastTime: number|null}}
+ */
+export function parseQueuedInputAfterTurnEnd(text) {
+  let lastTurnAt = -1 // 最后一条轮次事件（turn/start 或 turn/end）的行号
+  const spliced = []
+  const lines = String(text ?? '').split('\n')
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (!line) continue
+    // 先粗筛：一行既不像轮次事件也不像 spliced，就别 JSON.parse 了。
+    const maybeTurn = line.includes('turn/start') || line.includes('turn/end')
+    const maybeSpliced = line.includes('agent/inbox/spliced')
+    if (!maybeTurn && !maybeSpliced) continue
+    let record
+    try {
+      record = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (record?.type === 'turn/start' || record?.type === 'turn/end') {
+      lastTurnAt = i
+      continue
+    }
+    if (record?.type !== 'agent/inbox/spliced') continue
+    const inserted = Array.isArray(record?.data?.inserted) ? record.data.inserted : []
+    // 空 inserted = 消费/移除，不是排队。
+    if (!inserted.length) continue
+    spliced.push({
+      index: i,
+      target: String(record?.data?.target ?? ''),
+      seq: Number.isFinite(Number(record?.seq)) ? Number(record.seq) : null,
+      time: Number.isFinite(Number(record?.time)) ? Number(record.time) : null,
+    })
+  }
+  const after = spliced.filter((item) => item.index > lastTurnAt)
+  return {
+    queued: after.length > 0,
+    count: after.length,
+    targets: [...new Set(after.map((item) => item.target).filter(Boolean))],
+    lastSeq: after.length ? after[after.length - 1].seq : null,
+    lastTime: after.length ? after[after.length - 1].time : null,
+  }
+}
+
+/**
+ * 判一个会话是不是还活着——三档，不是两档。
+ *
+ * 返回 { determined, alive, reason }：
+ *   determined=false  判不了（宿主没告诉我们它有哪些会话），调用方不许结算
+ *   alive=true        宿主说它正在跑 turn
+ *   alive=false       宿主还能列出来，但没在跑（idle）；或者列都列不出来（missing）
+ *
+ * 为什么要 determined：以前 session.list 读不到时，代码直接当 running，
+ * 「行为对但语义不清」——后面的人看不出这里到底是「确认在跑」还是「不知道」。
+ * 分开之后，调用方遇到 determined=false 能明确地「这轮跳过」，而不是靠猜。
+ *
+ * index（SessionLivenessIndex）的形状：
+ *   known          boolean          宿主能不能报出会话清单；false 时不许结算
+ *   running        Set<string>      正在跑 turn 的会话 id
+ *   listed         Set<string>      还列得出来的会话 id（比 running 宽）
+ *   lastActivity   Map<string,number>  每个会话最后一次活动时间戳（epoch ms），可选
+ *
+ * @param {string} sessionId
+ * @param {{known?: boolean, running?: Set<string>, listed?: Set<string>, lastActivity?: Map<string, number>}} index
+ */
+export function isExecutionAlive(sessionId, index) {
+  // 先挡住「没有 id」：没有 id 就没有会话，这是确定的不活（不是判不了）。
+  if (sessionId === undefined || sessionId === '') {
+    return { determined: true, alive: false, reason: 'no-session-id' }
+  }
+  // 宿主报不出清单：判不了，谁也不许据此结算。
+  if (!index || !index.known) return { determined: false, alive: false, reason: 'liveness-unknown' }
+  const running = index.running instanceof Set ? index.running : null
+  if (running && running.has(sessionId)) return { determined: true, alive: true, reason: 'session-running' }
+  const listed = index.listed instanceof Set ? index.listed : null
+  if (listed && listed.has(sessionId)) return { determined: true, alive: false, reason: 'session-idle' }
+  return { determined: true, alive: false, reason: 'session-missing' }
+}
+
+/**
+ * 待结算的卡是不是已经「静默超时」——可以收摊了。
+ *
+ * 三个条件全满足才是 stale：
+ *   1. 会话那边已经确实结束了（sessionEnded === true，即判定过 alive=false）
+ *   2. 从派出去到现在至少过了 thresholdMs（给刚派出去的卡留起步宽限）
+ *   3. 从「最后一次活动」到现在至少过了 thresholdMs
+ *
+ * 第 3 条里的 last 是 `Math.max(startedAt, lastActivityAt)`——**这是核心，别改坏**。
+ * c40 那次误判（2026-11-07）就是缺了它：05:40 派出，06:17 因为「从派出到现在超过阈值」
+ * 被判 interrupted，可那个会话的日志一直写到 11:03，判完又活了 4 小时 47 分才交活。
+ * 只要还有活动证据（lastActivityAt 比 startedAt 新），就绝不算超时。
+ *
+ * @param {{sessionEnded?: boolean, startedAt?: number, lastActivityAt?: number, now?: number, thresholdMs?: number}} input
+ */
+export function isStalePendingSettlement(input) {
+  const src = input ?? {}
+  if (src.sessionEnded !== true) return false
+  const thresholdMs = src.thresholdMs ?? STALE_PENDING_SETTLE_MS
+  // 阈值必须是正的有限数：0 / NaN / 负数都等于「立刻超时」，那是灾难，直接不判。
+  if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) return false
+  if (!Number.isFinite(src.startedAt) || src.startedAt <= 0) return false
+  const now = Number(src.now ?? Date.now())
+  if (!Number.isFinite(now)) return false
+  if (now - src.startedAt < thresholdMs) return false
+  const lastActivityAt = Number(src.lastActivityAt)
+  const last = Math.max(src.startedAt, Number.isFinite(lastActivityAt) ? lastActivityAt : 0)
+  return now - last >= thresholdMs
+}
+
+/**
+ * 判一个会话现在是什么状态。返回：
+ *   { state: 'running' }                      还在跑 / 读不出来 —— 一律不结算
+ *   { state: 'ended', reason, turn, at }      这一轮结束了，reason 是 reason.kind
+ *   { state: 'stale' }                        日志长时间没动又找不到 turn/end，认作断了
+ *
+ * 宁可不结算也不猜：读不到日志、日志坏了、解不出任何 turn 事件，全部落到 running。
+ * 理由很直接——把还在跑的会话误判成「干完了」，比这张卡一直卡在「在做」糟得多。
+ *
+ * 顺手带回另外两个字段，给 settle 里的卡监督复用（t44）：
+ *   text    已经解压出来的日志尾部原文——监督要抽 tool/call，别为同一个文件再读一遍
+ *   idleMs  日志 mtime 到现在过了多久——running 的卡靠它算「空转多少分钟」
+ * text 在「读不到 / 解不开」时是空字符串，调用方据此跳过监督，不当成「它没干活」。
+ */
+export async function readSessionVerdict(file, options = {}) {
+  const nowMs = options.nowMs ?? Date.now()
+  const staleMs = options.staleMs ?? SETTLE_STALE_MS
+  const notAlive = (reason) => ({ determined: true, alive: false, reason })
+  if (!file) {
+    // 没有日志文件 = 宿主的会话清单里没有它。这是「确定的不活」，不是「判不了」。
+    return { state: 'running', liveness: notAlive('session-missing'), why: '没有日志文件', text: '', idleMs: null }
+  }
+
+  let info
+  try {
+    info = await stat(file)
+  } catch {
+    return { state: 'running', liveness: notAlive('session-missing'), why: '日志文件读不到', text: '', idleMs: null }
+  }
+  const idleMs = Math.max(0, nowMs - info.mtimeMs)
+  // 派出去的时刻：结算调用方从 card.dispatchedAt 传进来。没传就退回「只看 mtime」的老路，
+  // 这样不带 startedAt 的调用方（旧测试、手工排查）行为不变。
+  const startedAt = Number.isFinite(Number(options.startedAt)) && Number(options.startedAt) > 0
+    ? Number(options.startedAt)
+    : 0
+
+  let text = ''
+  try {
+    const { buf } = await readSessionTail(file, options.tailBytes ?? SETTLE_TAIL_BYTES)
+    text = decodeAllFrames(buf)
+  } catch {
+    // 日志损坏/正在写：解不出来就当还在跑，绝不猜完成。
+    // 判不了 = determined:false，调用方据此不结算。
+    return {
+      state: 'running',
+      liveness: { determined: false, alive: false, reason: 'liveness-unknown' },
+      why: '日志解不开',
+      text: '',
+      idleMs,
+    }
+  }
+
+  const last = findLastTurnEvent(text)
+  // 最后一次活动的证据：日志文件 mtime、调用方给的 lastActivityAt、最后一条轮次事件的时间，取最大。
+  // c40 那次误判就死在这——只要还有活动证据比派出时刻新，就绝不算超时。
+  const lastEventAt = Number(last?.time)
+  const givenActivityAt = Number(options.lastActivityAt)
+  const lastActivityAt = Math.max(
+    info.mtimeMs,
+    Number.isFinite(givenActivityAt) ? givenActivityAt : 0,
+    Number.isFinite(lastEventAt) ? lastEventAt : 0,
+  )
+  // 宿主给的会话清单（可选）。传了就把它当第一道闸：判不了（determined=false）一律不结算，
+  // 宿主说还在跑（alive=true）也一律不结算——宿主比日志可信。
+  // 没传（老调用方）就只靠日志，行为不变。
+  let liveness = null
+  if (options.liveness && options.sessionId !== undefined) {
+    liveness = isExecutionAlive(String(options.sessionId ?? ''), options.liveness)
+    if (!liveness.determined) {
+      return { state: 'running', liveness, why: '宿主没给出会话清单，判不了', text, idleMs, lastActivityAt }
+    }
+    if (liveness.alive) {
+      return { state: 'running', liveness, why: '宿主说这一轮还在跑', text, idleMs, lastActivityAt }
+    }
+  }
+  const livenessOf = (reason) => (reason === 'session-running'
+    ? { determined: true, alive: true, reason }
+    : notAlive(reason))
+
+  if (last?.kind === 'end') {
+    const reason = last.reason
+    // 闸门：最后一条轮次事件是 turn/end，但那之后还有排队的输入（agent/inbox/spliced）。
+    // 真实日志的顺序是 turn/end → spliced → （几十秒到几十分钟的窗口）→ 新的 turn/start，
+    // 窗口里只看轮次事件就会把「马上要接着干」判成「这一轮结束了」，卡被误推到待验收。
+    // 所以先查队列，再谈结算——这一闸必须排在 reason 判定之前，否则 completed 直接就过去了。
+    const queuedInput = parseQueuedInputAfterTurnEnd(text)
+    if (queuedInput.queued) {
+      return {
+        state: 'running',
+        liveness: livenessOf('session-running'),
+        why: '队列里还有活，下一轮马上开始',
+        text,
+        idleMs,
+        lastActivityAt,
+      }
+    }
+    if (!Object.prototype.hasOwnProperty.call(SETTLE_KIND_STATUS, reason)) {
+      // 认不出的 kind（以后宿主加了新值）：不猜，保持在做，等人来看。
+      return {
+        state: 'running',
+        liveness: livenessOf('session-idle'),
+        why: '认不出的 turn/end 原因：' + (reason || '(空)'),
+        text,
+        idleMs,
+        lastActivityAt,
+      }
+    }
+    return {
+      state: 'ended',
+      liveness: livenessOf('session-idle'),
+      reason,
+      turn: last.turn,
+      at: last.time,
+      text,
+      idleMs,
+      lastActivityAt,
+    }
+  }
+
+  // 静默超时：两个条件同时满足才算——会话已经不在跑（这里就是最后一条是没配对的
+  // turn/start，或者干脆没有轮次事件），并且「最后一次活动」够久了。
+  //   · 传了 startedAt 走 isStalePendingSettlement（双重时间戳 + 起步宽限）
+  //   · 没传走老的 mtime 兜底，行为不变
+  // 刚派出去的 30 秒内一律不判死：会话可能还没起第一个 turn，文件也可能刚建好。
+  const staleNow = () => {
+    if (startedAt > 0) {
+      if (nowMs - startedAt < SESSION_START_GRACE_MS) return false
+      return isStalePendingSettlement({
+        sessionEnded: true,
+        startedAt,
+        lastActivityAt,
+        now: nowMs,
+        thresholdMs: staleMs,
+      })
+    }
+    return idleMs > staleMs
+  }
+
+  if (last?.kind === 'start') {
+    // 最后一条是 turn/start：这一轮没配对 turn/end，还在跑（alive=true）。
+    // 但要是日志已经很久没写了（进程被杀 / 机器睡了），这一轮其实回不来了，
+    // 认作中断，让卡回 todo 能重派——这就是静默超时兜底。
+    if (staleNow()) {
+      return { state: 'stale', liveness: notAlive('session-missing'), reason: 'interrupted', idleMs, lastActivityAt, text }
+    }
+    return { state: 'running', liveness: livenessOf('session-running'), why: '最后一轮还没结束', text, idleMs, lastActivityAt }
+  }
+
+  // 一段 turn 事件都没读到：可能截断读的窗口里正好没有，也可能日志还没写。
+  // 同样用静默超时兜底，其余情况保持 running。
+  if (staleNow()) {
+    return { state: 'stale', liveness: notAlive('session-missing'), reason: 'interrupted', idleMs, lastActivityAt, text }
+  }
+  return { state: 'running', liveness: livenessOf('session-running'), why: '日志里没有轮次事件', text, idleMs, lastActivityAt }
+}
+
+/** 解析一段可能是 JSON 字符串的入参；解不开就返回 null（不抛） */
+function parseMaybeJson(value) {
+  if (value && typeof value === 'object') return value
+  if (typeof value !== 'string') return null
+  try {
+    const parsed = JSON.parse(value)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 从一次工具调用的入参里把文件路径挑出来。
+ *
+ * 只认已知的路径键名（path / file_path / files / dir / target…），不靠"看着像路径"
+ * 去猜字符串——命令串、正则、正文里到处都带斜杠，猜出来的"路径"全是噪音。
+ */
+function collectCallPaths(args, depth = 0) {
+  const out = []
+  if (!args || typeof args !== 'object' || depth > 3) return out
+  if (Array.isArray(args)) {
+    for (const item of args) out.push(...collectCallPaths(item, depth + 1))
+    return out
+  }
+  for (const [key, value] of Object.entries(args)) {
+    if (typeof value === 'string') {
+      if (WATCH_PATH_KEY_RE.test(key) && value.trim()) out.push(value.trim())
+    } else if (value && typeof value === 'object') {
+      // files: [{ path: '...' }] 这种嵌套：键名本身也算，往下再翻一层。
+      if (Array.isArray(value) && WATCH_PATH_KEY_RE.test(key)) {
+        for (const item of value) if (typeof item === 'string' && item.trim()) out.push(item.trim())
+      }
+      out.push(...collectCallPaths(value, depth + 1))
+    }
+  }
+  return [...new Set(out)]
+}
+
+/**
+ * 从会话日志尾部文本里抽最近的 tool/call（工具名 + 参数里的文件路径 + step + 时间）。
+ *
+ * **只读传进来的 text，不碰磁盘。** readSessionVerdict 已经把尾部解成文本了，
+ * 调用方把它递进来即可——每轮最多 20 张卡，一张卡再读一遍 512KB 尾巴是不必要的 IO。
+ *
+ * 返回 {
+ *   calls: [{ name, step, time, paths, write, writePaths }],  // 日志顺序，旧→新
+ *   recentTools: string[],   // 最后几个工具名（去重，最多 WATCH_RECENT_TOOLS 个）
+ *   stepsSinceWrite: number, // 最后一次写盘之后又走了几个 tool/call
+ *   lastAt: number|null,     // 最后一次 tool/call 的时间戳
+ * }
+ *
+ * 「写了没有」的判定只认写工具和白名单里的命令行写动作（重定向 / Set-Content / git add…）。
+ * 读、搜、列目录都不算写——守则本来就允许「读别处的文件」，把读算成写会让空转永远测不出来。
+ */
+export function readSessionActivity(text) {
+  const calls = []
+  for (const line of String(text ?? '').split('\n')) {
+    if (!line || !line.includes('tool/call')) continue
+    let record
+    try {
+      record = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (record?.type !== 'tool/call') continue
+    const name = String(record.data?.name ?? '')
+    const lower = name.toLowerCase()
+    const args = parseMaybeJson(record.data?.arguments)
+    const paths = collectCallPaths(args)
+    const shell = WATCH_SHELL_TOOLS.has(lower)
+    const command = shell ? String(args?.command ?? args?.script ?? args?.cmd ?? '') : ''
+    const write = WATCH_WRITE_TOOLS.has(lower) || (shell && WATCH_SHELL_WRITE_RE.test(command))
+    calls.push({
+      name,
+      step: Number.isFinite(record.data?.step) ? record.data.step : null,
+      time: Number.isFinite(record.time) ? record.time : null,
+      paths,
+      write,
+      // 命令行工具的路径不从命令串里抽：守则要求跑 scripts/sync-plugin.ps1 同步 profile，
+      // 那个目标目录天生在 scope 外，抽出来会让每次合法同步都变成越界报警。
+      // 命令行只用来回答「这一步写过东西没有」，不回答「写了哪个文件」。
+      writePaths: write && !shell ? paths : [],
+    })
+  }
+
+  const recentTools = []
+  for (let i = calls.length - 1; i >= 0 && recentTools.length < WATCH_RECENT_TOOLS; i -= 1) {
+    const toolName = calls[i].name
+    if (!toolName || recentTools.includes(toolName)) continue
+    recentTools.unshift(toolName)
+  }
+
+  let lastWrite = -1
+  for (let i = 0; i < calls.length; i += 1) if (calls[i].write) lastWrite = i
+  const stepsSinceWrite = lastWrite < 0 ? calls.length : calls.length - 1 - lastWrite
+
+  return {
+    calls,
+    recentTools,
+    stepsSinceWrite,
+    lastAt: calls.length ? calls[calls.length - 1].time : null,
+  }
+}
+
+/**
+ * 把工具入参里的路径折成「相对工作区」的形式，好跟卡上的 scope 比。
+ *
+ * 卡上的 scope 是相对路径（`src/dsh-butler/index.js`、`test/`），工具入参里可能是
+ * 绝对路径（`D:\...\src\dsh-butler\index.js`），也可能就是相对的。
+ * 反斜杠统一成正斜杠、去 ./ 、小写——Windows 上大小写不该让比对失败。
+ *
+ * 返回 { rel, inWorkspace }：绝对路径落在工作区外面时 inWorkspace=false，
+ * rel 保留原样的绝对路径（这种写盘一律算 scope 外，没什么好含糊的）。
+ */
+function resolveWatchPath(raw, workspaceCwd) {
+  let p = String(raw ?? '').trim().replace(/\\/g, '/')
+  if (!p) return null
+  const cwd = String(workspaceCwd ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  const absolute = /^[A-Za-z]:\//.test(p) || p.startsWith('/')
+  if (absolute) {
+    if (cwd && p.toLowerCase().startsWith(cwd.toLowerCase() + '/')) {
+      return { rel: p.slice(cwd.length + 1).toLowerCase(), inWorkspace: true }
+    }
+    // 大小写不同的同一条绝对路径也要认（盘符/目录名的大小写不固定）
+    if (cwd && p.toLowerCase() === cwd.toLowerCase()) return { rel: '', inWorkspace: true }
+    return { rel: p.toLowerCase(), inWorkspace: false }
+  }
+  p = p.replace(/^\.\//, '').replace(/\/{2,}/g, '/')
+  // ../ 跑出工作区：不能算命中任何 scope，按工作区外处理。
+  if (p.startsWith('../') || p === '..') return { rel: p.toLowerCase(), inWorkspace: false }
+  return { rel: p.toLowerCase(), inWorkspace: true }
+}
+
+/**
+ * 把卡上的 scope（相对工作区的路径数组）折成绝对路径。
+ *
+ * 为什么现在就要：卡上 13 张的 scope 写的是 `src/dsh-butler/index.js` 这种相对路径，
+ * 能这么写全靠「板、工人会话、代码在同一个工作区」。板一旦挪到 ~/.dsh/butler/，
+ * 相对路径就没了基准——所以卡自己要记住派出去时的工作区（card.workspaceCwd），
+ * 这里按它把相对路径拼回绝对路径。以后做越界检测（拿工具入参的绝对路径跟这里比）
+ * 就用这一份口径，别在检测处另写一套拼法。
+ *
+ * 规则（故意很少）：
+ *   - scope 不是数组 / null → 返回 []，不抛（老卡没有这个字段是常态）
+ *   - 每项先 trim，空的跳过（`['', ' ]` 这种手搓数据不该拼出一个工作区根目录）
+ *   - 已是绝对路径原样返回（不 relative 化、不改大小写，检测要拿它比字面量）
+ *   - 相对路径按 workspaceCwd 拼，分隔符统一成正斜杠（跟 resolveWatchPath 一个口径）
+ *   - workspaceCwd 为空时，相对路径原样返回：没有基准就别编一个出来
+ *
+ * 不做越界判断：`../x` 拼出来落在工作区外面也照拼。判断是以后检测那一段的事，
+ * 这个函数只负责「相对 → 绝对」，判断错了最坏是检测误报，不该顺手把路径改掉。
+ */
+export function resolveScopePaths(scope, workspaceCwd) {
+  if (!Array.isArray(scope)) return []
+  const base = String(workspaceCwd ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  const out = []
+  for (const raw of scope) {
+    let item = String(raw ?? '').trim()
+    if (!item) continue
+    if (isAbsolutePath(item)) {
+      out.push(item)
+      continue
+    }
+    item = item.replace(/^\.\//, '').replace(/\\/g, '/')
+    out.push(base ? base + '/' + item : item)
+  }
+  return out
+}
+
+/** 相对路径是否落在卡的 scope 里：文件要精确命中，目录项（结尾带 /）按前缀命中 */
+function watchPathInScope(rel, scopeList) {
+  if (!rel) return false
+  for (const raw of scopeList) {
+    const entry = String(raw ?? '').trim().replace(/\\/g, '/').toLowerCase()
+    if (!entry) continue
+    const dir = entry.endsWith('/') || entry.endsWith('**') ? entry.replace(/\*+$/, '') : ''
+    if (dir) {
+      if (rel === dir.replace(/\/+$/, '') || rel.startsWith(dir)) return true
+      continue
+    }
+    if (rel === entry) return true
+  }
+  return false
+}
+
+/**
+ * 给一张在跑的卡做一次监督：它在碰哪些文件、有没有写、跟 scope 对不对得上。
+ *
+ * **只产出结论，不动卡。** 状态、abort、note 都不在这里碰——检测和处置分开，
+ * 由人（或以后的处置卡）决定要不要拦。这里写错一个字的最坏后果是面板角标难看，
+ * 不是把一张正在干活的卡掐掉。
+ *
+ * level 只有三档：
+ *   out-of-scope  碰了 scope 外的文件（写盘才算；读别处是守则允许的）
+ *   stalled       连续 WATCH_STALL_STEPS 步以上没有任何写操作，**且**派出已满 WATCH_STALL_MIN_AGE_MS
+ *   ok            都对得上，而且还在写
+ *
+ * 两张盾：
+ *   - 卡上没有 scope（老卡）→ 返回 null，不检查，也不凭空给它编一个范围
+ *   - 解析不出任何 tool/call（读不到日志 / 尾部正好没有调用）→ 返回 null，不误报
+ *     「空转」：没有证据不等于它没干活。
+ *
+ * 「空转」为什么还要时间维（2026-11-28）：刚派出去的会话开局必然连着读——读卡、读 scope、
+ * 读要改的文件、读测试口径，十来个 read 很正常，8 步门槛派出后两分钟就满足了。
+ * 实测三张卡派出后 3~7 分钟各推一条「空转 0 分钟」，全是误报。多噪声的报警等于没报警。
+ *   - 只给 stalled 加时间维。越界是硬信号，派出后第一分钟碰了也是碰了，照报。
+ *   - options.ageMs 缺失（老卡没有 dispatchedAt）→ 一律不报 stalled。宁可漏报。
+ *   - 这里仍然是纯函数：时间也由调用方算好传进来，不在这里解析时间戳。
+ */
+function buildCardWatch(activity, scope, options = {}) {
+  const scopeList = Array.isArray(scope) ? scope.filter((item) => typeof item === 'string' && item.trim()) : []
+  if (!scopeList.length) return null
+  if (!activity || !Array.isArray(activity.calls) || !activity.calls.length) return null
+
+  const outOfScope = []
+  const seen = new Set()
+  for (const call of activity.calls) {
+    for (const raw of call.writePaths ?? []) {
+      const resolved = resolveWatchPath(raw, options.workspaceCwd)
+      if (!resolved) continue
+      if (resolved.inWorkspace && watchPathInScope(resolved.rel, scopeList)) continue
+      const label = resolved.rel || String(raw)
+      if (seen.has(label)) continue
+      seen.add(label)
+      outOfScope.push(label)
+    }
+  }
+
+  // 派出后过了多久。没传 / 传了乱七八糟的值 → null，走「宁可漏报」那一档。
+  const ageMs = Number.isFinite(Number(options.ageMs)) && Number(options.ageMs) >= 0
+    ? Number(options.ageMs)
+    : null
+
+  let level = 'ok'
+  if (outOfScope.length) level = 'out-of-scope'
+  else if (
+    activity.stepsSinceWrite >= WATCH_STALL_STEPS
+    && ageMs !== null
+    && ageMs >= WATCH_STALL_MIN_AGE_MS
+  ) level = 'stalled'
+
+  const idleMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs) : 0
+  return {
+    at: new Date(options.nowMs ?? Date.now()).toISOString(),
+    idleMin: Math.round(idleMs / 60_000),
+    level,
+    outOfScope: outOfScope.slice(0, 8),
+    recentTools: activity.recentTools.slice(0, WATCH_RECENT_TOOLS),
+  }
+}
+
+/**
+ * 数这个会话被压缩过几次。压缩记录不在文件头，必须整份解压才数得到，
+ * 所以只给卡片认领的会话算（24 个会话里有 19MB 的巨型日志）。
+ */
+export async function summarizeCompaction(file) {
+  let buf
+  try {
+    buf = await readFile(file)
+  } catch {
+    return { compactions: 0, prunes: 0 }
+  }
+  let compactions = 0
+  let prunes = 0
+  for (const line of decodeAllFrames(buf).split('\n')) {
+    if (!line.includes('compaction/')) continue
+    let record
+    try {
+      record = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (record.type === 'compaction/start') compactions += 1
+    else if (record.type === 'compaction/prune') prunes += 1
+  }
+  return { compactions, prunes }
+}
+
+async function readJson(path) {
+  const text = await readFile(path, 'utf8')
+  return JSON.parse(text)
+}
+
+async function writeJsonAtomic(path, value) {
+  await mkdir(dirname(path), { recursive: true })
+  const tmp = path + '.tmp-' + process.pid
+  await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8')
+  await rename(tmp, path)
+}
+
+/**
+ * 某个 cwd 目录下所有会话的体量（压缩后的会话日志大小 + 最后修改时间）。
+ * 传了 archived（归档 id 集合）就跳过这些会话：用户归档过的不该再出现在面板上。
+ */
+async function collectSessions(sessionsRoot, cwd, archived = null) {
+  const out = []
+  const dir = join(sessionsRoot, encodeCwd(cwd))
+  let entries = []
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    if (archived && archived.has(normalizeSessionId(entry.name))) continue
+    const sessionDir = join(dir, entry.name)
+    let files = []
+    try {
+      files = await readdir(sessionDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    let bytes = 0
+    let mtime = 0
+    let main = ''
+    for (const file of files) {
+      if (!file.isFile()) continue
+      const full = join(sessionDir, file.name)
+      try {
+        const info = await stat(full)
+        bytes += info.size
+        if (info.mtimeMs > mtime) mtime = info.mtimeMs
+        if (/\.jsonl\.zstd$/.test(file.name)) main = full
+      } catch {
+        /* 文件正在写，跳过 */
+      }
+    }
+    out.push({ id: entry.name, bytes, mtime, file: main })
+  }
+  out.sort((a, b) => b.mtime - a.mtime)
+  return out
+}
+
+function json(res, status, body) {
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.end(JSON.stringify(body))
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = ''
+    req.on('data', (chunk) => {
+      raw += chunk
+      if (raw.length > 2_000_000) req.destroy()
+    })
+    req.on('end', () => {
+      try {
+        resolve(raw ? JSON.parse(raw) : {})
+      } catch {
+        resolve({})
+      }
+    })
+    req.on('error', () => resolve({}))
+  })
+}
+
+/** 绝对路径校验：win 盘符开头，或 posix 以 / 开头；相对路径一律拒绝（防穿越）。 */
+export function isAbsolutePath(p) {
+  return /^[A-Za-z]:[\\/]/.test(p) || /^\//.test(p)
+}
+
+/**
+ * 空白板：工作区合法、目录也在，但里面还没有 board.json 时用的兜底结构。
+ * 只在内存里当「这个工作区还没开张」用；真要写（建卡/改卡）才落盘成 board.json。
+ * 读路径绝不因为它是空白板就往人家工作区里塞文件。
+ */
+export function blankBoard() {
+  return { project: '', mainline: '', cards: [], proposals: [] }
+}
+
+/** 目录存在且真的是目录；路径指向文件、没权限、不存在一律 false。 */
+function isDirectory(p) {
+  try {
+    return statSync(p).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 「这个配置项没配」的判定。空串、纯空白、null、undefined 都算没配。
+ *
+ * 为什么不能只看 `=== ''`：cordis.patch.yml 里写字面 `boardPath:` 出来的是 null，
+ * 有人手写成 `''` 也是空串，用户把整行注释掉又是 undefined。对插件来说这三种
+ * 意思完全一样——「我没指定，你看着办」，所以出口统一成一个布尔。
+ */
+export function isUnsetConfig(value) {
+  return value === undefined || value === null || String(value).trim() === ''
+}
+
+/**
+ * 推导工作区目录（c6 分享第一关：换机器不用手改路径）。
+ *
+ * 顺序固定三条，取第一个**真实存在且是目录**的：
+ *   1. process.env.DSH_WORKSPACE —— 给「插件装在 A、管 B 工作区」的显式指定留口
+ *   2. process.cwd()             —— DSH 进程的工作目录，装完即用就是这个
+ *   3. dshHome()                 —— 最后兜底，一定有个位置能放板
+ *
+ * 为什么每条都要 stat：环境变量写错、cwd 是个被删掉的目录都可能发生。
+ * 直接拿字符串拼路径的话，插件会把 board.json 写到不存在的地方，
+ * 小窗报「读不到板」而不是「你这个路径不对」——排障时差这一句。
+ */
+export function deriveWorkspaceCwd(env = process.env) {
+  const candidates = [env.DSH_WORKSPACE, process.cwd(), dshHome()]
+  for (const raw of candidates) {
+    const candidate = typeof raw === 'string' ? raw.trim() : ''
+    if (!candidate) continue
+    if (isDirectory(candidate)) return candidate
+  }
+  // 一条都不成立：dshHome() 是最后一条候选，理论上总会返回，这里只是不让函数返回 undefined。
+  return dshHome()
+}
+
+/**
+ * 算出这次 apply 真正要用的 boardPath / workspaceCwd，并记下**哪个是推导来的**。
+ *
+ * 规则（c6）：
+ *   - config 里显式给了 boardPath   ⇒ 原样用，哪怕它指向的文件还不存在（用户自己的选择）
+ *   - 没给 boardPath、给了 workspaceCwd ⇒ boardPath = <workspaceCwd>/board.json
+ *   - 两个都没给                   ⇒ 先 deriveWorkspaceCwd()，再拼 board.json
+ *   - 显式给了 workspaceCwd 但没给 boardPath ⇒ workspaceCwd 照样算「用户指定的」
+ *
+ * derived 只看 boardPath 是怎么来的：workspaceCwd 显式给了、boardPath 没给，
+ * 那个 board.json 仍然是推导出来的，面板要说实话。
+ *
+ * @returns {{boardPath: string, workspaceCwd: string, derived: boolean, derivedFrom: string}}
+ */
+export function derivePaths(rawConfig = {}, env = process.env) {
+  const cfg = rawConfig && typeof rawConfig === 'object' ? rawConfig : {}
+  const explicitBoard = isUnsetConfig(cfg.boardPath) ? '' : clean(cfg.boardPath)
+  const explicitWs = isUnsetConfig(cfg.workspaceCwd) ? '' : clean(cfg.workspaceCwd)
+
+  // 工作区：显式优先，没有就按 env → cwd → home 推。
+  const derivedWs = !explicitWs
+  const workspaceCwd = explicitWs || deriveWorkspaceCwd(env)
+
+  if (explicitBoard) {
+    return { boardPath: explicitBoard, workspaceCwd, derived: false, derivedFrom: 'config.boardPath' }
+  }
+  return {
+    boardPath: join(workspaceCwd, 'board.json'),
+    workspaceCwd,
+    // boardPath 是推出来的，就算 workspaceCwd 是用户给的也算推导——
+    // 用户要能看见「插件自己挑了这个文件」，不然换机器又得猜。
+    derived: true,
+    derivedFrom: derivedWs ? 'workspace' : 'config.workspaceCwd',
+  }
+}
+
+/**
+ * 按请求里的 ws 参数解析本次请求对应的板路径与会话收集根。
+ * ws 是 encodeURIComponent 过的绝对路径；空/非法/目录不存在时回落 config 的静态默认。
+ * opts: { boardPath, workspaceCwd }
+ *
+ * 判定只看「工作区目录在不在」，不看「里面有没有 board.json」——
+ * 没有板就等于空白板（blankBoard），交给调用方按空板处理。
+ * 早先的写法是「有 board.json 才切过去，否则回落默认板」，结果 11 个工作区里
+ * 9 个没建板的在工作区里全显示默认工作区的卡，等于切不过去。
+ */
+export function resolveBoardForReq(req, opts = {}) {
+  let ws = ''
+  if (req?.url) {
+    try {
+      ws = new URL(req.url, 'http://dsh.internal').searchParams.get('ws') ?? ''
+    } catch {
+      ws = ''
+    }
+  }
+  if (ws && isAbsolutePath(ws) && isDirectory(ws)) {
+    return { ws, boardPath: join(ws, 'board.json'), workspaceCwd: ws }
+  }
+  return {
+    ws: '',
+    boardPath: opts.boardPath || join(HERE, 'board.json'),
+    workspaceCwd: opts.workspaceCwd ?? '',
+  }
+}
+
+/**
+ * 读侧取板：没有 board.json 就返回空白板（missing=true），不抛、不建文件。
+ * 其它读错（JSON 坏了、没权限）照旧抛出去——坏板不能伪装成空板，
+ * 不然用户会以为卡丢了。
+ */
+async function readBoardOrBlank(boardPath) {
+  try {
+    return { board: await readJson(boardPath), missing: false }
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { board: blankBoard(), missing: true }
+    throw error
+  }
+}
+
+/**
+ * 路径归一化：realpath 成功就用真身，失败（路径还不存在/没权限）退回原串。
+ * 只用来做等值比较，不改写任何状态。
+ */
+function normalizePathForMatch(p) {
+  const raw = String(p ?? '').trim()
+  if (!raw) return ''
+  let resolved = raw
+  try {
+    resolved = realpathSync(raw)
+  } catch { /* 路径不存在就按原样比 */ }
+  return resolved.replace(/[\\/]+$/, '').toLowerCase()
+}
+
+/**
+ * 按工作区绝对路径反查 workspace.json 里的工作区 id。
+ *
+ * 为什么需要：`sessionController.create` 只有传 `workspaceId` 那条分支才会调
+ * `workspace.attachSession`，会话才会进 `sessionIds` 索引、面板才看得见。
+ * 只传 `cwd` 建出来的会话能跑，但永远不进索引。
+ *
+ * 读不到 / JSON 坏了 / 没匹配到，一律返回 ''，调用方退回按 cwd 建会话（不比现在差）。
+ */
+export async function findWorkspaceIdByPath(targetPath) {
+  const want = normalizePathForMatch(targetPath)
+  if (!want) return ''
+  let state
+  try {
+    state = await readJson(workspaceStatePath())
+  } catch {
+    return ''
+  }
+  const table = state?.tables?.workspaces
+  if (!table || typeof table !== 'object') return ''
+  for (const [id, record] of Object.entries(table)) {
+    if (!record || typeof record !== 'object') continue
+    if (normalizePathForMatch(record.path) === want) return id
+  }
+  return ''
+}
+
+export function apply(ctx, rawConfig = {}) {
+  const config = {
+    boardPath: '',
+    workspaceCwd: '',
+    sessionsRoot: join(dshHome(), 'sessions'),
+    // 归档的会话（workspace.json 的 global.archivedSessionIds）默认不显示。
+    // 设 false 恢复旧行为，排查用。
+    hideArchivedSessions: true,
+    // 「说人话」用的模型。别写死在调用处：不同 profile 的默认模型不一样，
+    // 会话级配置还能把 agent-default-model 覆盖成别的（实测见过 qodercn / dmodel）。
+    // 这两个值只是兜底，config 里给了就用 config 的。
+    plainProvider: 'buddy',
+    plainModel: 'deepseek-v4.1-flash',
+    // 翻译是点一下就等的交互，不能无限挂着。超时走 abort，流会以 aborted 收尾。
+    plainTimeoutMs: 20_000,
+    // 执行结算的间隔和「多久没动算断了」。都做成可配：
+    // 间隔给 0 = 关掉自动结算；staleMs 放宽，跑长任务的机器可以设大一点。
+    settleIntervalMs: SETTLE_INTERVAL_MS,
+    settleStaleMs: SETTLE_STALE_MS,
+    // 自动批准「工人为了跑测试而提权」的审批请求。
+    // 默认关：这是替人做决定，必须用户显式打开。打开后也只批一条很窄的路径
+    // （reason 里同时出现 escalate sandbox 和 test），其余一律交回人类。
+    autoApproveTests: false,
+    // 派卡时若请求和卡上都没给 permission，用这个档。
+    //
+    // 为什么默认 danger-full-access（2026-11-10 定，实测换来的）：
+    // 以前两个都空就 null，等于沿用宿主默认的 workspace-write。但派出去的会话
+    // **必然**要碰两件事，而这两件在 workspace-write 下全被挡：
+    //   1. 写 board.json —— board-lock 是 tmp+rename，搬陈旧锁也靠 rename
+    //   2. 跑 test/all.mjs —— handoff 的 spawnSync 管道 stdio、appoint 改 src 下文件
+    // 结果每张卡都要人手动点两次 allowed-once（c54 实测连点两次）。
+    // 派卡本来就在本工区内干活，卡有 scope 圈范围，靠 scope 抽查兜底更实在。
+    //
+    // 要收紧：卡上写 permission 字段，或 CLI 传 --permission，都会盖掉这个默认值。
+    // 设成 '' 则退回老行为（不动权限）。
+    dispatchDefaultPermission: 'danger-full-access',
+    // 同时最多几张卡在跑。0 = 不限（回到老行为）。
+    //
+    // 为什么要有这个（2026-11-27 加）：之前 dispatch 里一个判断都没有，
+    // 派二十张就是二十个真实会话同时跑。卡一多，人抽查不过来，出了问题
+    // 也说不清是哪张引起的——这正是「派出去就不管」的土壤。
+    // 默认 3：一个人能在半小时内看完的并发量。
+    //
+    // 超限拒绝而不是排队：排队意味着「点了派卡但没派」，人以为派出去了。
+    // 拒绝并说清现在几张在跑，人才知道要等还是先 abort 一张。
+    maxConcurrentDoing: 3,
+    ...rawConfig,
+  }
+
+  // —— 路径推导（c6：分享出去的第一个硬障碍）——
+  //
+  // 为什么在这里、而不是放在每个用 config.boardPath 的地方：
+  // 这个文件里读板路径的地方有二十几处（state / 派卡 / 结算 / 写标 / 开张…），
+  // 每处各推一次就会推出不同结果。所以只在 apply 开始时算一次，写回 config，
+  // 后面所有代码看到的都是同一个已解析值，不必知道它是推出来的还是配的。
+  //
+  // 为什么必须放在 `...rawConfig` 之后：spread 会把上面的默认 '' 覆盖成配置里的值。
+  // 配置里那两项留空（或整行注释掉）时，spread 进来的仍是空，这里才动手推导。
+  //
+  // 推导**不静默**：结果连同 derived 标志进 /butler/api/state 和 /ping，
+  // 用户在面板/CLI 上一眼能看到插件到底在读哪个文件（见 configSummary）。
+  const derivedPaths = derivePaths(rawConfig)
+  config.boardPath = derivedPaths.boardPath
+  config.workspaceCwd = derivedPaths.workspaceCwd
+
+  /**
+   * 配置摘要：插件到底在读哪块板、哪个工作区，以及这些值是配的还是推的。
+   *
+   * 为什么要把 derived 摆到接口上：推导本身是好事（换机器不用手改），
+   * 但「悄悄换了个路径」比「读不到」更难查——用户看到界面上的卡不对，
+   * 会以为是板坏了，而不是「插件在另一个目录找板」。所以每个能问状态的路由
+   * 都把这份摘要带上，用户随时能核对自己在改的是不是插件在读的那份。
+   *
+   * 每次调用现拼：config 在 apply 里算完就不动了，但别让调用方拿到同一个对象
+   * 改坏内部状态。
+   */
+  const configSummary = () => ({
+    boardPath: config.boardPath,
+    workspaceCwd: config.workspaceCwd,
+    derived: derivedPaths.derived,
+    derivedFrom: derivedPaths.derivedFrom,
+  })
+
+  // 软注入的 sessionController。宿主提供服务时由 ctx.inject 回调填进来，
+  // 服务卸载（重启宿主/热重载）时清空。拿不到也不影响插件本体启动。
+  let sessionCtl = null
+
+  /**
+   * 取 sessionController。三条路依次试，全部包在 try/catch 里：
+   * ctx.sessionController 在服务未就绪时会直接抛
+   * `cannot get required service "..." in inactive context`，不能让路由 500。
+   */
+  const getSessionController = () => {
+    if (sessionCtl) return sessionCtl
+    try {
+      const direct = ctx.sessionController
+      if (direct) return direct
+    } catch { /* 未注入或未就绪，往下试 */ }
+    try {
+      if (typeof ctx.get === 'function') {
+        const viaGet = ctx.get('sessionController')
+        if (viaGet) return viaGet
+      }
+    } catch { /* 同上 */ }
+    return null
+  }
+
+  // 软订阅：有就填进 sessionCtl，没有就静静不执行。deps 用数组即「无 intercept 配置」。
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['sessionController'], (c) => {
+        sessionCtl = c.sessionController
+        return () => { sessionCtl = null }
+      })
+    }
+  } catch { /* 老版本 cordis 没有 ctx.inject 就退化成按需 ctx.get */ }
+
+  // 软注入的 commands 服务，只给「派卡时设权限档」用。
+  //
+  // 为什么不写进 inject：inject 是硬依赖，宿主没这个服务时整个插件起不来，
+  // 而面板/看板/改名一条都不需要它。拿不到就只在「卡上指定了 permission」时报
+  // 「commands 服务不可用」，其余功能照常——跟 sessionController 一个取舍。
+  let commandsCtl = null
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['commands'], (c) => {
+        commandsCtl = c.commands
+        return () => { commandsCtl = null }
+      })
+    }
+  } catch { /* 同 sessionController：老版本没有 ctx.inject 就一直是 null */ }
+
+  // 软注入的 llm 服务，给「说人话」用。跟 sessionController 一个套路：
+  // 宿主没装 dsh-llm 或者还在启动时拿不到，那就让翻译路由报「不可用」，
+  // 面板其余功能一点都不受影响（插件本体绝不能因为缺这个起不来）。
+  let llmCtl = null
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['llm'], (c) => {
+        llmCtl = c.llm
+        return () => { llmCtl = null }
+      })
+    }
+  } catch { /* 同上：老版本没有 ctx.inject */ }
+
+  /**
+   * 取 llm 服务。ctx.llm 在服务未就绪时会直接抛，所以三条路都包 try/catch，
+   * 拿不到返回 null，让调用方回明确的错误而不是 500。
+   */
+  const getLlm = () => {
+    if (llmCtl) return llmCtl
+    try {
+      const direct = ctx.llm
+      if (direct) return direct
+    } catch { /* 未注入或未就绪 */ }
+    try {
+      if (typeof ctx.get === 'function') {
+        const viaGet = ctx.get('llm')
+        if (viaGet) return viaGet
+      }
+    } catch { /* 同上 */ }
+    return null
+  }
+
+  // 板所在目录 = 用户工作区（board.json / 开机词 / 工人守则 / project.md 都在这）。
+  // 这些文件用户要能在自己项目里看见、自己改，所以**不跟着数据目录走**。
+  const boardDir = (bp) => dirname(bp || config.boardPath || join(HERE, 'board.json'))
+
+  // 数据目录：跟着插件走（~/.dsh/butler/workspaces/<编码>/）。
+  // 只给「板子的缓存和账」用：titles / compaction / audit / token。
+  // 用户要能看见、能自己改的文件（开机词 / 工人守则 / project.md）不走这里。
+  const dataDirOf = (boardPath) => {
+    const ws = config.workspaceCwd || dirname(boardPath || config.boardPath || join(HERE, 'board.json'))
+    return resolveDataDir(ws, config)
+  }
+
+  const titlesPath = (boardPath) => join(dataDirOf(boardPath), 'titles.json')
+  const logTitlesPath = (boardPath) => join(dataDirOf(boardPath), 'session-titles.json')
+  const logCompactionPath = (boardPath) => join(dataDirOf(boardPath), 'session-compaction.json')
+
+  // 只允许本机：remoteAddress 可能是裸 v4、裸 v6 或 v4-mapped v6。
+  const isLoopback = (req) => {
+    const remote = req.socket?.remoteAddress ?? ''
+    return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+  }
+
+  // .butler-token 属于「插件的运行数据」，按数据目录（dataDirOf）算。
+  // 但**老工作区的 token 还在 board.json 旁边**（c49 之前生成的，没人会去重新生成），
+  // 所以每个工作区按「数据目录 → 板目录」两个位置都认一次：老 token 照旧能用，
+  // 新生成的落在数据目录。接受范围没有变宽（还是这两个位置里的文件）。
+  //
+  // 无板工作区里两个位置都可能没有 token，这时再回落到 config 那份的两个位置——
+  // 老行为本来就是「无板时整条链都走 config」，接受的 token 集合没变宽。
+  const tokenDirsFor = (bp) => [dataDirOf(bp), boardDir(bp)]
+  const expectedButlerToken = async (req) => {
+    const { boardPath } = resolveBoardForReq(req, {
+      boardPath: config.boardPath,
+      workspaceCwd: config.workspaceCwd,
+    })
+    const boardless = (await readBoardOrBlank(boardPath)).missing
+    const tokenDirs = boardless
+      ? [...tokenDirsFor(boardPath), ...tokenDirsFor(config.boardPath)]
+      : tokenDirsFor(boardPath)
+    for (const dir of new Set(tokenDirs)) {
+      try {
+        const token = (await readFile(join(dir, '.butler-token'), 'utf8')).trim()
+        if (token) return token
+      } catch { /* 这个目录没有 token，试下一个 */ }
+    }
+    return ''
+  }
+
+  // 顺手把可用的 token 交给独立小窗，让它自己带 x-butler-token 头。
+  // 网页跨源拿不到这个值，本机进程本来就能直接读板目录那个文件，所以不降低防护。
+  const requestToken = (req) => String(req.headers['x-butler-token'] ?? '').trim()
+
+  const tokenMatches = async (req) => {
+    const got = requestToken(req)
+    if (!got) return false
+    const expected = await expectedButlerToken(req)
+    return Boolean(expected) && got === expected
+  }
+
+  // 统一 fence：先问宿主的 connection（浏览器里带着 DSH 自己的登录态）。
+  // 被判定为拒绝时再给一条窄路：只收 loopback 来源 + 必须带对的 .butler-token。
+  //
+  // 这条窄路是给 /butler/panel 那个独立窗口开的（t11）：它是宿主外面的浏览器页，
+  // 手上没有 DSH 的 connection 上下文，fence 一律 403，于是整个窗口成了只读摆设。
+  // 判定条件跟 localGate（CLI 那条路）完全一样，威胁模型没变宽：
+  // 能读到板目录 .butler-token 的进程本来就能直接改 board.json。
+  const fenced = async (req) => {
+    if (!ctx.connection || typeof ctx.connection.requestRejection !== 'function') return true
+    try {
+      if (ctx.connection.requestRejection(req) === undefined) return true
+    } catch {
+      return true
+    }
+    if (!isLoopback(req)) return false
+    return await tokenMatches(req)
+  }
+
+  // 无板工作区没有板目录可写缓存文件，但标题/压缩次数还是得缓存，
+  // 否则面板每 10 秒轮询都要重新解压一遍会话日志。放内存里，进程重启丢了就重算，
+  // 反正是可以随时重算的缓存。有板的工作区照旧落盘（跨进程/跨窗口共享）。
+  const memoryCache = new Map()
+  const memSlot = (boardPath) => {
+    let slot = memoryCache.get(boardPath)
+    if (!slot) {
+      slot = { titles: {}, compaction: {} }
+      memoryCache.set(boardPath, slot)
+    }
+    return slot
+  }
+
+  const readTitles = async (boardPath, missing) => {
+    if (missing) return memSlot(boardPath).titles
+    try {
+      return await readJson(titlesPath(boardPath))
+    } catch {
+      return {}
+    }
+  }
+
+  const readLogTitles = async (boardPath, missing = false) => {
+    if (missing) return memSlot(boardPath).titles
+    try {
+      return await readJson(logTitlesPath(boardPath))
+    } catch {
+      return {}
+    }
+  }
+
+  const writeLogTitles = async (boardPath, cache, missing) => {
+    if (missing) {
+      memSlot(boardPath).titles = cache
+      return
+    }
+    await writeJsonAtomic(logTitlesPath(boardPath), cache)
+  }
+
+  const readCompactionCache = async (boardPath, missing = false) => {
+    if (missing) return memSlot(boardPath).compaction
+    try {
+      return await readJson(logCompactionPath(boardPath))
+    } catch {
+      return {}
+    }
+  }
+
+  const writeCompactionCache = async (boardPath, cache, missing) => {
+    if (missing) {
+      memSlot(boardPath).compaction = cache
+      return
+    }
+    await writeJsonAtomic(logCompactionPath(boardPath), cache)
+  }
+
+  // —— C 任务：交接自动打标（宿主侧）。butler.mjs handoff --as <源会话> 会在 board 顶层
+  // 写临时字段 relayPending:{seenAt,sourceSession}；新会话靠 butler <id> 认领时补 nextSession。
+  // 宿主观察到 relayPending 就自动兑现一次：源会话【已交接】+ 接手会话（若有）【续】，
+  // 然后清掉该临时字段（一次性，靠 panel 轮询 state 触发）。没给接手会话就只标源并记 audit。
+  // 交接打标的审计流水也属于「板子的账」，落在数据目录下的 audit/。
+  const auditDir = () => join(dataDirOf(config.boardPath), 'audit')
+  const appendRelayAudit = async (record) => {
+    const ym = new Date().toISOString().slice(0, 7)
+    const line = JSON.stringify({
+      ts: new Date().toISOString(),
+      event: record.event,
+      relayId: record.relayId ?? null,
+      sourceSession: record.sourceSession ?? null,
+      nextSession: record.nextSession ?? null,
+      mainline: record.mainline ?? null,
+      ok: record.ok ?? null,
+      reason: record.reason ?? null,
+    })
+    await mkdir(auditDir(), { recursive: true })
+    await appendFile(join(auditDir(), ym + '.jsonl'), line + '\n', 'utf8')
+    return line
+  }
+
+  /**
+   * 交接收尾打标：读 board 里的 relayPending，把源会话标【已交接】、接手会话（若有）标【续】，
+   * 兑现后删掉 relayPending 写回（原子）。无 relayPending ⇒ 空操作返回 null。
+   *
+   * t-lock：整段读-改-写放进 withFileLock，**锁内重新读板**。
+   * 传进来的 board 只是 state() 刚读的那份快照，不能拿它当写回底稿——读完到写回之间
+   * 别的进程可能已经改了卡，拿旧快照写回去就是丢卡。锁内重读，改完把结果**原地**
+   * 覆盖回调用方那个对象（面板这一轮显示的就是打标后的板），返回值不变。
+   */
+  const processRelayAuto = async (board, boardPath) => {
+    if (!board?.relayPending || typeof board.relayPending !== 'object') return null
+    return withFileLock(boardPath, {}, async () => {
+      const { board: fresh, missing } = await readBoardOrBlank(boardPath)
+      // 无板 / 期间被别人清掉了 relayPending：这轮没得打标，照原样返回。
+      if (missing || !fresh?.relayPending || typeof fresh.relayPending !== 'object') return null
+      const pending = fresh.relayPending
+      const source = String(pending.sourceSession ?? '')
+      const next = String(pending.nextSession ?? '')
+      const mainline = String(fresh?.mainline ?? '')
+      const done = []
+      const failures = []
+      const rename = async (sessionId, kind) => {
+        if (!sessionId) return null
+        const { label } = buildRelayLabel(kind, mainline)
+        const r = await renameSession(sessionId, label)
+        return r
+      }
+      if (source) {
+        const r = await rename(source, 'handed')
+        if (r?.ok) done.push('handed:' + source.slice(0, 8))
+        else failures.push({ target: source, kind: 'handed', error: r?.error })
+      }
+      if (next) {
+        const r = await rename(next, 'cont')
+        if (r?.ok) done.push('cont:' + next.slice(0, 8))
+        else failures.push({ target: next, kind: 'cont', error: r?.error })
+      }
+      if (source) {
+        await appendRelayAudit({
+          event: next ? 'relay_auto_mark' : 'relay_auto_mark_source_only',
+          sourceSession: source,
+          nextSession: next || null,
+          mainline: mainline || null,
+          ok: failures.length === 0,
+          reason: next ? null : 'new_session_not_specified',
+        })
+      }
+      // 一次性：清掉临时字段原子写回（写入永远走 tmp+rename）。
+      delete fresh.relayPending
+      fresh.updated = new Date().toISOString()
+      await writeJsonAtomic(boardPath, fresh)
+      // 调用方手里那份快照同步成落盘的这份（面板这轮显示的板要跟盘上一致）。
+      for (const key of Object.keys(board)) {
+        if (!(key in fresh)) delete board[key]
+      }
+      Object.assign(board, fresh)
+      return { done, failures }
+    })
+  }
+
+  const state = async (req) => {
+    const { boardPath, workspaceCwd } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    // config 摘要跟着每次 state 回：面板/CLI 据此显示「插件在读这份板」，
+    // 推导来的（derived:true）尤其要说出来，别让用户猜。
+    const result = { ok: true, boardPath, workspaceCwd, config: configSummary() }
+
+    if (!boardPath) {
+      return { ...result, ok: false, error: 'boardPath 未配置', board: null, sessions: [] }
+    }
+    let loaded
+    try {
+      loaded = await readBoardOrBlank(boardPath)
+    } catch (error) {
+      return { ...result, ok: false, error: '读不到 board.json：' + (error?.message ?? error), board: null, sessions: [] }
+    }
+    const board = loaded.board
+    const missing = loaded.missing
+    // 没有 board.json = 这个工作区还没开张：回空白板（不落盘、不建文件），
+    // 面板照样能显示工作区名和会话列表，只是没有卡。
+    result.missing = missing
+    result.relayAuto = missing ? null : await processRelayAuto(board, boardPath)
+    result.board = board
+    // 归档表每次 state 现读：用户在 DSH 里归档完，面板下一轮轮询就该跟上。
+    // 读失败返回空集合，等于不过滤（不会让列表挂掉）。
+    const archived = config.hideArchivedSessions === false ? null : await readArchivedSessionIds()
+    const sessions = workspaceCwd
+      ? await collectSessions(config.sessionsRoot, workspaceCwd, archived)
+      : []
+    const cache = await readLogTitles(boardPath, missing)
+    let dirty = false
+    for (const session of sessions) {
+      const cached = cache[session.id]
+      if (cached && cached.mtime === session.mtime && cached.file === session.file) {
+        Object.assign(session, { title: cached.title, sub: cached.sub, origin: cached.origin })
+        continue
+      }
+      const info = session.file
+        ? await describeSession(session.file)
+        : { label: '', title: '', firstUser: '', origin: '' }
+      const title = clean(info.label || info.title || info.firstUser).slice(0, 40)
+      const sub = clean(info.label ? (info.title || info.firstUser) : info.firstUser).slice(0, 60)
+      Object.assign(session, { title, sub, origin: info.origin })
+      cache[session.id] = { mtime: session.mtime, file: session.file, title, sub, origin: info.origin }
+      dirty = true
+    }
+    if (dirty) await writeLogTitles(boardPath, cache, missing)
+
+    // 「管家管着的」= 有卡认领的会话；其余只是同一个工作区里别的活，只报个数
+    const byId = new Map(sessions.map((session) => [session.id, session]))
+    const cardList = result.board?.cards ?? []
+    const claimed = new Set()
+    for (const card of cardList) {
+      if (card.sessionId && byId.has(card.sessionId)) claimed.add(card.sessionId)
+    }
+    // 压缩次数要整份解压才数得到，只给认领的会话算。
+    // 当前会话一直在写，mtime 每轮都变，所以按时间节流：距上次计算不足 60 秒直接吃缓存。
+    const compactionCache = await readCompactionCache(boardPath, missing)
+    const nowMs = Date.now()
+    let compactionDirty = false
+    for (const id of claimed) {
+      const session = byId.get(id)
+      const cached = compactionCache[id]
+      if (
+        cached &&
+        typeof cached.computedAt === 'number' &&
+        nowMs - cached.computedAt < COMPACTION_TTL_MS
+      ) {
+        Object.assign(session, { compactions: cached.compactions ?? 0, prunes: cached.prunes ?? 0 })
+        continue
+      }
+      const stats = session.file
+        ? await summarizeCompaction(session.file)
+        : { compactions: 0, prunes: 0 }
+      Object.assign(session, stats)
+      compactionCache[id] = {
+        mtime: session.mtime,
+        computedAt: nowMs,
+        compactions: stats.compactions,
+        prunes: stats.prunes,
+      }
+      compactionDirty = true
+    }
+    if (compactionDirty) await writeCompactionCache(boardPath, compactionCache, missing)
+
+    const cards = cardList.map((card) => {
+      const session = card.sessionId ? byId.get(card.sessionId) : undefined
+      return {
+        ...card,
+        session: session
+          ? {
+              id: session.id, bytes: session.bytes, mtime: session.mtime, title: session.title, sub: session.sub,
+              origin: session.origin, compactions: session.compactions ?? 0, prunes: session.prunes ?? 0,
+            }
+          : null,
+      }
+    })
+    const owned = new Set(cards.filter((card) => card.session).map((card) => card.session.id))
+    result.board = { ...result.board, cards }
+    result.sessions = sessions
+    result.ownedCount = owned.size
+    result.otherCount = Math.max(0, sessions.length - owned.size)
+    result.now = Date.now()
+    return result
+  }
+
+  // 卡上由系统写入、面板编辑条从来不碰的生命周期字段。前端发回来的卡缺这些字段，
+  // 只可能是它手里的快照本来就没有（前端 bug / 老版本前端 / 手搓的请求），
+  // 不是「要清掉」，所以缺了就沿用旧值。
+  // 唯一硬还原的是 sessionId：抹掉它等于把派出去的活悄悄降级成台账卡，
+  // 那正是验收闸要防的那件事，显式给空也不接受。
+  const HARD_KEEP_CARD_FIELDS = ['sessionId']
+
+  /**
+   * 能归档的状态白名单：只有 done。
+   *
+   * 归档的语义是「这活干完了，记录留着，但别占着主看板」。所以只放行终态。
+   * 参考设计 kira905/dsh-task-board-local 放的是 done/failed，我们板子上没有 failed，
+   * 最接近的是 blocked——**故意不放行**：blocked 不是终态，它是「卡住了，要人来看」的报警，
+   * 归档它等于把报警关掉，而看板上最该被看见的就是那几张。真要清掉一张没救的卡，
+   * 那是删除的活（走 replaceCards 整表替换），不是归档。
+   * review 同理：还没结账的活不能自己藏起来。
+   */
+  const ARCHIVABLE_STATUSES = ['done']
+  // 报错文案用的中文状态名。前端有 STATUS_LABEL，后端只在这句错误里用得上，不必共享。
+  const CARD_STATUS_LABEL = { done: '已收', doing: '在做', todo: '未开', blocked: '卡住', review: '待验收' }
+  // state() 现算出来的派生字段，从来不进 board.json。万一历史板被写脏过带上了，
+  // 也不能靠「缺失即保留」把它一直续命下去。
+  const DERIVED_CARD_FIELDS = ['session']
+  const hasField = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key)
+
+  /**
+   * 逐张卡合并 patch.cards：字段保护 + 验收闸（后端这道是底线，前端藏按钮只是体验）。
+   * 返回 { cards, rejected }：撞闸的卡整张按旧值写回（那次改动一点都不落），
+   * 其余卡照常采用——一张卡撞闸不该把同一请求里别的卡的正常改动一起废掉。
+   *
+   * 字段保护的口径：旧卡有、新卡连键都没给的字段一律沿用旧值（前端手里根本没有它，
+   * 不是「要清掉」）；新卡显式给了（哪怕空串/null）就是真实意图，照收，
+   * 不然 note 这类可编辑字段就永远清不掉了。
+   * 例外只有 sessionId：显式抹空也还原，见上。
+   *
+   * 验收闸判据一律看**旧卡**：新卡里把 sessionId 抹掉再标 done，也还是同一张派出去的活。
+   * 台账卡（没 sessionId）不受限制，跟 scripts/butler.mjs 的 setCardStatus 一个口径。
+   * 正常验收路径是 review → done（人在面板点「通过」，走 reviewCard 路由），
+   * 所以旧卡已经是 review 或者已经是 done 时放行——前者是验收，后者只是原样存回去。
+   *
+   * 两种写板语义由调用方显式选（options.replace）：
+   *   replace=false（默认，按 id 合并）：只改请求里提到的那几张，没提到的旧卡原样留在板上。
+   *   replace=true（整表替换）：请求里的 cards 就是整块新板，没提到的一律删掉——删卡走这条。
+   * 默认必须是合并：这个函数逐张跟旧卡比对、做字段保护、过验收闸，思路全是「按 id 合并」，
+   * 行为却整表替换的话，任何只发部分卡的调用方（CLI / 另一个前端 / 第三方脚本）都会静默删卡。
+   */
+  const mergeCards = (oldCards, newCards, options = {}) => {
+    const replace = options.replace === true
+    const byId = new Map()
+    for (const card of oldCards) {
+      if (card && typeof card === 'object') byId.set(String(card.id ?? ''), card)
+    }
+    // 整表替换语义的结果：按请求里的顺序排，就是「整块新板」。
+    const replaced = []
+    // 合并语义的结果：请求里点到名的卡号 → 合并后那张卡该长什么样。
+    const resolved = new Map()
+    // 旧卡里没有的新卡（面板加的卡）：合并语义下追加到结果末尾。
+    const fresh = []
+    const rejected = []
+    for (const card of newCards) {
+      if (!card || typeof card !== 'object') {
+        if (replace) replaced.push(card)
+        else fresh.push(card)
+        continue
+      }
+      const id = String(card.id ?? '')
+      // 没 id 的卡没有身份可比，只能当新卡收下；旧板上没 id 的卡一律原样留着。
+      // 这样「两张都没 id」不会被误判成同一张而互相覆盖。
+      const old = id ? byId.get(id) : undefined
+      // 面板新加的卡：没有旧值可比，原样收下（加卡功能不能动）。
+      // 只把派生字段剥掉——那玩意儿从来不是板里的数据。
+      if (!old) {
+        if (DERIVED_CARD_FIELDS.some((key) => hasField(card, key))) {
+          const clean = { ...card }
+          for (const key of DERIVED_CARD_FIELDS) delete clean[key]
+          if (replace) replaced.push(clean)
+          else fresh.push(clean)
+        } else if (replace) {
+          replaced.push(card)
+        } else {
+          fresh.push(card)
+        }
+        continue
+      }
+      const next = { ...card }
+      // state() 现算出来的派生字段不许落盘：前端只要漏剥一次（t7 那个坑），
+      // board.json 就会多出一坨会话体量数据，而且以后每轮都被当旧值续命。
+      for (const key of DERIVED_CARD_FIELDS) delete next[key]
+      for (const key of Object.keys(old)) {
+        if (DERIVED_CARD_FIELDS.includes(key)) continue
+        // 键都没有 = 前端手里就没有这个字段，沿用旧值；
+        // 显式给了（哪怕空串/null）就是用户的真实意图，照收。
+        if (!hasField(next, key)) {
+          next[key] = old[key]
+          continue
+        }
+        // 唯一例外：sessionId 抹空等于把派出去的活降级成台账卡，不接受。
+        if (HARD_KEEP_CARD_FIELDS.includes(key) && !next[key]) next[key] = old[key]
+      }
+      if (old.sessionId && next.status === 'done' && old.status !== 'review' && old.status !== 'done') {
+        rejected.push({
+          id,
+          error: id + ' 是派出去的活，不能自己结账。先 move ' + id + ' review，等人在面板点通过',
+        })
+        // 整张卡按旧值写回：一个想绕过验收闸的请求，这张卡上任何字段都不该被采信。
+        if (replace) replaced.push(old)
+        else resolved.set(id, old)
+        continue
+      }
+      // 真走了验收路径（review → done）就补一个 approvedAt：面板编辑条上的「已收」
+      // 和验收条上的「通过」都该在板上留下同一份证据，别一条有戳一条没有。
+      if (old.status === 'review' && next.status === 'done' && !next.approvedAt) {
+        next.approvedAt = new Date().toISOString()
+      }
+      if (replace) replaced.push(next)
+      else resolved.set(id, next)
+    }
+    if (replace) return { cards: replaced, rejected }
+
+    // 合并语义：结果顺序按**旧卡顺序**排——请求里点到的用合并后的那张，没点到的原样留着。
+    // 没被提到的旧卡必须补回：调用方只发了一张卡，不代表要删掉别的卡。
+    // 删卡必须显式走 replace（前端把那张卡从整表里 filter 掉、带 replaceCards 再发）。
+    // 所以「不带 replaceCards 的空数组」到这里就是「一张都没改」，不是「全删」——
+    // 这条兜底比前端那句「拉不到板就拒发」更靠得住，第三方脚本发空数组也删不掉东西。
+    const cards = []
+    for (const old of oldCards) {
+      // 旧板里混进了非对象：本来就不是卡，无从匹配，留着别丢。
+      if (!old || typeof old !== 'object') {
+        cards.push(old)
+        continue
+      }
+      const id = String(old.id ?? '')
+      // 有 id：请求里点到名就用合并后的那张，没点到名的原样留着。
+      // 没 id 的旧卡无从匹配，一律留着（上面也没把它当任何新卡的旧值）。
+      cards.push(id && resolved.has(id) ? resolved.get(id) : old)
+    }
+    for (const card of fresh) cards.push(card)
+    return { cards, rejected }
+  }
+
+  /**
+   * 给新加的卡发号，并把重号掐掉。
+   *
+   * 为什么放在后端而不是只在面板里发号：面板只是入口之一（CLI、脚本、
+   * 第三方调用都能直接 POST /butler/api/board 加卡）。前端发号改一次
+   * 只能管住面板那一条路，本板就是这么乱的——面板只认 `^c(\d+)$`，
+   * 一批手工建的 `t*` 卡它看不见，从 c1 重新数，于是和 CLI 发的号撞。
+   *
+   * 规则见 card-ids.js：认号不认前缀、只增不复用。
+   * 这里只处理「没有 id」和「id 撞了」两种；人工起的描述型 id
+   * （`s1-bridge`、`example-1`）不参与数字号分配，原样留着。
+   *
+   * 不拒绝请求：加卡是用户当场点了按钮的，宁可给它换个号也不能丢。
+   * 换号时会顺手把 `idWas` 记到卡上——人能看到「你写的 c5 被改成 c68 了」。
+   *
+   * 返回值带 `renumbered`（不是 `rejected`）：换号不是错误，只是提醒，
+   * 不该让整个请求回 409。
+   */
+  const assignIdsToFresh = (oldCards, mergedCards) => {
+    const oldIds = new Set(
+      (oldCards ?? []).map((c) => (c && typeof c === 'object' ? String(c.id ?? '') : '')).filter(Boolean),
+    )
+    // 号（不是 id）的占用表，贯穿整个合并结果。判定用「号」而不是「id」，
+    // 就是这套要治的病根：老逻辑只比 id 字符串，于是 c5 和 t5 各发各的，
+    // 谁都不认为自己撞了——可人看到的就是两个 5 号。
+    const takenNumbers = usedNumbers(oldCards ?? [])
+    const out = []
+    const renumbered = []
+    const assign = () => {
+      const assigned = nextId([...takenNumbers].map((n) => ({ id: 'c' + n })), 'c')
+      takenNumbers.add(Number(assigned.slice(1)))
+      return assigned
+    }
+    for (const card of mergedCards) {
+      if (!card || typeof card !== 'object') {
+        out.push(card)
+        continue
+      }
+      const id = String(card.id ?? '').trim()
+      // 旧卡（含刚被合并过的）照旧，不动它的号——哪怕板上本来就有重号。
+      // 历史重号该由人决定留哪个，不该被一次普通写板悄悄改掉。
+      if (id && oldIds.has(id)) {
+        const n = Number((id.match(/^[A-Za-z]*(\d+)$/) ?? [])[1])
+        if (Number.isFinite(n)) takenNumbers.add(n)
+        out.push(card)
+        continue
+      }
+      if (!id) {
+        out.push({ ...card, id: assign() })
+        continue
+      }
+      // 新卡带号：人工起的描述型 id（s1-bridge / example-1）原样留着，
+      // 它不占数字号；生成型的号要看号撞没撞，撞了就换。
+      if (!isGeneratedId(id)) {
+        out.push(card)
+        continue
+      }
+      const n = Number((id.match(/^[A-Za-z]*(\d+)$/) ?? [])[1])
+      if (!Number.isFinite(n) || takenNumbers.has(n)) {
+        const assigned = assign()
+        renumbered.push({ from: id, to: assigned })
+        out.push({ ...card, id: assigned, idWas: id })
+        continue
+      }
+      takenNumbers.add(n)
+      out.push(card)
+    }
+    return { cards: out, renumbered }
+  }
+
+  /**
+   * 面板写板（加卡/改主线/存提议）。这是写侧，所以无板时**可以**落盘：
+   * 拿空白板当底，把 patch 叠上去写成新 board.json——用户在这个工作区
+   * 真动了手，才该多出这个文件。
+   *
+   * cards 是唯一一张一张合并的字段：整表替换既能把 sessionId/approvedAt 这类
+   * 系统字段冲掉（t7 那个 session 派生字段的坑），也能绕过验收闸，所以走 mergeCards。
+   * 合并还是整表替换由 patch.replaceCards 显式指定：不带 = 按 id 合并（没提到的卡留着），
+   * 带 true = 整表替换（没提到的卡删掉，删卡走这条）。
+   * 返回 { board, rejected }，撞闸的卡在 rejected 里带一句原因，其余照常落盘。
+   */
+  const mergeBoard = async (patch, req) => {
+    const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    // t-lock：读-合并-写回整段在锁里，且**锁内重新读**。锁外先读再传进来等于没加锁：
+    // 读完到写回之间别的进程改的卡会被这份旧快照整段覆盖掉。
+    return withFileLock(boardPath, {}, async () => {
+      const { board } = await readBoardOrBlank(boardPath)
+      const next = { ...board }
+      let rejected = []
+      // 被换过号的新卡（撞号/没号）。这不是错误，但要让人看见，
+      // 所以单独带在响应里，不塞进 rejected（那会让整批回 409）。
+      let renumbered = []
+      // 只认严格 true：第三方脚本手滑传个字符串 'true' 不该变成删卡。
+      const replaceCards = patch.replaceCards === true
+      // 可写字段白名单。phases（阶段）已经整个去掉：板只认状态 + 归档。
+      // 老 board.json 里残留的 phases / card.phase 字段不在这里出现，
+      // 但 next 是 {...board} 展开的，写回时会原样带过去——不主动删用户的旧数据，
+      // 也不再有任何代码读它们（前端/CLI 都不认，读到就当没有）。
+      for (const key of ['project', 'mainline', 'cards', 'proposals', 'notes']) {
+        if (patch[key] === undefined) continue
+        if (key === 'cards') {
+          if (!Array.isArray(patch.cards)) throw new Error('cards 必须是数组')
+          const oldCards = Array.isArray(board.cards) ? board.cards : []
+          const merged = mergeCards(oldCards, patch.cards, { replace: replaceCards })
+          // 发号闸：面板/CLI/第三方脚本谁把新卡塞进来，号都在这里统一发，
+          // 不靠各个入口自己数（那是本板 c/t 两套号并存的根因）。
+          const numbered = assignIdsToFresh(oldCards, merged.cards)
+          next.cards = numbered.cards
+          rejected = merged.rejected
+          if (numbered.renumbered.length > 0) renumbered = numbered.renumbered
+          continue
+        }
+        next[key] = patch[key]
+      }
+      next.updated = new Date().toISOString()
+      await writeJsonAtomic(boardPath, next)
+      return { board: next, rejected, renumbered }
+    })
+  }
+
+  /**
+   * 派卡后给新建的会话改名（t43），让会话列表一眼看出在干哪张卡。
+   *
+   * 拼法：`卡id · 卡标题`（比如 `c12 · 修 dispatch 不传 workspaceId`）。
+   * 为什么带 id：标题可能重名、也可能被用户改过，id 是板上唯一的锚。
+   * 太长的按字节截断（truncateUtf8Bytes，不切半个汉字），预算见 DISPATCH_TITLE_BYTES。
+   *
+   * 只负责拼 + 调 rename，**不吞错也不抛**：返回 renameSession 的原样结果，
+   * 由调用方决定「失败要不要影响派卡」——这里不替它做主。
+   */
+  const renameDispatchedSession = async (sessionId, card) => {
+    const id = clean(card?.id)
+    const title = clean(card?.title)
+    const label = truncateUtf8Bytes(id && title ? id + ' · ' + title : id || title, DISPATCH_TITLE_BYTES)
+    if (!label) return { ok: false, error: '卡没有 id 也没有标题，拼不出会话名', sessionId }
+    return renameSession(sessionId, label)
+  }
+
+  /**
+   * 合法权限档，只有这三个（宿主侧只认这些 preset 名）。
+   * 卡上写别的值就是错，不静默忽略——静默忽略会让卡作者以为权限设上了。
+   */
+  const PERMISSION_PRESETS = ['read-only', 'workspace-write', 'danger-full-access']
+
+  /**
+   * 给某个会话设权限档（c44）。
+   *
+   * 为什么走斜杠命令、不靠审批：工人跑测试被沙箱挡住时提审批、再由 autoApprove
+   * 自动批，中间有一段时间它是在旧权限下干活的，还有被挡后走偏的风险。派卡时
+   * 直接 `/permission <preset>` 把权限设好，会话从第一条消息起就在该有的权限里。
+   *
+   * 写法照源仓库 host-runner.ts:522 的实测：sessionController.create → rename →
+   * [permission] → prompt，`commands.execute(agent, '/permission ' + preset, [], signal)`
+   * 返回 `{ result }`，`result.kind === 'success'` 才算设上。
+   *
+   * 全程**不抛**：拿不到服务、拿不到 agent、命令执行失败都返回 { ok:false, error }，
+   * 由 dispatch 决定要不要因此不派卡。
+   */
+  const setSessionPermission = async (sessionId, preset, signal) => {
+    if (!commandsCtl) return { ok: false, error: 'commands 服务不可用' }
+    const controller = getSessionController()
+    if (!controller) return { ok: false, error: 'sessionController 不可用' }
+    if (!sessionId) return { ok: false, error: 'sessionId 必填' }
+    if (typeof controller.resolveAgent !== 'function') {
+      return { ok: false, error: '这个宿主的 sessionController 没有 resolveAgent，拿不到 agent' }
+    }
+    try {
+      const resolved = await controller.resolveAgent(sessionId)
+      const agent = resolved?.agent
+      if (!agent) {
+        const why = resolved?.error?.message ?? resolved?.error
+        return { ok: false, error: '拿不到会话的 agent：' + String(why ?? 'resolveAgent 没返回 agent') }
+      }
+      const out = await commandsCtl.execute(agent, '/permission ' + preset, [], signal)
+      // 宿主返回 { result }，测试里的假 commands 可能只给 result 本身，两种都认。
+      const result = out?.result ?? out
+      if (result?.kind === 'success') return { ok: true, preset }
+      return { ok: false, error: String(result?.text ?? '设置权限失败（result.kind 不是 success）'), preset }
+    } catch (error) {
+      return { ok: false, error: '执行 /permission 抛错：' + (error?.message ?? error), preset }
+    }
+  }
+
+  // permissionFromBody：这一次派卡临时指定的权限档（CLI 的 --permission），
+  // 不写回卡。它优先于 card.permission——「临时改一下这一次」比改卡更小，
+  // 也不该因为派了一次就把卡上的值冲掉。
+  const dispatch = async (cardId, req, permissionFromBody) => {
+    const { ws, boardPath, workspaceCwd } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    const controller = getSessionController()
+    if (!controller) return { ok: false, error: 'sessionController 不可用' }
+
+    // t-lock：整段在锁里。这里锁的范围比别的写路径大（含建会话 + 发 prompt），
+    // 是故意的：dispatch 有两处写板（提议转卡、派完改卡），中间夹着建会话。
+    // 只给两次写各自加锁的话，两路同时派同一张卡会**各建一个会话**，
+    // 后写的那路把先写的 sessionId 覆盖掉，另一个会话就成了没人认领的野会话。
+    // 代价是派卡期间别的写板要排队（最长一个建会话+发消息的时间），
+    // 换来的是「同一张卡只会派出去一次」。
+    return withFileLock(boardPath, {}, async () => {
+      // 无板 = 这个工作区一张卡都没有，没东西可派。不自动建板（派卡不是建板的理由），
+      // 直接把话说明白，让用户先在面板上建一张卡。
+      const { board, missing } = await readBoardOrBlank(boardPath)
+      if (missing) return { ok: false, error: '这个工作区还没有板（没有 board.json），先在面板上建一张卡' }
+      const cards = Array.isArray(board.cards) ? board.cards : []
+      let card = cards.find((item) => item.id === cardId)
+
+      // 并发上限（2026-11-27）：数一遍现在有几张真在跑，超了就不派。
+      //
+      // 为什么放在这里、放在提议转卡之前：提议转卡会写一次盘（把提议标 accepted、
+      // 把卡推进 cards）。要是在那之后再拒绝，板上就留下一个「提议被接受了但
+      // 卡没派出去」的半截状态，下次看板的人不知道为什么。所以先判、后写。
+      //
+      // 为什么不把正在派的这张卡算进去：重新派一张 doing 卡（改了 prompt 再派）
+      // 是常规操作，它本来就在 doing 里，算进去等于自占一个名额，上限就变成
+      // 「最多 2 张」了。所以排除它自己。
+      //
+      // 0 = 不限：老行为，给「我知道自己在干什么」的人留个后门。
+      const maxDoing = Number(config.maxConcurrentDoing)
+      if (Number.isFinite(maxDoing) && maxDoing > 0) {
+        const running = cards.filter(
+          (item) => item.status === 'doing' && item.sessionId && item.id !== cardId,
+        )
+        if (running.length >= maxDoing) {
+          const list = running
+            .slice(0, 5)
+            .map((item) => item.id + '「' + String(item.title ?? '').slice(0, 20) + '」')
+            .join('、')
+          return {
+            ok: false,
+            error: '现在已经有 ' + running.length + ' 张卡在做（上限 ' + maxDoing + ' 张）：'
+              + list + (running.length > 5 ? ' 等' : '')
+              + '。要么等它们跑完，要么先 abort 一张，'
+              + '要么把配置 maxConcurrentDoing 调大（0 = 不限）。',
+            runningCards: running.map((item) => item.id),
+            maxConcurrentDoing: maxDoing,
+          }
+        }
+      }
+
+      // 提议那栏的按钮发的也是 dispatch，但传过来的是 p1 这种提议 id。
+      // 认出来就地转成卡：卡记提议的标题，提议标 accepted，再照常派这张新卡。
+      if (!card) {
+        const proposal = (board.proposals ?? []).find(
+          (item) => item.id === cardId && item.status === 'pending',
+        )
+        if (!proposal) return { ok: false, error: '没有这张卡，也没有这个待办提议：' + cardId }
+        let max = 0
+        for (const item of cards) {
+          const match = /^c(\d+)$/.exec(String(item.id ?? ''))
+          if (match) max = Math.max(max, Number(match[1]))
+        }
+        card = { id: 'c' + (max + 1), title: proposal.title, status: 'todo', note: '来自提议 ' + proposal.id }
+        if (proposal.prompt) card.prompt = proposal.prompt
+        cards.push(card)
+        proposal.status = 'accepted'
+        proposal.acceptedAt = new Date().toISOString()
+        proposal.cardId = card.id
+        board.cards = cards
+        await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+      }
+
+      // 权限档：请求带的（CLI --permission）优先于卡上的，两者都没有就用
+      // dispatchDefaultPermission（默认 danger-full-access，理由见 config 处的注释）。
+      //
+      // 校验放在建会话之前是故意的：非法值在建会话之前报错，就不会留下一个
+      // 没人认领的野会话。值必须是三个合法 preset 之一，写错不静默忽略——
+      // 静默忽略等于让人以为权限设上了，实际是默认档。报错要说清是哪儿给的值：
+      // 「卡上的」和「--permission 传的」是两处不同来源，混在一句话里没法排查。
+      const bodyPermission = clean(permissionFromBody)
+      const cardPermission = clean(card.permission)
+      if (bodyPermission && !PERMISSION_PRESETS.includes(bodyPermission)) {
+        return {
+          ok: false,
+          error: '--permission 传的值不合法：' + bodyPermission
+            + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / '),
+        }
+      }
+      if (cardPermission && !PERMISSION_PRESETS.includes(cardPermission)) {
+        return {
+          ok: false,
+          error: '卡上的 permission 值不合法：' + cardPermission
+            + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / '),
+        }
+      }
+      // 兜底档同样要校验：配错了要么报出来，要么就当没配，不能带病下发。
+      const fallbackPermission = clean(config.dispatchDefaultPermission)
+      if (fallbackPermission && !PERMISSION_PRESETS.includes(fallbackPermission)) {
+        return {
+          ok: false,
+          error: 'dispatchDefaultPermission 配置不合法：' + fallbackPermission
+            + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / ') + '，或空串表示不设权限',
+        }
+      }
+      // 这一趟实际用哪个档：请求 > 卡 > 派卡默认档。三处都空才不动权限。
+      const effectivePermission = bodyPermission || cardPermission || fallbackPermission
+
+      // 派出去的会话拿到的是「卡的正文 + 范围 + 工人守则」。
+      //
+      // 拼法抽在 composeWorkerText 里（和 POST butler/api/preview 共用一个实现）：
+      // 面板派卡前摊给用户看的那段话，必须和这里发出去的**逐字节相同**。
+      // 两处各拼一遍迟早会飘，那时「派之前先看一眼」看的就是假话。
+      // 守则读不到就只发卡本身——它是加强项，不该因为它缺失就派不出去。
+      const rules = await readWorkerRules(boardPath).catch(() => '')
+      const { text } = composeWorkerText(card, rules)
+      // 建会话必须传 workspaceId：sessionController 只有走 workspaceId 分支才会调
+      // workspace.attachSession，会话才会进 workspace.json 的 sessionIds，面板才看得见。
+      // 只传 cwd 建出来的会话能跑，但永远不进索引（2026-11-01 交接的根因）。
+      // 优先用请求带过来的工作区路径（切板时更准），其次 config 的 workspaceCwd；
+      // 查不到 id 就退回 cwd 分支——跟改之前一样，能跑只是不入索引，不比现在差。
+      const dispatchCwd = ws || workspaceCwd
+      const workspaceId = await findWorkspaceIdByPath(dispatchCwd)
+      let created
+      try {
+        created = workspaceId
+          ? await controller.create({ workspaceId })
+          : await controller.create({ cwd: dispatchCwd || undefined })
+      } catch (error) {
+        return { ok: false, error: '建会话失败：' + (error?.message ?? error) }
+      }
+      const sessionId = created?.sessionId ?? created?.id
+      if (!sessionId) return { ok: false, error: '建会话没有返回 sessionId' }
+      // 兜底权限档没设上时的原因（空 = 没出问题）。写在下面 prompt 之后，
+      // 跟卡一起落盘，让面板/人看得见「这次其实没在目标权限下跑」。
+      let fallbackPermissionSkipped = ''
+
+      // 权限档在 prompt 之前设好：会话收到第一条消息时就已经在该有的权限里，
+      // 不用「先被沙箱挡住 → 提审批 → 等自动批」这一圈（那圈里它可能已经走偏）。
+      // 设权限失败就不 prompt：半截派出去比没派出去更难收场（卡没记 sessionId，
+      // 面板上看不见，会话却在跑）。这里直接返回，卡留在 todo，用户可以重派。
+      //
+      // 但**兜底档失败不拦派卡**（2026-11-10）：兜底是「没人指定时给个合理值」，
+      // 不是什么人的明确要求。宿主没装 commands 服务时（老宿主、测试桩），
+      // 为了一个没人要过的默认值把整张卡派不出去，是本末倒置——
+      // 这种情况下退回老行为（不设权限、照常派），并在卡上记一笔原因。
+      // 显式给的（--permission / 卡上 permission）失败才是真错误，照旧拦。
+      const explicitPermission = Boolean(bodyPermission || cardPermission)
+      if (effectivePermission) {
+        const permission = await setSessionPermission(sessionId, effectivePermission, new AbortController().signal)
+        if (!permission.ok) {
+          if (explicitPermission) {
+            return { ok: false, error: '设置权限档失败：' + permission.error, sessionId }
+          }
+          // 兜底档没设上：不拦，但要让派出去的那张卡和人都看得见。
+          fallbackPermissionSkipped = permission.error
+        }
+      }
+
+      // sessionController.prompt 的签名是 (request, signal)，不是 (sessionId, text)。
+      // 签名照 dsh-onebot-qq/kernel/dsh-driver.js:379 的实调用法抄：
+      //   prompt({ requestId, sessionId, mode: 'queue', content: [{type:'text',text}] }, signal)
+      // 传错会抛 `signal.throwIfAborted is not a function`（拿字符串当 request 了）。
+      try {
+        await controller.prompt(
+          {
+            requestId: randomUUID(),
+            sessionId,
+            mode: 'queue',
+            content: [{ type: 'text', text }],
+          },
+          new AbortController().signal,
+        )
+      } catch (error) {
+        return { ok: false, error: '会话建好了但发消息失败：' + (error?.message ?? error), sessionId }
+      }
+
+      // 会话已经建好、任务已经发出去，这里改标题只是「让列表好看点」。
+      // 所以：失败只记在返回值里（renamed/renameError），绝不改 ok——派卡成没成
+      // 由会话和 prompt 决定，标题改不上不该把一次成功的派卡报成失败。
+      // 也不提前 return：下面写板（status/sessionId）必须照常跑完，不然卡停在 todo，
+      // 用户会以为没派出去，又派一次，同一张卡挂两个会话。
+      const renamed = await renameDispatchedSession(sessionId, card)
+
+      card.status = 'doing'
+      card.sessionId = sessionId
+      card.dispatchedAt = new Date().toISOString()
+      // 派卡时的工作区绝对路径，写进卡里。
+      //
+      // 为什么卡要自己记这个：卡上的 scope 写的是相对路径（`src/dsh-butler/index.js`），
+      // 现在能这么写，全靠「板、工人会话、代码在同一个工作区」。板将来挪到
+      // ~/.dsh/butler/ 之后就没了这个基准，相对路径会变成无根之木。
+      // 记下来以后，resolveScopePaths(card.scope, card.workspaceCwd) 就能还原成绝对路径。
+      //
+      // 值就是 dispatchCwd（= ws || workspaceCwd），跟建会话、跟结算里算
+      // 会话日志目录用的是同一个来源——三处口径必须一致，不然检测会拿错目录。
+      // 空值不写：没有工作区的老派法写个空串只会让人以为「记过了」。
+      if (dispatchCwd) card.workspaceCwd = dispatchCwd
+      // 兜底档没设上时记一笔。不写成 permission 字段（那会让下一次派卡误以为
+      // 这是卡上指定的权限），单独一个字段，含义是「这次其实没换上目标权限」。
+      if (fallbackPermissionSkipped) {
+        card.permissionSkipped = { permission: effectivePermission, reason: fallbackPermissionSkipped, at: new Date().toISOString() }
+      } else {
+        delete card.permissionSkipped
+      }
+      // 重新派卡 = 这张卡又开始了。上一次结算留下的戳必须清掉，不然面板上会一直挂着
+      // 「会话跑完 · 自动结算」而卡其实正在做——那比不显示更误导人。
+      delete card.settledAt
+      delete card.settleReason
+      await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+      return { ok: true, sessionId, title: renamed?.ok ? renamed.title : null, renameError: renamed?.ok ? null : renamed?.error ?? null, workspaceCwd: dispatchCwd || null, permissionSkipped: fallbackPermissionSkipped || null }
+    })
+  }
+
+  /**
+   * POST /butler/api/preview：派卡之前，把工人**真正会收到的那段话**摊出来。
+   *
+   * 为什么需要：之前面板点「派出去」立刻建会话、拼正文、发过去，人在派之前
+   * 一个字都看不到。于是问题全在派完之后才暴露——卡正文里夹着写错的前提、
+   * scope 漏了临时目录、兜底正文太干。到那时候只能 abort 重来。
+   * 这条路由让「改完再派」变成可能：先看、能改、点通过才真派。
+   *
+   * 两条硬约束：
+   * 1. **只读**。不写板、不建会话、不碰任何文件。带上 `ws` 查询参数也只读那个板的卡。
+   * 2. 拼法必须和 dispatch 完全一致——所以它调的就是 dispatch 那个 composeWorkerText，
+   *    不自己拼一遍。不然预览出来的和真发出去的不是同一段话，这个功能就是骗人的。
+   *
+   * 权限档按 dispatch 同一套优先级取（请求 > 卡 > 派卡默认档），但这里没有 body 里的
+   * 临时权限（预览就是预览，用户点的还是面板上那颗按钮），所以是「卡 > 派卡默认档」。
+   * 这里**不做合法值校验**：dispatch 遇到不合法的档会拦下报错，那是派卡时的账；
+   * 预览的职责是如实显示卡上现在写着什么，好让人当场看出来「这张卡的档写错了」。
+   * 顺手做校验反而会让面板显示一个卡上根本没写的档，把人骗过去。
+   */
+  const previewDispatch = async (cardId, req) => {
+    const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    let loaded
+    try {
+      loaded = await readBoardOrBlank(boardPath)
+    } catch (error) {
+      return { ok: false, error: '读不到 board.json：' + (error?.message ?? error) }
+    }
+    const cards = Array.isArray(loaded.board.cards) ? loaded.board.cards : []
+    const card = cards.find((item) => item.id === cardId)
+    // 文案跟 dispatch 的「没有这张卡」区分开：这是预览，不是派卡，
+    // 报「板上没有这张卡」比报「派卡失败」更贴近人此刻在做的事。
+    if (!card) return { ok: false, error: '板上没有这张卡：' + cardId }
+
+    const rules = await readWorkerRules(boardPath).catch(() => '')
+    const { text, bytes, fromCardPrompt, segments } = composeWorkerText(card, rules)
+
+    // clean() 就是模块顶上那个（跟 dispatch 里判权限用的是同一个），
+    // 别再在函数里定义一个同名局部的——两份清洗规则迟早会飘。
+    const permission = clean(card.permission) || clean(config.dispatchDefaultPermission) || ''
+
+    return {
+      ok: true,
+      cardId: card.id,
+      title: card.title ?? '',
+      status: card.status ?? 'todo',
+      permission,
+      fromCardPrompt,
+      bytes,
+      segments,
+      text,
+    }
+  }
+
+  /**
+   * 从请求里解析出「这次要说给哪个会话听」（t42）。
+   *
+   * 两种寻址：{ cardId } 通过卡反查 sessionId，{ sessionId } 直接指定。
+   * 返回 { ok:true, sessionId, card, boardPath } 或 { ok:false, error }。
+   * 校验一律给明确的话：卡不存在 / 卡没派会话 / 两个都没给，三种错法要分开说，
+   * 不然 CLI 那头只会看到一句「失败了」，还得回头猜。
+   *
+   * 只有 cardId 那条路才读 board.json：直接给 sessionId 的调用方（CLI --session、
+   * 别的脚本）不该被「这个工作区有没有板」拖住。
+   */
+  const resolveSayTarget = async (body, req) => {
+    const sessionIdIn = String(body?.sessionId ?? '').trim()
+    const cardId = String(body?.cardId ?? '').trim()
+    if (sessionIdIn) return { ok: true, sessionId: sessionIdIn, card: null, boardPath: '' }
+    if (!cardId) return { ok: false, error: '缺 cardId 或 sessionId：要说给哪个会话听' }
+
+    const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    let loaded
+    try {
+      loaded = await readBoardOrBlank(boardPath)
+    } catch (error) {
+      return { ok: false, error: '读不到 board.json：' + (error?.message ?? error) }
+    }
+    const cards = Array.isArray(loaded.board.cards) ? loaded.board.cards : []
+    const card = cards.find((item) => item.id === cardId)
+    if (!card) return { ok: false, error: '没有这张卡：' + cardId }
+    const sessionId = String(card.sessionId ?? '').trim()
+    if (!sessionId) {
+      return { ok: false, error: cardId + ' 还没派会话（卡上没有 sessionId），没有能说话的会话' }
+    }
+    return { ok: true, sessionId, card, boardPath }
+  }
+
+  /**
+   * POST /butler/api/say：给已经派出去的会话补一句话（t42）。
+   *
+   * 为什么需要：dispatch 建出来的是**真实会话**，不是子代理——`send_message` 到不了它
+   * （实测报 `subagent "xxx" is unavailable`）。改卡的 note 又要等它下次读卡才看得见，
+   * 派错方向只能干等它跑完。这条路由直接把话递进那个会话的输入队列。
+   *
+   * mode 的取舍（源码证据，别改回去）：
+   *   - dsh-api-session-controller/lib/index.js:949
+   *       if (request.mode === "steer") agent.steer(message)
+   *       else agent.followup(message)
+   *   - dsh-agent-loop/lib/index.js:807-812
+   *       followup(input) { this.send(input, "next-turn", true) }   // queue
+   *       steer(input)    { this.send(input, "next-step", true) }   // steer
+   *   - dsh-agent-loop/lib/index.js:1001-1009：只有 next-step 空了这一轮才收尾；
+   *     next-step 在**每一步之间**领取（preStep），next-turn 只在轮次边界领。
+   * 所以：
+   *   steer = 插到下一步的边界，当前这一步（工具调用）跑完就带上它 → 这才是「中途纠方向」。
+   *   queue = 排到这一轮后面，当前轮跑完才生效 → 对「别走这条路了」太慢，只适合「接着干这个」。
+   * 默认用 steer；要排队就显式传 mode:'queue'。
+   *
+   * 会话空闲（idle）时 steer 也不会丢：send 的 wakeup=true 会 wakeDriver() 开新轮，
+   * 新轮第一次 preStep 的 target 是 next-turn，而 claim 是「先取光 next-step，再取一条
+   * next-turn」，所以这条消息照样被消费掉（agent-loop.js:104-112）。
+   *
+   * 只递消息，不写板：说一句话不该改 board.json。卡的状态归结算管。
+   */
+  const sayToSession = async (body, req) => {
+    const text = String(body?.text ?? '').trim()
+    if (!text) return { ok: false, error: 'text 不能空：说清楚要它干什么' }
+    // 只认 'queue' 这一个例外值，其余（含没传、传错）一律 steer：
+    // 这条路由的默认语义就是「现在就要它知道」，悄悄退回排队是最坏的结果。
+    const mode = body?.mode === 'queue' ? 'queue' : 'steer'
+
+    const target = await resolveSayTarget(body, req)
+    if (!target.ok) return target
+
+    const controller = getSessionController()
+    if (!controller) return { ok: false, error: 'sessionController 不可用' }
+
+    try {
+      await controller.prompt(
+        {
+          requestId: randomUUID(),
+          sessionId: target.sessionId,
+          mode,
+          content: [{ type: 'text', text }],
+        },
+        new AbortController().signal,
+      )
+    } catch (error) {
+      return {
+        ok: false,
+        error: '发消息失败：' + (error?.message ?? error),
+        sessionId: target.sessionId,
+        mode,
+      }
+    }
+    return { ok: true, sessionId: target.sessionId, mode, cardId: target.card?.id ?? null }
+  }
+
+  /**
+   * POST /butler/api/abort：叫停一张卡认领的会话（t42）。
+   *
+   * 方法名是 `cancel`，不是 `abort`：sessionController 对外暴露的是
+   *   cancel({ sessionId }) → { accepted: true }   （Remote("cancel")，
+   *   dsh-api-session-controller/lib/index.js:1061-1067 → agent.cancel({kind:'user'}, {keepInbox:true})）
+   * 插件里原来那处 `controller.abort()`（translatePlain）是**超时用的 AbortController**，
+   * 跟会话控制不是一回事，别照抄。
+   *
+   * 卡会不会卡在 doing？不会。取消之后 agent 会写 turn/end，reason.kind = 'aborted'
+   * （agent-loop.js:1011-1019：catch 里 cause 存在就把 turnEnds 设成 {kind:'aborted',reason:cause}），
+   * 而结算表 SETTLE_KIND_STATUS.aborted = 'todo'，所以下一轮结算会把卡退回「未开」可重派。
+   * 这里**不直接改卡的状态**：状态归结算那一条路管，两处都写迟早对不上。
+   * 想立刻看到卡退回去，就再打一次 POST /butler/api/settle。
+   */
+  const abortSession = async (body, req) => {
+    const target = await resolveSayTarget(body, req)
+    if (!target.ok) return target
+
+    const controller = getSessionController()
+    if (!controller) return { ok: false, error: 'sessionController 不可用' }
+    if (typeof controller.cancel !== 'function') {
+      return { ok: false, error: '这个宿主的 sessionController 没有 cancel，叫停不了' }
+    }
+
+    try {
+      await controller.cancel({ sessionId: target.sessionId })
+    } catch (error) {
+      return {
+        ok: false,
+        error: '叫停失败：' + (error?.message ?? error),
+        sessionId: target.sessionId,
+      }
+    }
+    return { ok: true, sessionId: target.sessionId, cardId: target.card?.id ?? null }
+  }
+
+  /**
+   * 面板验收：review 卡只能由人在面板上点「通过」或「打回」。
+   * approve → done + approvedAt(ISO)；reject → todo + rejectedAt(ISO) + 打回原因进 note。
+   * 只认 review 状态的卡：状态不对一律拒绝，免得面板按钮被误用到没到验收点的卡上。
+   * 路径跟着 ws 走（resolveBoardForReq），别硬编码；写入永远 tmp+rename。
+   */
+  const reviewCard = async (body, req) => {
+    const cardId = String(body?.cardId ?? '').trim()
+    if (!cardId) return { ok: false, error: '缺 cardId' }
+    const verdict = body?.verdict === 'approve' ? 'approve' : body?.verdict === 'reject' ? 'reject' : ''
+    if (!verdict) return { ok: false, error: 'verdict 只能是 approve 或 reject' }
+    const reason = String(body?.reason ?? '').trim()
+    if (verdict === 'reject' && !reason) return { ok: false, error: '打回要写一句原因' }
+
+    const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    // t-lock：读-改-写整段在锁里，锁内重新读（见 mergeBoard 那段注释）。
+    return withFileLock(boardPath, {}, async () => {
+      let loaded
+      try {
+        loaded = await readBoardOrBlank(boardPath)
+      } catch (error) {
+        return { ok: false, error: '读不到 board.json：' + (error?.message ?? error) }
+      }
+      // 无板 = 一张卡都没有，下面「没有这张卡」自然兜住，不用单独分支。
+      const board = loaded.board
+      const cards = Array.isArray(board.cards) ? board.cards : []
+      const card = cards.find((item) => item.id === cardId)
+      if (!card) return { ok: false, error: '没有这张卡：' + cardId }
+      if (card.status !== 'review') return { ok: false, error: '这张卡不在待验收' }
+
+      const now = new Date().toISOString()
+      if (verdict === 'approve') {
+        card.status = 'done'
+        card.approvedAt = now
+      } else {
+        card.status = 'todo'
+        card.rejectedAt = now
+        // 原因写进 note，跟已有备注拼一起：老备注是全角空格起来的，接着写一段打回说明。
+        const note = String(card.note ?? '').trim()
+        card.note = (note ? note + ' ' : '') + '打回：' + reason
+      }
+      card.updatedAt = now
+      await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+      return { ok: true, card }
+    })
+  }
+
+  /**
+   * POST /butler/api/archive 与 /butler/api/unarchive 的共用实现。
+   *
+   * 归档 = 在卡上写一个 archivedAt（ISO 字符串，跟 dispatchedAt/approvedAt/doneAt 一个风格），
+   * 卡**不离开 board.json**，所以 note / prompt / sessionId / 执行历史一个都不丢，
+   * 恢复就是把字段删掉。这就是归档跟删除的分工：归档可恢复，删除走 replaceCards 真删。
+   *
+   * 为什么走这条路由而不是面板的 POST board：归档是「改一个系统字段」，不该要求调用方
+   * 手里握着整张卡的完整快照。走 board 的话前端得把整表发回来，字段保护全靠调用方自觉；
+   * 这里只认 cardId，改一个字段，天然碰不到别的卡，也天然不需要 replaceCards。
+   *
+   * 校验：卡存在 / 归档时状态在 ARCHIVABLE_STATUSES 里 / 已经归档的再归档算幂等成功。
+   * 无板不建板（跟 dispatch 一个口径）：没板就是没卡，下面「没有这张卡」自然兜住。
+   */
+  const archiveCard = async (body, req, archived) => {
+    const cardId = String(body?.cardId ?? '').trim()
+    if (!cardId) return { ok: false, error: '缺 cardId' }
+
+    const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    // t-lock：归档和恢复各有一条写板，两条都在这把锁里，锁内重新读。
+    return withFileLock(boardPath, {}, async () => {
+      let loaded
+      try {
+        loaded = await readBoardOrBlank(boardPath)
+      } catch (error) {
+        return { ok: false, error: '读不到 board.json：' + (error?.message ?? error) }
+      }
+      const board = loaded.board
+      const cards = Array.isArray(board.cards) ? board.cards : []
+      const card = cards.find((item) => item.id === cardId)
+      if (!card) return { ok: false, error: '没有这张卡：' + cardId }
+
+      const now = new Date().toISOString()
+      if (archived) {
+        // 已经归档的卡再归档：幂等成功，不刷新 archivedAt
+        // （刷了会让人以为「刚刚才归档」，也把当初归档的时间点弄丢了）。
+        if (card.archivedAt) return { ok: true, card, already: true }
+        // 只有终态能归档。没干完就归档，等于把活藏起来——那正是这个功能要防的事。
+        if (!ARCHIVABLE_STATUSES.includes(String(card.status ?? ''))) {
+          const label = CARD_STATUS_LABEL[card.status] ?? String(card.status ?? '未开')
+          return {
+            ok: false,
+            error: cardId + ' 现在是「' + label + '」，只有干完的卡能归档（没干完就归档，等于把活藏起来）',
+          }
+        }
+        card.archivedAt = now
+        card.updatedAt = now
+        await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+        return { ok: true, card, already: false }
+      }
+
+      // 恢复：字段删掉就是「回到板上」。本来就没归档的，幂等成功。
+      if (card.archivedAt) {
+        delete card.archivedAt
+        card.updatedAt = now
+        await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+        return { ok: true, card, already: false }
+      }
+      return { ok: true, card, already: true }
+    })
+  }
+
+  /**
+   * 执行结算：把「派出去跑完的会话」对应的 doing 卡推到 review。
+   *
+   * 为什么要它：dispatch 之后卡停在 doing，用户必须自己去看会话列表、
+   * 再手动 move review——「派卡成会话后，不知道新会话做完没做完」。
+   * 现在会话跑完的凭据就在会话日志里（turn/end + reason.kind），读出来就能结算。
+   *
+   * 只碰 status === 'doing' 且带 sessionId 的卡，别的状态一律不摸：
+   * review/done 已经是人的地盘，todo/blocked 不是「在跑」的语义。
+   *
+   * 判活闸门宁可严：readSessionVerdict 只在「最后一条轮次事件是 turn/end」时给结论，
+   * 还在跑（最后是 turn/start）一律不结算。误判一张正在跑的卡「干完了」，
+   * 比这张卡多卡在 doing 一轮糟得多。
+   *
+   * 返回 { settled, skipped, failed, changed }，全部是卡号数组/计数，方便测试和排查。
+   */
+  const settleDispatchedCards = async (boardPath, options = {}) => {
+    const nowMs = options.nowMs ?? Date.now()
+    const maxCards = options.maxCards ?? SETTLE_MAX_CARDS
+    const result = { settled: [], skipped: [], failed: [], corrected: [], alerts: [], changed: false }
+    if (!boardPath) return result
+
+    // t-lock：结算也是「读板 → 改卡 → 写回」。整段在锁里，且锁内重新读：
+    // 结算读的是会话日志（慢），锁外读完再写回，期间面板改的卡会被整段覆盖。
+    // 锁范围含读日志，所以这里把超时放宽——一块板 20 张卡的日志读下来，
+    // 默认 10 秒不够，超时会让整轮结算失败（settleRound 会吞掉这个错，看起来像「没结算」）。
+    return withFileLock(boardPath, { timeoutMs: SETTLE_LOCK_TIMEOUT_MS }, async () => {
+      let loaded
+      try {
+        loaded = await readBoardOrBlank(boardPath)
+      } catch {
+        // 板读不出来（JSON 坏了 / 没权限）：结算不是救命功能，这轮就算了。
+        return result
+      }
+      // 无板工作区不结算，也不建板：没板就是没卡。
+      if (loaded.missing) return result
+      const board = loaded.board
+      const cards = Array.isArray(board.cards) ? board.cards : []
+
+      // 会话日志按 cwd 分目录，板所在目录就是派卡时的 cwd（dispatch 用 ws||workspaceCwd）。
+      const workspaceCwd = options.workspaceCwd || dirname(boardPath)
+      const sessionsRoot = options.sessionsRoot || config.sessionsRoot
+      let byId = null
+      let livenessIndex = null
+      const loadIndex = async () => {
+        if (byId) return
+        // collectSessions 只扫一个 cwd 目录，够用：派出去的会话就建在这个工作区下。
+        // 传 null 表示不过滤归档——归档只影响面板显示，不影响这张卡跑没跑完。
+        //
+        // known 单独探一次：collectSessions 把 readdir 的错吞了、返回空数组，
+        // 「目录读不到」和「目录里真没有会话」在它那里长得一模一样。
+        // 这两种情况必须分开——前者判不了（不许结算），后者是真没有（可以结算）。
+        let known = false
+        try {
+          await readdir(join(sessionsRoot, encodeCwd(workspaceCwd)))
+          known = true
+        } catch {
+          known = false
+        }
+        const list = known ? await collectSessions(sessionsRoot, workspaceCwd, null) : []
+        byId = new Map(list.map((item) => [item.id, item]))
+        // 判活索引：本插件拿不到宿主「正在跑 turn」的清单，running 只能是空集——
+        // 收敛在「日志 + 目录清单」上，宁可少结算，不猜它在跑。
+        const listed = new Set()
+        for (const item of list) {
+          listed.add(item.id)
+          listed.add('session-' + normalizeSessionId(item.id))
+          listed.add(normalizeSessionId(item.id))
+        }
+        livenessIndex = { known, running: new Set(), listed }
+      }
+      const lookup = async (sessionId) => {
+        await loadIndex()
+        // 目录名可能是裸 uuid，也可能是 session-<uuid>，两种写法都试。
+        return byId.get(sessionId) || byId.get('session-' + normalizeSessionId(sessionId)) || null
+      }
+
+      const now = new Date(nowMs).toISOString()
+      let checked = 0
+      for (const card of cards) {
+        if (!card || typeof card !== 'object') continue
+        if (card.status !== 'doing') continue
+        const sessionId = String(card.sessionId ?? '')
+        if (!sessionId) continue
+        if (checked >= maxCards) {
+          result.skipped.push({ id: card.id, why: '这一轮名额用完了' })
+          continue
+        }
+        checked += 1
+
+        const session = await lookup(sessionId)
+        if (!session || !session.file) {
+          // 宿主清单读不到（known=false）：判不了，这轮一张都不结算。这是三档里的第二档——
+          // 以前这里和「真没有这个会话」混在一起走，看不出区别。
+          if (livenessIndex && !livenessIndex.known) {
+            result.skipped.push({ id: card.id, why: '会话清单读不到，判不了' })
+            continue
+          }
+          // 清单读得到、里面没有它：确定的不活（session-missing），但日志都没有，
+          // 没法知道它是跑完了还是被删了——不猜，保持 doing。
+          result.skipped.push({ id: card.id, why: '找不到会话日志' })
+          continue
+        }
+
+        // 把卡上的派出时刻带进去：读法用它算「刚派出去的宽限」和「双重时间戳」。
+        // 没记 dispatchedAt 的老卡（t32 之前派出去的）传 0，走 mtime 兜底那条老路。
+        // 提到 try 外面是因为下面的卡监督也要用同一份：空转判定要知道这张卡派出多久了。
+        const dispatchedAtMs = Date.parse(String(card.dispatchedAt ?? ''))
+        let verdict
+        try {
+          verdict = await readSessionVerdict(session.file, {
+            nowMs,
+            staleMs: options.staleMs,
+            startedAt: Number.isFinite(dispatchedAtMs) ? dispatchedAtMs : 0,
+            liveness: livenessIndex,
+            sessionId,
+          })
+        } catch {
+          result.failed.push({ id: card.id, why: '读日志出错' })
+          continue
+        }
+        if (verdict.state === 'running') {
+          // —— 卡监督（t44）——
+          // 以前这里直接 continue：卡在 doing、会话还在跑，插件完全不看它在干什么。
+          // 现在顺手把「最近碰了哪些文件、有没有写、跟 scope 对不对得上」写进 card.watch。
+          //
+          // 只用已经解出来的 verdict.text，不再读一次日志：一轮最多 20 张卡，
+          // 每张再读 512KB 尾巴是白花的 IO（readSessionVerdict 已经把 text 带回来了）。
+          //
+          // 只写 card.watch：不改状态、不 abort、不动 note。检测和处置分开——
+          // 这里判断错了最坏是角标难看，不是把一张正在干活的卡掐掉。
+          //
+          // ageMs = 这张卡派出到现在多久，空转判定要用它挡掉「刚派出去就在连读」的误报。
+          // 老卡没记 dispatchedAt → 传 undefined，buildCardWatch 按「不报空转」处理。
+          const watch = buildCardWatch(readSessionActivity(verdict.text), card.scope, {
+            nowMs,
+            idleMs: verdict.idleMs,
+            workspaceCwd,
+            ageMs: Number.isFinite(dispatchedAtMs) ? nowMs - dispatchedAtMs : undefined,
+          })
+          if (watch) {
+            // 写不写：只看「实质内容」变没变，不看时间戳漂移。
+            //
+            // 2026-11-07 改。原来这里每轮都刷新，注释里估的代价是「一分钟多写一次板，
+            // 不算事」——估小了。c42 那张卡跑测试时抓到：「真实 board.json 没被改」
+            // 这条断言开始失败。原因是有 doing+带 scope 的卡在跑时，watch.at 每轮都变，
+            // 于是 board 永远处于「被改过」的状态，60 秒写一次盘。
+            // 后果不只是多一次 IO：任何「拿前后快照比有没有被改」的东西都会失效
+            // （测试、别的插件、手写对比脚本），而且 t29 那把锁每分钟被抢一次。
+            //
+            // 现在：level / outOfScope / recentTools 是实质内容，变了才写。
+            // at 和 idleMin 是「这次看一眼」的读数，随它漂——面板要准确时间，
+            // 从外面按 sessionId 读日志 mtime 现算，别指望板里这个字段是最新的。
+            const prev = card.watch
+            const same = Boolean(prev)
+              && prev.level === watch.level
+              && JSON.stringify(prev.outOfScope ?? []) === JSON.stringify(watch.outOfScope ?? [])
+              && JSON.stringify(prev.recentTools ?? []) === JSON.stringify(watch.recentTools ?? [])
+
+            // —— 盯卡提醒（t25）：异常不只在角标里躺着，要推给管家 ——
+            //
+            // 为什么在这里判、不另开一趟扫描：这一轮已经把日志尾巴读出来了、
+            // 已经把 watch 算出来了，再读一遍是白花 IO。
+            //
+            // alertedAt 跟着 watch 一起写进卡里，跟上面的「变没变才写」不冲突：
+            // 提醒本身就是要写盘的那件事（它改了 alertedAt），下一轮 same 又成立，
+            // 板不会因为提醒而过上每 60 秒一写的生活。
+            //
+            // 记账先于发送：这里只把「该提醒」写进 result.alerts，真正发消息在锁外
+            // （settleRound 里）。在锁里发 prompt 会把一次建会话+发消息的耗时
+            // 塞进锁里，别的写板要排队。代价是「标记了但发送失败会白等 30 分钟」——
+            // 认了：发送失败本来就少见，而每条提醒都不是命，下一张卡还会再提醒。
+            if (watch.level !== 'ok') {
+              const lastAlert = Date.parse(String(prev?.alertedAt ?? ''))
+              if (!Number.isFinite(lastAlert) || nowMs - lastAlert >= WATCH_ALERT_GAP_MS) {
+                card.watch = { ...watch, alertedAt: now }
+                result.changed = true
+                result.alerts.push({
+                  id: String(card.id ?? ''),
+                  title: String(card.title ?? ''),
+                  level: watch.level,
+                  outOfScope: watch.outOfScope ?? [],
+                  idleMin: watch.idleMin,
+                  sessionId,
+                })
+              } else if (!same) {
+                card.watch = { ...watch, alertedAt: prev.alertedAt }
+                result.changed = true
+              }
+            } else if (!same) {
+              card.watch = watch
+              result.changed = true
+            }
+          }
+          result.skipped.push({ id: card.id, why: verdict.why ?? '还在跑' })
+          continue
+        }
+
+        const reason = verdict.reason
+        const status = SETTLE_KIND_STATUS[reason]
+        if (!status) {
+          result.skipped.push({ id: card.id, why: '认不出的结算原因' })
+          continue
+        }
+
+        // 结算字段就这两个，不往 note 里塞：note 是用户自己写的地方，
+        // 系统结算再往里追加，用户改一次备注就把它冲没了。
+        card.status = status
+        card.settledAt = now
+        card.settleReason = reason
+        card.updatedAt = now
+        result.settled.push({ id: card.id, status, reason })
+        result.changed = true
+      }
+
+      // —— 结算自纠：settleReason 和 status 对不上的卡 ——
+      // 实测矛盾（c40）：settleReason=interrupted、settledAt=06:17，但 status=review。
+      // 来路是「结算只处理 doing 卡」——工人拿到结果后自己 move 到 review，
+      // 结算那轮只写了 settleReason、没纠正 status；下一轮它已经不在 doing，被整段跳过，
+      // 于是「被中断」的卡永远挂着待验收。
+      //
+      // 只修这一种组合：有 settleReason、且 status === 'review'。
+      // 别的状态一概不碰，尤其：
+      //   - 人工设的 blocked（blocked 是报警态，不是结算能改的）
+      //   - completed 的 review（表里就是 review，算出来跟现状一样，不动）
+      //   - todo/done 上有 settleReason（重派清戳没跟上等，属别的问题，不在这里猜）
+      for (const card of cards) {
+        if (!card || typeof card !== 'object') continue
+        if (card.status !== 'review') continue
+        const reason = String(card.settleReason ?? '')
+        if (!reason) continue
+        if (!Object.prototype.hasOwnProperty.call(SETTLE_KIND_STATUS, reason)) continue
+        const want = SETTLE_KIND_STATUS[reason]
+        if (!want || want === card.status) continue
+        const from = card.status
+        card.status = want
+        card.updatedAt = now
+        result.corrected.push({ id: card.id, from, to: want })
+        result.changed = true
+      }
+
+      if (!result.changed) return result
+      await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+      // 管家会话 id 带出去：提醒要在锁外发（见 settleRound 里的注释）。
+      if (result.alerts.length) result.butlerSessionId = String(board?.butler?.sessionId ?? '')
+      return result
+    })
+  }
+
+  /**
+   * 把这一轮的监督异常推给管家会话（t25）。
+   *
+   * 只报异常、不报平安：`ok` 的卡一条都不发。理由跟角标一样——「一切正常」
+   * 每 30 分钟来一条，人很快就会学会无视它，等真出事那条也不会被看见。
+   *
+   * 用 queue 而不是 steer：管家可能正在跑自己的活，steer 会插进它当前这一步，
+   * 而提醒不是紧急叫停，排在它这一轮之后就够。
+   *
+   * 发不出去不抛：提醒是锦上添花，不能因为它让整轮结算失败。
+   */
+  const sendWatchAlerts = async (alerts, butlerSessionId) => {
+    if (!Array.isArray(alerts) || !alerts.length) return { sent: false, why: '没有要提醒的' }
+    if (!butlerSessionId) return { sent: false, why: '这个工作区还没有管家' }
+    const controller = getSessionController()
+    if (!controller) return { sent: false, why: 'sessionController 不可用' }
+
+    const lines = alerts.map((item) => {
+      const head = item.level === 'out-of-scope' ? '越界' : '空转'
+      const detail = item.level === 'out-of-scope'
+        ? '碰了 scope 之外的文件：' + (item.outOfScope.slice(0, 4).join('、') || '（没记到具体文件）')
+        : '已经 ' + item.idleMin + ' 分钟没写文件了'
+      return '- 卡 ' + item.id + '「' + item.title + '」' + head + '：' + detail
+    })
+    const text = [
+      '【盯卡提醒】有 ' + alerts.length + ' 张在做的卡不对劲：',
+      ...lines,
+      '',
+      '去查一下再决定：跑偏了用 say 纠方向，或者 abort 叫停。同一张卡 30 分钟内不会再提醒。',
+    ].join('\n')
+
+    try {
+      await controller.prompt(
+        {
+          requestId: randomUUID(),
+          sessionId: butlerSessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        },
+        new AbortController().signal,
+      )
+      return { sent: true }
+    } catch (error) {
+      return { sent: false, why: '发消息失败：' + (error?.message ?? error) }
+    }
+  }
+
+  /**
+   * 一轮扫描：把「默认板 + 各个有 doing 卡的工作区板」都结算一遍。
+   * 上限 SETTLE_MAX_BOARDS 块板，避免工作区多的时候一轮拖太久。
+   *
+   * 不读 workspace.json 里的全量工作区：那玩意儿是宿主的核心状态文件（只读不写），
+   * 读它只是想知道「哪些目录可能有板」。读不到就只结算默认板，不影响主流程。
+   */
+  const settleRound = async (options = {}) => {
+    const out = { boards: 0, settled: 0, corrected: [], skipped: [], failed: [], details: [], alerts: [] }
+    // staleMs 默认取 config.settleStaleMs（可配置：跑长任务的机器可以放宽），
+    // 调用方显式传了就用传的（测试靠这个把兜底路径逼出来）。
+    const staleMs = options.staleMs ?? config.settleStaleMs
+    const paths = []
+    const pushPath = (p) => {
+      if (p && !paths.includes(p)) paths.push(p)
+    }
+    pushPath(config.boardPath)
+    if (options.extraBoardPaths) for (const p of options.extraBoardPaths) pushPath(p)
+
+    for (const boardPath of paths.slice(0, SETTLE_MAX_BOARDS)) {
+      // 会话日志按 cwd 分目录：结算一块板，得知道这板对应的会话收集根是哪个 cwd。
+      // 默认板用 config.workspaceCwd（它可能不等于 board.json 所在目录，别猜）；
+      // 别的工作区的板，目录就是它的 cwd。options.workspaceCwd 是测试/调用方显式覆盖。
+      const workspaceCwd = options.workspaceCwd
+        || (boardPath === config.boardPath
+          ? (config.workspaceCwd || dirname(boardPath))
+          : dirname(boardPath))
+      try {
+        const one = await settleDispatchedCards(boardPath, { ...options, workspaceCwd, staleMs })
+        out.boards += 1
+        out.settled += one.settled.length
+        // 自纠明细原样汇总：每项就是卡上定的 {id, from, to}。
+        for (const item of one.corrected ?? []) out.corrected.push(item)
+        // 跳过/失败的原因只在默认板上汇总回给路由：多工作区混在一起分不清是哪张卡的。
+        if (boardPath === config.boardPath) {
+          out.skipped = one.skipped
+          out.failed = one.failed
+        }
+        if (one.settled.length) out.details.push({ boardPath, settled: one.settled })
+        // 盯卡提醒：锁已经放开了才发（发 prompt 要建会话级的东西，塞进锁里
+        // 会让别的写板排队等一次 AI 调用）。一块板一轮最多推一条汇总。
+        if (one.alerts?.length) {
+          const sent = await sendWatchAlerts(one.alerts, one.butlerSessionId)
+          for (const item of one.alerts) out.alerts.push({ ...item, boardPath, sent: sent.sent, why: sent.why })
+        }
+      } catch {
+        // 一块板出错不该拖垮整轮，下一块继续。
+      }
+    }
+    return out
+  }
+
+  /**
+   * 一轮扫描要看的板：默认板 + workspace.json 里登记过、目录里真有 board.json 的工作区。
+   *
+   * 为什么读 workspace.json：多工作区下每块板各有自己的 doing 卡，只扫默认板会漏。
+   * 这个文件只读不写（写坏了整个工作区列表会崩），读不到就只扫默认板。
+   * 目录里没有 board.json 的一律跳过——结算绝不能顺手给人建板。
+   */
+  const settleCandidateBoardPaths = async () => {
+    const paths = []
+    const push = (p) => {
+      if (p && !paths.includes(p)) paths.push(p)
+    }
+    push(config.boardPath)
+    let state
+    try {
+      state = await readJson(workspaceStatePath())
+    } catch {
+      return paths
+    }
+    const table = state?.tables?.workspaces
+    if (!table || typeof table !== 'object') return paths
+    for (const record of Object.values(table)) {
+      const dir = String(record?.path ?? '')
+      if (!dir || !isAbsolutePath(dir)) continue
+      const candidate = join(dir, 'board.json')
+      try {
+        await stat(candidate)
+      } catch {
+        continue
+      }
+      push(candidate)
+      if (paths.length >= SETTLE_MAX_BOARDS) break
+    }
+    return paths
+  }
+
+  /**
+   * 定时结算一轮。**不在 state 路由里做**：state 是只读的轮询接口（面板 10 秒一次），
+   * 带上「读日志 + 写 board.json」的副作用，会让每次轮询都可能改盘，也让响应时间
+   * 取决于日志大小。独立定时器 60 秒一次，跟面板刷新节奏解耦。
+   *
+   * 卸载时一定要清掉：ctx.effect 返回 dispose，热重载/停用插件不留野定时器。
+   * 定时器自己吞掉所有异常——结算失败不该冒泡到宿主，更不能把插件带崩。
+   */
+  ctx.effect(() => {
+    if (config.settleIntervalMs === 0) return () => {}
+    const intervalMs = Number(config.settleIntervalMs) > 0
+      ? Number(config.settleIntervalMs)
+      : SETTLE_INTERVAL_MS
+    let stopped = false
+    let running = false
+    const tick = async () => {
+      if (stopped || running) return
+      running = true
+      try {
+        const extraBoardPaths = (await settleCandidateBoardPaths()).filter((p) => p !== config.boardPath)
+        await settleRound({ extraBoardPaths })
+      } catch {
+        // 静默：这一轮没结算成，下一轮再来。
+      } finally {
+        running = false
+      }
+    }
+    const timer = setInterval(tick, intervalMs)
+    // Node 里定时器默认会拖住进程退出，unref 掉：插件卸载后不该留一个活着的句柄。
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => {
+      stopped = true
+      clearInterval(timer)
+    }
+  })
+
+  /**
+   * POST /butler/api/settle：手动结算一轮（排查用，或者别的脚本想主动推一把）。
+   * 定时器已经自动做了，这条路由是给人「现在就看一眼」用的，返回这轮结算了哪几张。
+   */
+  const settleNow = async () => {
+    const extraBoardPaths = (await settleCandidateBoardPaths()).filter((p) => p !== config.boardPath)
+    const round = await settleRound({ extraBoardPaths })
+    // 默认板那块的明细单独摘出来，其余工作区的放 others，回给调用方看。
+    const main = round.details.find((item) => item.boardPath === config.boardPath)
+    return {
+      ok: true,
+      settled: main?.settled ?? [],
+      skipped: round.skipped,
+      failed: round.failed,
+      others: round.details.filter((item) => item.boardPath !== config.boardPath),
+      totalSettled: round.settled,
+      boards: round.boards,
+      // 自纠过的卡：{ id, from, to }（别的板上的带 boardPath）。
+      corrected: round.corrected,
+      // 这一轮推给管家的盯卡提醒：{ id, title, level, outOfScope, idleMin, sessionId, sent, why }。
+      // 没有异常就是空数组——刻意不返回「平安」项，见 sendWatchAlerts 的注释。
+      alerts: round.alerts,
+    }
+  }
+
+  /**
+   * 开机词文件名。t43 之前只认「板目录里那一份」，结果 11 个工作区里 10 个点了
+   * 「复制开机词」都没反应——因为开机词只写在了项目根那一个工作区。
+   *
+   * 现在的判断：开机词是**插件自带的资产**，不是某个工作区的资产。就像 index.js
+   * 不会每个工作区放一份，开机词也不该逼用户在每个工作区各放一份。
+   * 所以三层查找（见 bootwordCandidates / readBootword）：
+   *   1. 当前工作区的 管家开机词.md —— 支持单个项目自己定制
+   *   2. 插件目录（HERE）的 管家开机词.md —— 插件自带，所有工作区共用
+   *   3. 都没有 → ok:false + 一句中文原因（不 500）
+   */
+  const BOOTWORD_FILE = '管家开机词.md'
+
+  /**
+   * 工人守则文件名（2026-11-04 新增）。
+   *
+   * 为什么单独拆一份：卡里写「做什么、已知什么、走哪条路、怎么验收」，
+   * 守则写「不许越界、怎么算完、汇报规矩、写代码的硬规矩」。
+   * 这两类东西的更新频率和读者都不一样：
+   *   - 卡是一次性的，一张卡只派一次
+   *   - 守则是每张卡都要的，而且改一次全体受益
+   *
+   * 之前把守则那段逐字抄进每张卡的 prompt，结果五张卡各抄一遍 635 字，
+   * 卡越写越长，工人读到的「约束」比「任务」还多，反而更容易跑偏。
+   * 现在 dispatch 时统一拼一次，卡只写任务本身。
+   *
+   * 查找顺序跟开机词一样（工作区那份优先，插件自带兜底），
+   * 但**读不到不算错**：守则是加强项，没有它卡照样能派，只是少一层边界提醒。
+   */
+  const WORKER_RULES_FILE = '工人守则.md'
+
+  /**
+   * 把守则/开机词里的 `{{CLI}}` 换成 CLI 的真实绝对路径（c67）。
+   *
+   * 为什么是占位符而不是直接写路径：这两份文件是**给人看的、可以自己改的**，
+   * 而插件装在哪个目录因人因机而异（源码开发是 src/dsh-butler/，装进 profile 是
+   * node_modules/dsh-butler/）。把本机绝对路径写进插件自带的那份，换个用户就是错的。
+   * 所以文件里只写 `{{CLI}}`，谁读进来谁替换——工作区里用户自己那份也一样能用。
+   *
+   * 不替换的后果是用户照抄一条 `node scripts/butler.mjs move ...`，
+   * 而新工作区根本没有 scripts/ 这个目录（那正是 c67 要消掉的坑）。
+   */
+  const CLI_PLACEHOLDER = '{{CLI}}'
+  const bundledCliPath = () => join(HERE, 'butler-cli.mjs')
+  const expandCliPlaceholder = (text) => (typeof text === 'string' ? text.split(CLI_PLACEHOLDER).join(bundledCliPath()) : text)
+
+  /** 某个板的工人守则绝对路径。 */
+  const workerRulesPath = (boardPath) => join(boardDir(boardPath), WORKER_RULES_FILE)
+
+  /**
+   * 读工人守则。工作区那份优先，没有就退到插件自带。
+   * 两份都没有 / 都是空的 → 返回空串（dispatch 就不拼这段，不报错）。
+   */
+  const readWorkerRules = async (boardPath) => {
+    const candidates = [workerRulesPath(boardPath), join(HERE, WORKER_RULES_FILE)]
+    const seen = new Set()
+    for (const file of candidates) {
+      const key = normalizePathForMatch(file) || file
+      if (seen.has(key)) continue
+      seen.add(key)
+      try {
+        const text = await readFile(file, 'utf8')
+        // c67：文件里写的是 {{CLI}}，读出来换成真实路径再给工人，别让它照抄一条不存在的命令。
+        if (text.trim()) return expandCliPlaceholder(text.trim())
+      } catch { /* 没有就试下一层 */ }
+    }
+    return ''
+  }
+
+  /**
+   * 卡的范围声明 → 拼进派活正文的一段话（2026-11-04）。
+   *
+   * 为什么要这个：工人会话跑偏的典型形态不是「不干活」，是**顺着线索往外摸**——
+   * 本来改一个函数，读到一个可疑的报错，去查那个报错，又发现隔壁模块有问题……
+   * 实测过两次：一次 30 步还在读代码，一次在翻 config.json 的无关配置。
+   * 事后检查（读完会话日志再判越界）成本高、而且得有人去看，所以改成**事前把范围说清**。
+   *
+   * 卡的 `scope` 字段是一个字符串数组，每项是一条路径（相对工作区或绝对）。
+   * 没写 scope 的卡不拼这段——不能凭空给所有老卡编一个范围出来。
+   *
+   * 注意措辞：写「允许碰这些」比写「不许碰别的」管用。工人拿到黑名单会想
+   * 「那这个算不算」，拿到白名单就知道边界在哪。
+   */
+  const scopeBlockOf = (card) => {
+    const raw = card?.scope
+    if (!Array.isArray(raw)) return ''
+    const list = raw.map((item) => String(item ?? '').trim()).filter(Boolean)
+    if (!list.length) return ''
+    return [
+      '## 范围',
+      '',
+      '这张卡**只允许改动**下面这些路径：',
+      '',
+      ...list.map((item) => '- `' + item + '`'),
+      '',
+      '别的文件可以读（不看代码没法干活），但**读到就够了**——需要改的话先停下，',
+      '在交接里写一句「这里也有问题」，然后回到上面这些路径继续。',
+    ].join('\n')
+  }
+
+  /**
+   * 卡上没写 prompt 时，工人拿到的兜底正文。
+   *
+   * 抽成函数而不是在两处各写一遍：dispatch 和 preview 必须发**同一个字符串**。
+   * 分开抄两份的话，改了一处忘了另一处，面板预览的就不是工人真收到的那段话，
+   * 「派之前先看一眼」这件事就白做了。test/dispatch-preview.mjs 里有一条断言
+   * 专门比这两处（三段拼起来要正好等于 text）。
+   */
+  const workerFallbackBody = (card) =>
+    `任务卡 ${card.id}：${card.title}\n\n目标是把这个活干完，干完写交接：干完什么、还剩什么、下一步是什么。`
+
+  /**
+   * 拼出「工人会话真正收到的那段话」：卡正文 + 范围 + 工人守则，三段用分隔线隔开。
+   *
+   * 为什么三段而不是全塞卡里：卡只该写这一件事（做什么/已知/路径/验收），
+   * 守则是每张卡都要的通用边界，抄进卡里会让卡长到读不完，反而更容易跑偏。
+   * 守则读不到就只有卡本身——它是加强项，不该因为它缺失就派不出去。
+   *
+   * 返回里带 segments（三段分开给）：面板要能分段显示「哪一段是守则」，
+   * preview 路由也用它，不再自己拼一遍。
+   */
+  const composeWorkerText = (card, rules) => {
+    // 这里保持 dispatch 原来的判定（`card.prompt || 兜底`），空串照旧走兜底，
+    // 不改成 trim 后再判——那会让「卡上写了一堆空格」的老行为变掉。
+    const fromCardPrompt = Boolean(card.prompt)
+    const cardBody = card.prompt || workerFallbackBody(card)
+    const scopeText = scopeBlockOf(card)
+    const rulesText = String(rules ?? '')
+    const segments = { card: cardBody, scope: scopeText, rules: rulesText }
+    const text = [cardBody, scopeText, rulesText].filter(Boolean).join('\n\n---\n\n')
+    return {
+      cardBody,
+      scopeText,
+      text,
+      bytes: Buffer.byteLength(text, 'utf8'),
+      fromCardPrompt,
+      segments,
+    }
+  }
+
+  /** 某个板的开机词绝对路径。切板（ws）时板路径会变，开机词跟着一起变。 */
+  const bootwordPath = (boardPath) => join(boardDir(boardPath), BOOTWORD_FILE)  /**
+   * 插件自带的开机词路径。HERE 是 index.js 所在目录：源码里是 src/dsh-butler/，
+   * 装进 profile 后是 node_modules/dsh-butler/——两种布局下它都在插件目录里，
+   * 所以不用判断自己在哪，直接用。
+   */
+  const bundledBootwordPath = () => join(HERE, BOOTWORD_FILE)
+
+  /**
+   * 按优先级列出「可能放开机词的地方」。去重：工作区的板目录恰好就是插件目录时
+   * （本地开发时确实会这样），只留一份，别把同一个文件读两遍。
+   * from 只用来给报错/提示分档，不影响读取逻辑。
+   */
+  const bootwordCandidates = (boardPath) => {
+    const list = [
+      { file: bootwordPath(boardPath), from: 'workspace' },
+      { file: bundledBootwordPath(), from: 'plugin' },
+    ]
+    const seen = new Set()
+    return list.filter((item) => {
+      const key = normalizePathForMatch(item.file) || item.file
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+  }
+
+  /**
+   * POST /butler/api/butler：在面板上直接任命一个会话当管家（t41）。
+   *
+   * 跟 CLI 的 `node scripts/butler.mjs butler <会话id>` 写**同一个字段、同一个形状**：
+   * board.butler = { sessionId, claimedAt }。CLI 那边一个字不改，两边一个口径，
+   * 谁先认领都算数（面板任命完，CLI 的 `butler` 命令读到的就是它）。
+   *
+   * 为什么不走 mergeBoard：butler 是 board 顶层字段，不是卡。mergeBoard 的字段白名单
+   * （['project','mainline','cards','proposals','notes']）管的是「面板编辑条能写什么」，
+   * 往里加 butler 等于给整表写开一个能顺手改管家的口子。这里只认 sessionId、只改这一个字段，
+   * 天然碰不到任何卡，也就不需要 replaceCards / mergeCards 那套保护。
+   *
+   * 权限：走统一 fence（跟 review / archive / plain 一样，写侧一律 fence）。
+   * fence 拦的是「不是本机 UI 发来的请求」，不是「你有没有资格当管家」——
+   * 首次认领（还没有管家）谁都能认领，这件事由面板把按钮摆在会话列表上保证，
+   * 后端不另设一道「只有当前管家能任命」的闸：那样第一个管家永远任命不出来。
+   */
+  const appointButler = async (body, req) => {
+    const sessionId = String(body?.sessionId ?? '').trim()
+    if (!sessionId) return { ok: false, error: '缺 sessionId' }
+    // 会话 id 会写进 board.json，CLI 还会把它当命令行参数用。带空格/引号/换行的
+    // 一律当错——别把脏数据写进板，也别给下游留一个引号注入的口子。
+    if (!/^[A-Za-z0-9._-]+$/.test(sessionId)) {
+      return { ok: false, error: 'sessionId 形状不对（只允许字母数字和 - _ .）：' + sessionId }
+    }
+
+    const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    // t-lock：读-改-写整段在锁里，锁内重新读。
+    // 这里尤其要紧：面板任命和 CLI `butler` 认领会同时写 board.butler，
+    // 锁外读旧快照再写回，会把另一边刚认领的管家冲掉。
+    return withFileLock(boardPath, {}, async () => {
+      let loaded
+      try {
+        loaded = await readBoardOrBlank(boardPath)
+      } catch (error) {
+        return { ok: false, error: '读不到 board.json：' + (error?.message ?? error) }
+      }
+      const board = loaded.board
+      const current = board.butler && typeof board.butler === 'object' ? board.butler : {}
+      const claimedAt = String(current.claimedAt ?? '')
+      // 已经是管家了：幂等成功，一个字不写盘。重写一遍会把 claimedAt 刷成「刚刚」，
+      // 把「什么时候认领的」这条证据弄丢（跟 archive 那边「早就归档了」一个口径）。
+      if (String(current.sessionId ?? '') === sessionId) {
+        return { ok: true, already: true, butler: { sessionId, claimedAt }, missing: loaded.missing }
+      }
+
+      const butler = { sessionId, claimedAt: new Date().toISOString() }
+      // 无板工作区认领管家 = 用户真动手了，可以落盘（跟 mergeBoard 的写侧口径一致：
+      // 在这个工作区点了按钮，才该多出 board.json）。空白板当底，别写出个缺字段的板。
+      const next = { ...board, butler, updated: butler.claimedAt }
+      try {
+        await writeJsonAtomic(boardPath, next)
+      } catch (error) {
+        return { ok: false, error: '写 board.json 失败：' + (error?.message ?? error) }
+      }
+      return { ok: true, already: false, butler, board: next, missing: loaded.missing }
+    })
+  }
+
+  /**
+   * GET /butler/api/bootword：把 管家开机词.md 的全文吐给面板，「一键复制」就不用
+   * 先开文件、自己选中、再粘。
+   *
+   * 查找顺序（t43）：工作区里那份优先（项目自己定制过就用它），没有就退到插件
+   * 自带的那份（所有工作区共用），两份都没有才报错。
+   *
+   * 找不到 / 读不动 / 是空文件，一律 ok:false + 一句中文原因，**不抛 500**：
+   * 这是「哪儿都没放开机词」，不是服务器坏了。
+   *
+   * 空文件按「这份不算数」处理，继续试下一层——不然用户在某个工作区留了个空的
+   * 管家开机词.md，就把插件自带的那份彻底挡住了。
+   */
+  const readBootword = async (req) => {
+    const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    const candidates = bootwordCandidates(boardPath)
+    const tried = []
+
+    for (const item of candidates) {
+      let text
+      try {
+        text = await readFile(item.file, 'utf8')
+      } catch (error) {
+        tried.push({ path: item.file, from: item.from, error: error?.code === 'ENOENT' ? 'missing' : (error?.message ?? String(error)) })
+        continue
+      }
+      if (!text.trim()) {
+        // 空文件不当成「读到了」：记一笔，接着看下一层。
+        tried.push({ path: item.file, from: item.from, error: 'empty' })
+        continue
+      }
+      return {
+        ok: true,
+        path: item.file,
+        from: item.from,
+        bundled: item.from === 'plugin',
+        bytes: Buffer.byteLength(text, 'utf8'),
+        text,
+      }
+    }
+
+    // 两份都没成。报错里把找过的路径都点出来，用户知道该去哪儿放文件。
+    // 空文件的情况要单独说清是「哪一份空了」——只报一句「是空的」，用户会以为
+    // 插件自带那份坏了，其实是他在工作区留了个空壳把优先级最高的位置占了。
+    const paths = candidates.map((item) => item.file)
+    const emptyList = tried.filter((item) => item.error === 'empty').map((item) => item.path)
+    const missingList = tried.filter((item) => item.error === 'missing').map((item) => item.path)
+    let error
+    if (emptyList.length && missingList.length) {
+      error = '工作区的 ' + BOOTWORD_FILE + ' 是空的（' + emptyList.join('、') + '），插件目录那份也没有（' + missingList.join('、') + '）'
+    } else if (emptyList.length) {
+      error = BOOTWORD_FILE + ' 是空的：' + emptyList.join('、')
+    } else if (missingList.length) {
+      error = '这个工作区和插件目录都没有 ' + BOOTWORD_FILE + '（工作区那份放 board.json 旁边，插件那份放插件目录）'
+    } else {
+      // 读不动（没权限之类）：把真实原因带出来，别伪装成「没有」。
+      error = '读不到 ' + BOOTWORD_FILE + '：' + tried.map((item) => item.error).join('；')
+    }
+    return { ok: false, path: paths[0], paths, tried, error }
+  }
+
+  /**
+   * 开张时给工作区补一份 `project.md` 骨架（工作区里还没有的话）。
+   *
+   * 为什么要这一步（2026-11-27 加）：用户拿 new-project skill 配合管家用时发现，
+   * 管家不会自己写 project.md 和 README——因为开机词里只说「维护 board.md」，
+   * project.md 只在工人守则里作为「查踩坑」出现，没人负责建它。而 new-project
+   * 第一条就是「新建项目文件夹，立即写 project.md 骨架」。两套文档口径对不上，
+   * 结果就是新工区开张了却没有 project.md。
+   *
+   * 做法刻意很轻：
+   *   - **只建不覆盖**。已经有 project.md 就一个字都不动（那是用户的文件，
+   *     哪怕只有一行也是他写的）。用 flag: 'wx' 写，靠文件系统保证不覆盖，
+   *     而不是「先 stat 再写」——两步之间有别的进程插进来就覆盖了。
+   *   - 只写骨架（标题 + 四行待填），不编内容。编内容等于替他做决定，
+   *     而项目目标只有他知道。
+   *   - 失败不算开张失败（project.md 是加分项，不是开张的必要条件），
+   *     但要把原因带回去，别静默吞掉。
+   */
+  const ensureProjectSkeleton = async (boardPath) => {
+    const file = join(boardDir(boardPath), 'project.md')
+    const skeleton = [
+      '# 项目',
+      '',
+      '## 目标',
+      '',
+      '（一句话说清这个项目最后要交付什么。管家接下来所有拆卡都围绕这句。）',
+      '',
+      '## 现状',
+      '',
+      '（现在做到哪儿了。老项目从上一轮的交接档抄过来。）',
+      '',
+      '## 踩坑与教训',
+      '',
+      '（踩过一次的坑记在这里，下次开工先读这段，别重复踩。）',
+      '',
+      '## 待办',
+      '',
+      '（还没做的、以及为什么现在不做。）',
+      '',
+    ].join('\n')
+    try {
+      await writeFile(file, skeleton, { encoding: 'utf8', flag: 'wx' })
+      return { ok: true, created: true, path: file }
+    } catch (error) {
+      if (error?.code === 'EEXIST') return { ok: true, created: false, path: file }
+      return { ok: false, created: false, path: file, error: String(error?.message ?? error) }
+    }
+  }
+
+  /**
+   * POST /butler/api/open：**开张**。一个按钮把新工区从「什么都没有」推到「能干活」。
+   *
+   * 干三件事，一次做完：
+   *   1. 任命这个会话当管家 —— 直接复用 appointButler，不另写一份写板逻辑
+   *      （board.json 在一次请求里只写一遍，重不重复写是这里最容易翻车的地方）
+   *   2. 读开机词（工作区那份优先，没有退到插件自带）
+   *   3. 把开机词**推进那个会话**，用它自己的 sessionController.prompt
+   *
+   * 为什么是「推进去」而不是「复制到剪贴板让人自己粘」：
+   * 用户原话是「我想偷懒」。复制粘贴这一步看着只有两下，但它要求用户切回会话、
+   * 找到输入框、粘、回车——而插件明明能直接往那个会话里递消息（say 那条路早就在跑了）。
+   * 复制按钮留着不删：它还有用（想把开机词给别人、想自己改两句再发）。
+   *
+   * 递消息的 mode 用 queue，不用 steer：
+   *   steer 插的是「当前这一步跑完」的边界，适合纠方向；开张不是纠方向，是给一个
+   *   空会话发第一段指令。queue（followup）排到这一轮后面，语义就是「接着干这个」。
+   *   会话 idle 时两种都能唤醒它（send 的 wakeup=true），所以不存在递不进去。
+   *
+   * 三件事里任何一件失败，都回 ok:false + 说清**卡在哪一步**，并且不假装成功：
+   * 板子建好了但开机词没推进去，用户得知道「开张了一半」，而不是以为全成了。
+   * 已成功的部分不回收（板子和管家身份都是对的结果，回滚反而更乱）。
+   */
+  const openWorkspace = async (body, req) => {
+    const sessionId = String(body?.sessionId ?? '').trim()
+    if (!sessionId) return { ok: false, error: '缺 sessionId' }
+    if (!/^[A-Za-z0-9._-]+$/.test(sessionId)) {
+      return { ok: false, error: 'sessionId 形状不对（只允许字母数字和 - _ .）：' + sessionId }
+    }
+
+    // 第一步：任命。appointButler 内部整段在文件锁里，锁内重新读板，
+    // 所以这里拿到的 already / claimedAt 是权威值，不另读一遍板。
+    const appointed = await appointButler(body, req)
+    if (!appointed.ok) {
+      return { ok: false, step: 'butler', error: appointed.error }
+    }
+
+    // 顺手补一份 project.md 骨架（没有才建，有就一个字不动）。
+    // 放在任命之后、开机词之前：它不阻塞开张，失败了照样往下走。
+    const { boardPath: openBoardPath } = resolveBoardForReq(req, {
+      boardPath: config.boardPath,
+      workspaceCwd: config.workspaceCwd,
+    })
+    const projectFile = await ensureProjectSkeleton(openBoardPath)
+
+    // 第二步：拿开机词。拿不到不算「开张成功」——一个没有开机词的管家会话，
+    // 用户还得自己去找文件，就白点了这个按钮。
+    const boot = await readBootword(req)
+    if (!boot.ok) {
+      return {
+        ok: false,
+        step: 'bootword',
+        error: '板子和管家都好了，但拿不到开机词：' + boot.error,
+        butler: appointed.butler,
+        board: appointed.board,
+        missing: appointed.missing,
+        already: appointed.already,
+        projectFile,
+      }
+    }
+
+    // 第三步：推进会话。
+    const controller = getSessionController()
+    if (!controller) {
+      return {
+        ok: false,
+        step: 'prompt',
+        error: '板子和管家都好了，但 sessionController 不可用，开机词没推进去',
+        butler: appointed.butler,
+        missing: appointed.missing,
+        already: appointed.already,
+        projectFile,
+      }
+    }
+
+    try {
+      await controller.prompt(
+        {
+          requestId: randomUUID(),
+          sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: boot.text }],
+        },
+        new AbortController().signal,
+      )
+    } catch (error) {
+      return {
+        ok: false,
+        step: 'prompt',
+        error: '板子和管家都好了，但开机词没推进去：' + (error?.message ?? error),
+        butler: appointed.butler,
+        missing: appointed.missing,
+        already: appointed.already,
+        projectFile,
+      }
+    }
+
+    return {
+      ok: true,
+      sessionId,
+      mode: 'queue',
+      // already = 它本来就是管家，这次只补了开机词。面板据此换句话，别报「又任命了一遍」。
+      already: appointed.already,
+      // createdBoard = 这个工作区原来没有 board.json，是这次开张建出来的。
+      createdBoard: appointed.missing === true,
+      butler: appointed.butler,
+      bootwordFrom: boot.from,
+      bootwordBundled: boot.bundled,
+      bootwordBytes: boot.bytes,
+      // createdProject = 这次顺手建了 project.md 骨架；already 有就 false。
+      projectFile,
+    }
+  }
+
+  /**
+   * 给某个会话改名（标题轴用）。label 由调用方拼好（含接力轴前缀+主线名）。
+   * 走 sessionController.rename(sessionId, title)——只按 sessionId 寻址，契合
+   * 本项目「会话是 card.sessionId 认领」的模型，比 sessionTitle.rename(需要 session 对象)更直接。
+   * 权限点说明：接手方补标源会话【已交接】需要对源会话 rename 的写权限。
+   * 当前方案:调用侧趁源会话还没失权时先打标（交接动作开头调）。宿主这边一切
+   * 调用都走同一 sessionController，能否改到源会话由宿主自身权限投影决定，这里不复检。
+   */
+  const renameSession = async (sessionId, label) => {
+    const controller = getSessionController()
+    if (!controller) return { ok: false, error: 'sessionController 不可用' }
+    if (typeof sessionId !== 'string' || !sessionId) return { ok: false, error: 'sessionId 必填' }
+    if (typeof label !== 'string' || !label.trim()) return { ok: false, error: 'label 必填' }
+    try {
+      const result = await controller.rename(sessionId, label)
+      return { ok: true, sessionId, title: result?.title ?? label }
+    } catch (error) {
+      return { ok: false, error: '改名失败：' + (error?.message ?? error), sessionId }
+    }
+  }
+
+  /**
+   * 「说人话」的提示词。卡的标题是写给干活的人看的（「修 dispatch 不传 workspaceId
+   * 导致会话不进索引」），普通人只想知道「这活干成了有什么好处」。
+   * 明确要求：术语换成日常说法、只给一句、不解释、看不出就直说看不出——
+   * 宁可回答「看不出这活在干什么」，也不要模型自己编一句像样的废话。
+   */
+  const plainPrompt = (card) => {
+    const lines = [
+      '你负责把技术任务标题翻成大白话，给完全不懂技术的人看。',
+      '',
+      '要求：',
+      '1. 只输出一句话，中文，20 字以内，说清「这件事做成了有什么用 / 解决了什么麻烦」。',
+      '2. 不要出现技术术语。英文单词、字段名、函数名、模块名（例如 dispatch、workspaceId、索引、路由、接口、组件、缓存）一律换成日常说法。',
+      '3. 只说结果和好处，不说怎么做的。',
+      '4. 只输出那句话本身：不要引号、不要编号、不要「这句话是」之类的开头，不要任何解释。',
+      '5. 实在看不出这活在干什么，就只输出：看不出这活在干什么。',
+      '',
+      '任务卡标题：' + String(card?.title ?? '').trim(),
+    ]
+    const note = clean(card?.note).slice(0, 200)
+    if (note) lines.push('备注：' + note)
+    const brief = clean(card?.prompt).slice(0, 300)
+    if (brief) lines.push('派活时用的说明：' + brief)
+    return lines.join('\n')
+  }
+
+  /** 模型有时会把答案裹在引号里再补一句解释，收一下，只留一句话。 */
+  const tidyPlain = (text) => {
+    let out = clean(text)
+    // 先取出成对括号里的内容：模型爱写「答案是「xxx」」这种。
+    const pairs = [['「', '」'], ['『', '』'], ['“', '”'], ['《', '》'], ['"', '"'], ["'", "'"], ['`', '`']]
+    for (const [open, close] of pairs) {
+      if (!out.startsWith(open)) continue
+      const end = out.indexOf(close, open.length)
+      if (end > open.length) {
+        out = out.slice(open.length, end)
+        break
+      }
+    }
+    // 多行/多句只认第一句（模型偶尔会追加解释）。
+    const cut = out.search(/[。！？!?]/)
+    if (cut >= 0) out = out.slice(0, cut)
+    // 剩下的零散包裹符号去掉。
+    out = out.replace(/^[「『"'`“”‘’《]+/, '').replace(/[」』"'`“”‘’》]+$/, '').trim()
+    return out.length > 60 ? out.slice(0, 60) + '…' : out
+  }
+
+  /**
+   * 调一次模型，把卡翻成大白话。返回 { ok, plain } 或 { ok:false, error }。
+   * 关键约定：**任何失败都不返回 plain**，调用方据此决定不落盘，
+   * 免得把一句报错/空串写进卡的 plain 字段，下次读缓存读出一堆垃圾。
+   *
+   * 分片形状照 @deepseek-ai/dsh-llm 的 StreamChunk 协议（从 asar 抽出的 dsh-llm 源码
+   * 里确认过：BlockAssembler.push 与 joinAssistantStreamText 都读 chunk.text）：
+   *   { type: 'block-start', index, blockType }
+   *   { type: 'text-delta', index, text }      ← 正文在这，字段名是 text
+   *   { type: 'usage', usage }
+   *   { type: 'finish', reason: { kind: 'stop'|'error'|'aborted', failure? } }
+   * 失败/取消都走 finish，failure.code 是稳定 code（NO_ADAPTER / AUTH / RATE_LIMIT …）。
+   * 这个服务不缓存，缓存由调用方自己存（存进卡的 plain 字段）。
+   */
+  const translatePlain = async (card) => {
+    const ctl = getLlm()
+    if (!ctl || typeof ctl.stream !== 'function') {
+      return { ok: false, error: '宿主没有 llm 服务，翻不了（面板其余功能照常）' }
+    }
+    const provider = String(config.plainProvider ?? '').trim()
+    const model = String(config.plainModel ?? '').trim()
+    if (!provider || !model) {
+      return { ok: false, error: '没配翻译用的模型（config.plainProvider / plainModel）' }
+    }
+
+    const controller = new AbortController()
+    const timeoutMs = Math.max(1000, Number(config.plainTimeoutMs) || 20_000)
+    let timer = null
+    let text = ''
+    let failure = ''
+    try {
+      timer = setTimeout(() => {
+        failure = 'TIMEOUT'
+        controller.abort()
+      }, timeoutMs)
+      for await (const chunk of ctl.stream({
+        provider,
+        model,
+        signal: controller.signal,
+        messages: [{ role: 'user', content: [{ type: 'text', text: plainPrompt(card) }] }],
+      })) {
+        if (chunk?.type === 'text-delta') {
+          if (typeof chunk.text === 'string') text += chunk.text
+        } else if (chunk?.type === 'finish') {
+          const kind = chunk.reason?.kind
+          if (kind === 'error' || kind === 'aborted') {
+            failure = String(chunk.reason?.failure?.code ?? kind)
+          }
+        }
+      }
+    } catch (error) {
+      failure = String(error?.message ?? error)
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+
+    if (failure) return { ok: false, error: '模型调用失败：' + failure }
+    const plain = tidyPlain(text)
+    if (!plain) return { ok: false, error: '模型没给出结果' }
+    return { ok: true, plain }
+  }
+
+  /**
+   * POST /butler/api/plain
+   * body: { cardId } 翻某张卡并落盘；{ text } 只翻一段话不落盘；两者都给以 cardId 为准。
+   * force: true 才覆盖已有的 plain —— 默认不覆盖，省一次模型调用（缓存就在卡里）。
+   * 失败一律不写盘：宁可这张卡还是原文，也不能把报错写进 plain。
+   */
+  const plainCard = async (body, req) => {
+    const cardId = String(body?.cardId ?? '').trim()
+    const force = body?.force === true
+    const rawText = String(body?.text ?? '').trim()
+
+    // 只给 text：翻一段话，没地方存，直接返回结果。
+    if (!cardId) {
+      if (!rawText) return { ok: false, error: '缺 cardId 或 text' }
+      const r = await translatePlain({ title: rawText })
+      return r.ok ? { ok: true, plain: r.plain, cached: false } : r
+    }
+
+    const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+    // t-lock：翻译要调模型（最长 plainTimeoutMs = 20 秒），把它整段包进锁里，
+    // 20 秒内所有别的写板都得排队，那不行。所以分两段：
+    //   第一段（锁内）：只读，认卡、看缓存、决定要不要翻。读完就放锁。
+    //   第二段（锁内）：拿到翻译结果后**重新读板**、重新定位这张卡，再写回。
+    // 第二段必须重读：翻译这 20 秒里面板可能改过这张卡的备注/状态，
+    // 拿第一段的旧快照写回会把那些改动整段冲掉。
+    let plan
+    plan = await withFileLock(boardPath, {}, async () => {
+      let loaded
+      try {
+        loaded = await readBoardOrBlank(boardPath)
+      } catch (error) {
+        return { done: { ok: false, error: '读不到 board.json：' + (error?.message ?? error) } }
+      }
+      if (loaded.missing) return { done: { ok: false, error: '这个工作区还没有板，没卡可翻' } }
+      const board = loaded.board
+      const cards = Array.isArray(board.cards) ? board.cards : []
+      const card = cards.find((item) => item.id === cardId)
+      if (!card) return { done: { ok: false, error: '没有这张卡：' + cardId } }
+
+      // 有缓存就不调模型了，除非明确要重翻。
+      const cached = typeof card.plain === 'string' ? card.plain.trim() : ''
+      if (cached && !force) return { done: { ok: true, plain: cached, cached: true } }
+      // 把要翻的内容抄出来（调模型期间不能碰板上那个对象）。
+      return { source: { id: card.id, title: card.title, note: card.note, prompt: card.prompt } }
+    })
+    if (plan.done) return plan.done
+
+    const result = await translatePlain(plan.source)
+    if (!result.ok) return result
+
+    // 第二段：重新读板定位这张卡再写。卡在这期间被删了就不写，报一句实话。
+    return withFileLock(boardPath, {}, async () => {
+      let loaded
+      try {
+        loaded = await readBoardOrBlank(boardPath)
+      } catch (error) {
+        return { ok: false, error: '读不到 board.json：' + (error?.message ?? error) }
+      }
+      const board = loaded.board
+      const cards = Array.isArray(board.cards) ? board.cards : []
+      const card = cards.find((item) => item.id === cardId)
+      if (!card) return { ok: false, error: '翻译期间这张卡被删了：' + cardId }
+      card.plain = result.plain
+      card.plainAt = new Date().toISOString()
+      await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+      return { ok: true, plain: result.plain, cached: false }
+    })
+  }
+
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: ROUTE,
+      handler: async (req, res) => {
+        if (!(await fenced(req))) {
+          json(res, 403, { ok: false, error: 'forbidden' })
+          return
+        }
+        const path = new URL(req.url ?? '/', 'http://dsh.internal').pathname
+        const action = path.slice(ROUTE.length).replace(/^\/+/, '')
+
+        try {
+          if (action === 'state' && req.method === 'GET') {
+            json(res, 200, await state(req))
+            return
+          }
+          if (action === 'board' && req.method === 'POST') {
+            const body = await readBody(req)
+            const { board: written, rejected, renumbered } = await mergeBoard(body, req)
+            // 有卡撞验收闸：别的卡该改的都改完了，这一张按旧值写回。
+            // 回 ok:false 只是为了让面板把原因 toast 出来，不是整批没写。
+            if (rejected.length > 0) {
+              json(res, 409, {
+                ok: false,
+                error: rejected.map((item) => item.error).join('；'),
+                rejected,
+                renumbered,
+                board: written,
+              })
+              return
+            }
+            json(res, 200, { ok: true, board: written, renumbered })
+            return
+          }
+          // 派卡前的预览：只读，不写盘、不建会话。
+          // 必须排在 dispatch 之前（两条路只是名字不同，别看错位置）。
+          // 只认 POST：预览虽然只读，但它走 body 传 cardId，GET 拿不到卡号，
+          // 回 404 比回「缺 cardId」更像「这条路没有这个方法」。
+          if (action === 'preview' && req.method === 'POST') {
+            const body = await readBody(req)
+            json(res, 200, await previewDispatch(String(body.cardId ?? ''), req))
+            return
+          }
+          if (action === 'dispatch' && req.method === 'POST') {
+            const body = await readBody(req)
+            // 面板/CLI 都可以在 body 里带一次性权限档（不写回卡），见 dispatch 开头。
+            json(res, 200, await dispatch(String(body.cardId ?? ''), req, body.permission))
+            return
+          }
+          if (action === 'say' && req.method === 'POST') {
+            // 给已经派出去的会话补一句话（t42）。写侧（真往别的会话里递消息），
+            // 所以走统一的 fence，跟 review / archive / plain 一个口径。
+            // 失败也回 200 + ok:false：这是「这句话没递进去」，不是服务器故障。
+            const body = await readBody(req)
+            json(res, 200, await sayToSession(body, req))
+            return
+          }
+          if (action === 'abort' && req.method === 'POST') {
+            // 叫停一张卡认领的会话（t42）。同样是写侧，同样走 fence。
+            // 注意：这里只中止会话，**不改卡的状态**——那归结算管，见 abortSession 的注释。
+            const body = await readBody(req)
+            json(res, 200, await abortSession(body, req))
+            return
+          }
+          if (action === 'review' && req.method === 'POST') {
+            // 验收闸的另一半：卡推到 review 后，只有人在面板点「通过/打回」才动得了。
+            // fence 在上面统一那道，这里不另开免 fence 的路。
+            const body = await readBody(req)
+            json(res, 200, await reviewCard(body, req))
+            return
+          }
+          if (action === 'archive' && req.method === 'POST') {
+            // 归档是写侧（往卡上写 archivedAt），跟 review / plain 一样走统一的 fence。
+            // 失败回 200 + ok:false：这是「点了没归档成」（比如卡还没干完），不是服务器故障。
+            const body = await readBody(req)
+            json(res, 200, await archiveCard(body, req, true))
+            return
+          }
+          if (action === 'unarchive' && req.method === 'POST') {
+            // 恢复：把 archivedAt 删掉，卡回到板上。同样是写侧，同样走 fence。
+            const body = await readBody(req)
+            json(res, 200, await archiveCard(body, req, false))
+            return
+          }
+          if (action === 'plain' && req.method === 'POST') {
+            // 说人话：写侧（会把 plain 写进 board.json），所以走统一的 fence，不另开免 fence 的口。
+            // 失败也回 200 + ok:false：这是「点了没翻成」，不是服务器故障，面板照 toast 显示原因。
+            const body = await readBody(req)
+            json(res, 200, await plainCard(body, req))
+            return
+          }
+          if (action === 'title' && req.method === 'POST') {
+            // 标题轴改名。带 fence：这是写侧（真改会话标题），不能只按本机只读路由放开。
+            const body = await readBody(req)
+            const sessionId = String(body?.sessionId ?? '')
+            const kind = body?.kind === 'handed' ? 'handed' : 'cont'
+            let mainline = body?.mainline ?? ''
+            const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+            if (!mainline && boardPath) {
+              try { mainline = (await readJson(boardPath))?.mainline ?? '' } catch { /* 读不到就用空 */ }
+            }
+            const { label } = buildRelayLabel(kind, mainline)
+            json(res, 200, await renameSession(sessionId, label))
+            return
+          }
+          if (action === 'titles' && req.method === 'POST') {
+            const body = await readBody(req)
+            const incoming = body?.titles ?? {}
+            const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+            const missing = (await readBoardOrBlank(boardPath)).missing
+            const titles = await readTitles(boardPath, missing)
+            let changed = 0
+            for (const [id, title] of Object.entries(incoming)) {
+              if (typeof title !== 'string' || !title.trim()) continue
+              if (titles[id] !== title) {
+                titles[id] = title
+                changed += 1
+              }
+            }
+            // 无板工作区不落 titles.json：那是板目录里的缓存文件，用户只是路过
+            // 这个工作区，不该在里面多出文件。改成存内存（跟 state 那份共用），
+            // 独立小窗读到的还是同一份标题；真建了板以后 state 会自己补落盘。
+            if (changed > 0) await writeLogTitles(boardPath, titles, missing)
+            json(res, 200, { ok: true, changed })
+            return
+          }
+          if (action === 'settle' && req.method === 'POST') {
+            // 手动结算一轮。定时器已经在做，这条是「现在就看一眼」的入口，
+            // 跟 archive/plain 一样是写侧，走统一的 fence。
+            json(res, 200, await settleNow())
+            return
+          }
+          if (action === 'butler' && req.method === 'POST') {
+            // 面板上直接任命管家（t41）。写侧：走统一的 fence，跟 review/archive/plain 一个口径。
+            // 失败回 200 + ok:false：这是「点了没任命成」（比如 sessionId 空），不是服务器故障。
+            const body = await readBody(req)
+            json(res, 200, await appointButler(body, req))
+            return
+          }
+          if (action === 'open' && req.method === 'POST') {
+            // 开张：任命 + 建板 + 开机词推进会话，一次做完。
+            // 写侧（改 board.json + 往别的会话递消息），跟 butler / say 一个口径走 fence。
+            // 失败回 200 + ok:false + step：这是「点了没开成 / 开了一半」，不是服务器故障。
+            const body = await readBody(req)
+            json(res, 200, await openWorkspace(body, req))
+            return
+          }
+          if (action === 'bootword' && req.method === 'GET') {
+            // 只读：把开机词全文吐出来给面板「一键复制」。找不到文件也回 200 + ok:false，
+            // 让面板把原因 toast 出来，而不是拿一个 500 页。
+            json(res, 200, await readBootword(req))
+            return
+          }
+          if (action === 'ping') {
+            // config 摘要也在这儿给一份：ping 是「插件活着吗」的那条最轻的路，
+            // 排障时先打它就能确认读的是哪块板，不用拉整份 state。
+            json(res, 200, { ok: true, name, boardPath: config.boardPath, config: configSummary() })
+            return
+          }
+          json(res, 404, { ok: false, error: '没有这个动作：' + action })
+        } catch (error) {
+          json(res, 500, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    }),
+  )
+
+  // 独立小窗：给宿主外面的浏览器窗口用，所以不做 fence（只读，只有本机能开）。
+  //
+  // 它跟 DSH 窗口里那个内嵌小窗跑的是同一份 client.js（2026-11-28 收敛，t17）：
+  // panel.html 只是一个启动壳，把 vendor 的 React + client.js 拉起来。
+  // 页面上写操作要过 /butler/api/* 的 fence，靠的是这里内联注入的 token——
+  // 没有它，整个窗口只能读（panel-data 免 fence）不能写，就是 t11 那个 403。
+  const staticFiles = [
+    { path: '/butler/client.js', file: 'client.js', type: 'text/javascript; charset=utf-8' },
+    { path: '/butler/vendor/react.js', file: join('vendor', 'react.production.min.js'), type: 'text/javascript; charset=utf-8' },
+    { path: '/butler/vendor/react-dom.js', file: join('vendor', 'react-dom.production.min.js'), type: 'text/javascript; charset=utf-8' },
+  ]
+
+  for (const item of staticFiles) {
+    ctx.effect(() =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: item.path,
+        handler: async (req, res) => {
+          try {
+            const body = await readFile(join(HERE, item.file), 'utf8')
+            res.statusCode = 200
+            res.setHeader('content-type', item.type)
+            res.setHeader('cache-control', 'no-store')
+            res.end(body)
+          } catch (error) {
+            res.statusCode = 404
+            res.end('读不到 ' + item.file + '：' + (error?.message ?? error))
+          }
+        },
+      }),
+    )
+  }
+
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'exact',
+      path: '/butler/panel',
+      handler: async (req, res) => {
+        try {
+          const html = await readFile(join(HERE, 'panel.html'), 'utf8')
+          // token 只注入给本机浏览器页。拿不到（没初始化）就注入空串，
+          // 壳那边照常能读、写操作会 403 并把原因说出来，不是白屏。
+          let token = ''
+          try {
+            token = await expectedButlerToken(req)
+          } catch { /* 没板/没权限就当没有 token */ }
+          const injected = html.replace(
+            '<!--butler-token-->',
+            '<script>window.__BUTLER_TOKEN__=' + JSON.stringify(token).replace(/</g, '\\u003c') + '</script>',
+          )
+          res.statusCode = 200
+          res.setHeader('content-type', 'text/html; charset=utf-8')
+          res.setHeader('cache-control', 'no-store')
+          res.end(injected)
+        } catch (error) {
+          res.statusCode = 500
+          res.end('panel.html 读不到：' + (error?.message ?? error))
+        }
+      },
+    }),
+  )
+
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: '/butler/panel-data',
+      handler: async (req, res) => {
+        try {
+          json(res, 200, await state(req))
+        } catch (error) {
+          json(res, 500, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    }),
+  )
+
+  // 本地入口的公共闸：给管家 CLI（scripts/butler.mjs dispatch / say / abort）用。
+  // 不走 connection fence——CLI 拿不到浏览器 cookie，裸打 /butler/api/* 只会 403。
+  // 改成自己校验两条：只收 loopback 来源 + 必须带 x-butler-token 头，
+  // token 存在板目录的 .butler-token 文件里（butler.mjs token 生成，已 gitignore）。
+  // 写侧路由，所以 fence 之外必须留下这两道闸，别学 panel-data 那样完全放开。
+  //
+  // 返回 true 表示闸门放行；返回 false 表示已经自己回过响应了，调用方直接收工。
+  const localGate = async (req, res) => {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, error: '只接受 POST' })
+      return false
+    }
+    if (!isLoopback(req)) {
+      json(res, 403, { ok: false, error: '只允许本机调用' })
+      return false
+    }
+    const expected = await expectedButlerToken(req)
+    const got = requestToken(req)
+    if (!expected || got !== expected) {
+      json(res, 403, {
+        ok: false,
+        error: 'token 不对或未初始化（先跑 node scripts/butler.mjs token 生成）',
+      })
+      return false
+    }
+    return true
+  }
+
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: '/butler/local/dispatch',
+      handler: async (req, res) => {
+        try {
+          if (!(await localGate(req, res))) return
+          const body = await readBody(req)
+          const cardId = String(body.cardId ?? '').trim()
+          if (!cardId) {
+            json(res, 400, { ok: false, error: '缺 cardId' })
+            return
+          }
+          // dispatch 自己读 req.url 里的 ws（req.url 已含 query），这里原样透传。
+          // body.permission 是这一次派卡的一次性权限档（CLI --permission），优先于卡上的。
+          const result = await dispatch(cardId, req, body.permission)
+          json(res, result.ok ? 200 : 500, result)
+        } catch (error) {
+          json(res, 500, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    }),
+  )
+
+  // 本地「给会话说一句话」（t42）：CLI `say` 走这条。闸门跟 dispatch 完全一样，
+  // 因为这条路由真的会往别人的会话里递消息，比派卡更该守住。
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: '/butler/local/say',
+      handler: async (req, res) => {
+        try {
+          if (!(await localGate(req, res))) return
+          const body = await readBody(req)
+          const result = await sayToSession(body, req)
+          json(res, result.ok ? 200 : 400, result)
+        } catch (error) {
+          json(res, 500, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    }),
+  )
+
+  // 本地「叫停会话」（t42）：CLI `abort` 走这条。同样两道闸。
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: '/butler/local/abort',
+      handler: async (req, res) => {
+        try {
+          if (!(await localGate(req, res))) return
+          const body = await readBody(req)
+          const result = await abortSession(body, req)
+          json(res, result.ok ? 200 : 400, result)
+        } catch (error) {
+          json(res, 500, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    }),
+  )
+
+  // —— 审批自动应答器 ——
+  //
+  // 宿主把审批当 waterfall 发：`ctx.waterfall(scopeTarget(agent, agent), 'approval/request', req, next)`。
+  // 监听器返回结果就替这个 agent 作答，返回 undefined（或调 next()）就交给下一个。
+  // 合法返回值只有四个：allowed-once / rejected / cancelled / unavailable，**只有 allowed-once 是放行**。
+  // 策略是 'never' 时服务直接 rejected，不会走到这里；所以这里的判定只在 'ask' 下起作用。
+  //
+  // 只批一条窄路径：reason 里同时有「escalate sandbox」和**明确的测试命令路径**——
+  // 即工人为了跑 `node test/*.mjs` 申请提权。其余一律返回 undefined 交给人。
+  // **判断错最坏会把别人正在干的事拦掉**，所以条件按「与」而不是「或」，且写审计后可回溯。
+  //
+  // 为什么不再用 /test/i：太宽。实测 'escalate sandbox to delete latest backup' 里
+  // latest 含 "test" 也会放行，一条删除申请被自动批了。改成认命令路径，只认
+  // `node test/xxx.mjs`（`node\s+test\/[\w-]+\.mjs` 已含 all.mjs，显式再列一条便于阅读）。
+  const AUTO_APPROVE_ESCALATE = /escalate\s+sandbox/i
+  const AUTO_APPROVE_TEST = /node\s+test\/all\.mjs|node\s+test\/[\w-]+\.mjs/
+  // 反向否决，优先级高于放行：这些 reason 说明**沙箱环境本身坏了**（工作区 ACL/授权
+  // 没建起来），不是被策略挡住。批了也没用——下一次照样起不来，只会把环境问题
+  // 伪装成「已解决」，所以一律交给人。
+  const AUTO_APPROVE_VETO = /sandbox setup|grantWrite|SetNamedSecurityInfoW/i
+  const autoApproveListener = (req) => {
+    // 开关关着就一句话不说，让下一个人（人类应答者）接。
+    if (!config.autoApproveTests) return undefined
+    const reason = typeof req?.reason === 'string' ? req.reason : ''
+    // 否决先判，压过下面的放行条件。
+    if (AUTO_APPROVE_VETO.test(reason)) return undefined
+    if (!AUTO_APPROVE_ESCALATE.test(reason) || !AUTO_APPROVE_TEST.test(reason)) return undefined
+    const sessionId = req?.agent?.session?.id ?? null
+    // 审计写失败不能把审批搞挂：放行这件事优先，记不记上是旁边的事。
+    Promise.resolve()
+      .then(() => appendAutoApprove({
+        event: 'approval_auto_allowed',
+        toolName: req?.toolName ?? null,
+        reason,
+        sessionId,
+      }, { boardPath: config.boardPath }))
+      .catch(() => {})
+    return 'allowed-once'
+  }
+  // 直接挂在 ctx 上：监听器归 fiber 所有，插件卸载/热重载时 cordis 自己摘掉，
+  // 不用外面再包一层 ctx.effect。老的假 ctx 没有 on 就跳过（纯路由测试不受影响）。
+  if (typeof ctx.on === 'function') ctx.on('approval/request', autoApproveListener)
+}

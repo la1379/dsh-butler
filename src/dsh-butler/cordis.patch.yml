@@ -1,0 +1,17 @@
+# dsh-butler bundle patch
+#
+# 把管家插进 profile。config 留空即可——插件自己推导要读哪块板：
+#   workspaceCwd：没配就按 DSH_WORKSPACE → 进程工作目录 → $DSH_HOME 的顺序，
+#                 取第一个真实存在的目录
+#   boardPath   ：没配就是 <workspaceCwd>/board.json
+# 推导结果会出现在 /butler/api/ping 和 /butler/api/state 的 config 字段里
+# （derived: true 表示这是推出来的），不会偷偷换路径。
+#
+# 要固定到某个目录就填绝对路径，填了就不再推导：
+#   config:
+#     workspaceCwd: '/path/to/your/project'
+#     boardPath: '/path/to/your/project/board.json'
+- insert:
+    - id: dsh-butler
+      name: dsh-butler
+      config: {}

@@ -1,0 +1,750 @@
+// 执行结算（t32）的离线测试：临时目录造 board + 造会话日志，绝不碰真实 board.json / 真实 ~/.dsh。
+//
+// 验的是「会话跑完自动把卡从在做推到待验收」这条闭环：
+//   1. turn/end + reason.kind 决定卡去哪（completed→review，error/aborted/interrupted→todo）
+//   2. 判活闸门：最后一条是 turn/start（没配对 turn/end）→ 一个字段都不许动
+//   3. 日志缺失 / 损坏 → 不崩、不结算
+//   4. 只碰 doing 且带 sessionId 的卡，别的状态一概不摸
+//   5. mtime 兜底：日志久不动又找不到 turn/end → 认作中断
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import zlib from 'node:zlib'
+import { apply, encodeCwd, findLastTurnEvent, parseQueuedInputAfterTurnEnd, readSessionVerdict } from '../src/dsh-butler/index.js'
+
+const failures = []
+const check = (label, ok, extra = '') => {
+  console.log((ok ? 'PASS  ' : 'FAIL  ') + label + (extra ? '  ' + extra : ''))
+  if (!ok) failures.push(label)
+}
+
+// —— 真实 board 的指纹：跑完再比一次，证明没被写 ——
+const REAL_BOARD = new URL('../board.json', import.meta.url)
+const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+
+const WS = 'C:\\fake\\butler-settle-ws'
+
+/**
+ * 造一条会话日志：多帧 zstd 拼接（跟真日志一个形状），每帧里塞几条 jsonl 记录。
+ * 每帧单独压缩再拼起来，正好覆盖「必须按魔数切帧逐帧解」那个坑。
+ */
+function makeLog(records, { frames = 4 } = {}) {
+  const lines = records.map((record) => JSON.stringify(record))
+  const chunks = []
+  const per = Math.max(1, Math.ceil(lines.length / frames))
+  for (let i = 0; i < lines.length; i += per) {
+    const slice = lines.slice(i, i + per).join('\n') + '\n'
+    chunks.push(zlib.zstdCompressSync(Buffer.from(slice, 'utf8')))
+  }
+  return Buffer.concat(chunks)
+}
+
+/** 造一套假 home + sessions + board，返回 {root, home, sessionsRoot, boardPath, cleanup} */
+function makeSandbox(cards, { log = null, logBytes = null, sessionId = 'session-settle1' } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'butler-settle-'))
+  const home = join(root, 'dsh')
+  const sessionsRoot = join(home, 'sessions')
+  const boardPath = join(root, 'board.json')
+  const sessionDir = join(sessionsRoot, encodeCwd(WS), sessionId)
+  mkdirSync(sessionDir, { recursive: true })
+  mkdirSync(join(home, 'storages'), { recursive: true })
+  writeFileSync(join(home, 'storages', 'workspace.json'), JSON.stringify({ unit: 'v1', global: {}, tables: {} }), 'utf8')
+  const logFile = join(sessionDir, 'session.v4.jsonl.zstd')
+  const bytes = logBytes ?? (log ? makeLog(log) : null)
+  if (bytes) writeFileSync(logFile, bytes)
+  writeFileSync(boardPath, JSON.stringify({ project: '结算测试', cards }, null, 2) + '\n', 'utf8')
+  return { root, home, sessionsRoot, boardPath, logFile, cleanup: () => rmSync(root, { recursive: true, force: true }) }
+}
+
+/**
+ * 起一次宿主（只取 apply 里注册的路由），用假 home。
+ *
+ * DSH_HOME 必须**整段**有效（apply + 后面所有 hit），不能设完 apply 就还原：
+ * settleCandidateBoardPaths 会读 $DSH_HOME/storages/workspace.json 找别的板，
+ * 提前还原就会去读真实的 ~/.dsh，把真实工作区的板卷进来（第一次跑就这么踩的）。
+ * 所以这里返回一个 restore()，由调用方在 box.cleanup() 前后自己收尾。
+ */
+function makeHost(sandbox, extraConfig = {}) {
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = sandbox.home
+  const routes = []
+  const disposers = []
+  const ctx = {
+    connection: { requestRejection: () => undefined },
+    effect: (fn) => {
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return dispose
+    },
+    webServer: { register: (route) => { routes.push(route); return { dispose() {} } } },
+  }
+  apply(ctx, {
+    boardPath: sandbox.boardPath,
+    workspaceCwd: WS,
+    sessionsRoot: sandbox.sessionsRoot,
+    // 测试里不要起真定时器：靠手动打 /butler/api/settle 驱动。
+    settleIntervalMs: 0,
+    ...extraConfig,
+  })
+  const restore = () => {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+  }
+  const route = routes.find((item) => item.kind === 'prefix' && item.path === '/butler/api')
+  const hit = async (path, body, method = 'POST') => {
+    let raw = ''
+    const res = { statusCode: 0, setHeader() {}, end(text) { raw = String(text) } }
+    const req = {
+      method,
+      url: '/butler/api/' + path,
+      on(event, fn) {
+        if (body && event === 'data') fn(Buffer.from(JSON.stringify(body)))
+        if (event === 'end') fn()
+      },
+    }
+    await route.handler(req, res)
+    return { status: res.statusCode, data: JSON.parse(raw) }
+  }
+  return { hit, disposers, restore }
+}
+
+/** 每段测试的固定收尾：还原 DSH_HOME，再把临时目录删掉 */
+const done = (host, box) => {
+  host.restore()
+  box.cleanup()
+}
+
+const readBoard = (path) => JSON.parse(readFileSync(path, 'utf8'))
+const cardOf = (path, id) => readBoard(path).cards.find((card) => card.id === id)
+
+// 一条正常跑完的轮次
+const turnRecords = (kind, turn = 1) => [
+  { type: 'session', seq: 0, data: { origin: 'main' } },
+  { type: 'turn/start', seq: 4, time: 1792828504889, data: { turn } },
+  { type: 'step/start', seq: 5, time: 1792828505000, data: { step: 1 } },
+  { type: 'user/message', seq: 6, time: 1792828506000, data: { content: [{ type: 'text', text: '干活' }] } },
+  { type: 'assistant/message', seq: 7, time: 1792828600000, data: { content: [] } },
+  { type: 'step/end', seq: 8, time: 1792828660000, data: { step: 1 } },
+  ...(kind ? [{ type: 'turn/end', seq: 9, time: 1792828669580, data: { turn, reason: { kind } } }] : []),
+]
+
+// —— 1. completed → review ——
+{
+  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }], {
+    log: turnRecords('completed'),
+  })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  check('settle 路由返回 ok', r.data?.ok === true, JSON.stringify(r.data))
+  check('completed 结算成 1 张', r.data?.settled?.length === 1, JSON.stringify(r.data?.settled))
+  const card = cardOf(box.boardPath, 'c1')
+  check('completed 卡落 review', card.status === 'review', card.status)
+  check('写了 settledAt', typeof card.settledAt === 'string' && !Number.isNaN(Date.parse(card.settledAt)), card.settledAt)
+  check('写了 settleReason=completed', card.settleReason === 'completed', card.settleReason)
+  check('note 没被污染', card.note === undefined, String(card.note))
+  done(host, box)
+}
+
+// —— 2. error / aborted / interrupted → todo ——
+for (const kind of ['error', 'aborted', 'interrupted']) {
+  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }], {
+    log: turnRecords(kind),
+  })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check(kind + ' 卡落 todo', card.status === 'todo', card.status)
+  check(kind + ' 记了 settleReason', card.settleReason === kind, card.settleReason)
+  done(host, box)
+}
+
+// —— 3. blocked（实测多出来的第五种）→ blocked ——
+{
+  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }], {
+    log: turnRecords('blocked'),
+  })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('blocked 卡落 blocked', card.status === 'blocked', card.status)
+  check('blocked 记了 settleReason', card.settleReason === 'blocked', card.settleReason)
+  done(host, box)
+}
+
+// —— 4. 判活闸门：最后一条是 turn/start（没配对 turn/end）→ 不结算 ——
+{
+  const box = makeSandbox([{ id: 'c1', title: '还在跑', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [
+      ...turnRecords('completed', 1),
+      // 第二轮开始了但没结束：这一轮还在跑
+      { type: 'turn/start', seq: 20, time: Date.now(), data: { turn: 2 } },
+      { type: 'step/start', seq: 21, time: Date.now(), data: { step: 1 } },
+    ],
+  })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('还在跑的卡不结算（仍 doing）', card.status === 'doing', card.status)
+  check('还在跑的卡没写 settledAt', card.settledAt === undefined, String(card.settledAt))
+  check('还在跑的卡没写 settleReason', card.settleReason === undefined, String(card.settleReason))
+  check('跳过原因点名「最后一轮」', String(r.data?.skipped?.[0]?.why ?? '').includes('最后一轮'), JSON.stringify(r.data?.skipped))
+  done(host, box)
+}
+
+// —— 5. 日志文件不存在 → 不崩、不结算 ——
+{
+  const box = makeSandbox([{ id: 'c1', title: '会话没了', status: 'doing', sessionId: 'session-settle1' }])
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('日志不存在时路由不崩', r.data?.ok === true, JSON.stringify(r.data))
+  check('日志不存在时卡不结算', card.status === 'doing', card.status)
+  check('日志不存在时点了原因', String(r.data?.skipped?.[0]?.why ?? '').includes('找不到会话'), JSON.stringify(r.data?.skipped))
+  done(host, box)
+}
+
+// —— 6. 日志损坏（乱码）→ 不崩、不结算 ——
+{
+  const box = makeSandbox([{ id: 'c1', title: '日志坏了', status: 'doing', sessionId: 'session-settle1' }], {
+    logBytes: Buffer.from('这不是 zstd，是一堆乱码'.repeat(50), 'utf8'),
+  })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('日志损坏时路由不崩', r.data?.ok === true, JSON.stringify(r.data))
+  check('日志损坏时卡不结算', card.status === 'doing', card.status)
+  done(host, box)
+}
+
+// —— 7. 没有 sessionId 的 doing 卡 → 不管 ——
+{
+  const box = makeSandbox([{ id: 'c1', title: '台账卡', status: 'doing' }], { log: turnRecords('completed') })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('没 sessionId 的 doing 卡不动', card.status === 'doing', card.status)
+  check('没 sessionId 的卡不写结算字段', card.settledAt === undefined && card.settleReason === undefined)
+  check('没 sessionId 的卡不进 settled', r.data?.settled?.length === 0, JSON.stringify(r.data?.settled))
+  done(host, box)
+}
+
+// —— 8. 不是 doing 状态的卡 → 不管（review/todo/done/blocked 一律不摸）——
+{
+  const box = makeSandbox([
+    { id: 'c1', title: '待验收', status: 'review', sessionId: 'session-settle1' },
+    { id: 'c2', title: '未开', status: 'todo', sessionId: 'session-settle1' },
+    { id: 'c3', title: '已收', status: 'done', sessionId: 'session-settle1', approvedAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'c4', title: '卡住', status: 'blocked', sessionId: 'session-settle1' },
+  ], { log: turnRecords('completed') })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const after = readBoard(box.boardPath)
+  check('review 卡没被改', after.cards[0].status === 'review', after.cards[0].status)
+  check('todo 卡没被改', after.cards[1].status === 'todo', after.cards[1].status)
+  check('done 卡没被改', after.cards[2].status === 'done', after.cards[2].status)
+  check('blocked 卡没被改', after.cards[3].status === 'blocked', after.cards[3].status)
+  check('四张卡都没写结算字段', after.cards.every((card) => card.settledAt === undefined))
+  check('done 卡的 approvedAt 还在', after.cards[2].approvedAt === '2026-01-01T00:00:00.000Z', after.cards[2].approvedAt)
+  done(host, box)
+}
+
+// —— 8b. 结算自纠：settleReason 说「被中断」、status 却是 review 的卡 ——
+// 实测矛盾（c40）：settleReason=interrupted、settledAt=06:17，status=review。
+// 工人拿到结果后自己 move 到 review，结算那轮只写了 settleReason 没纠正 status；
+// 下一轮它已经不在 doing，被「只处理 doing」那段整段跳过，于是永远是错的。
+{
+  const oldUpdatedAt = '2026-01-02T03:04:05.000Z'
+  const box = makeSandbox([
+    // 矛盾卡：interrupted + review → 应纠成 todo
+    { id: 'c1', title: '被中断却挂在待验收', status: 'review', sessionId: 'session-settle1', settleReason: 'interrupted', settledAt: '2026-01-02T06:17:00.000Z', updatedAt: oldUpdatedAt },
+    // completed + review 本来就是对的 → 不动
+    { id: 'c2', title: '正常待验收', status: 'review', sessionId: 'session-settle1', settleReason: 'completed', settledAt: '2026-01-02T06:17:00.000Z' },
+    // 人工设的 blocked → 不动（blocked 是报警态，结算不许改）
+    { id: 'c3', title: '人工标了卡住', status: 'blocked', sessionId: 'session-settle1', settleReason: 'interrupted' },
+    // 没有 settleReason 的 review → 不动（人工推到待验收的卡）
+    { id: 'c4', title: '人工推到待验收', status: 'review', sessionId: 'session-settle1' },
+  ])
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  const after = readBoard(box.boardPath)
+  const [c1, c2, c3, c4] = after.cards
+  check('自纠：interrupted+review 纠成 todo', c1.status === 'todo', c1.status)
+  check('自纠：同步更新了 updatedAt', c1.updatedAt !== oldUpdatedAt && typeof c1.updatedAt === 'string', c1.updatedAt)
+  check('自纠：completed+review 不动', c2.status === 'review', c2.status)
+  check('自纠：人工设的 blocked 不动', c3.status === 'blocked', c3.status)
+  check('自纠：没 settleReason 的 review 不动', c4.status === 'review', c4.status)
+  check('自纠：result.corrected 记了 {id, from, to}',
+    Array.isArray(r.data?.corrected)
+      && r.data.corrected.length === 1
+      && r.data.corrected[0]?.id === 'c1'
+      && r.data.corrected[0]?.from === 'review'
+      && r.data.corrected[0]?.to === 'todo',
+    JSON.stringify(r.data?.corrected))
+  done(host, box)
+}
+
+
+// 默认阈值（30 分钟）下，刚写出来的日志绝不能被判中断——这条是「宁严勿松」的底线。
+{
+  const box = makeSandbox([{ id: 'c1', title: '跑没影了', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [...turnRecords(null), { type: 'turn/start', seq: 20, time: 1, data: { turn: 2 } }],
+  })
+  const host = makeHost(box)
+  const r = await host.hit('settle', undefined, 'POST')
+  const card1 = cardOf(box.boardPath, 'c1')
+  check('默认阈值下刚写的日志不判中断', card1.status === 'doing', card1.status)
+  check('默认阈值下确实跳过了', r.data?.skipped?.length === 1, JSON.stringify(r.data?.skipped))
+  done(host, box)
+}
+
+// —— 9b. staleMs 给负值：同一毫秒写出来的日志也立刻算「久不动」（兜底路径本身能跑通）——
+// 注意不能用 staleMs:1：日志是刚写出来的，mtime 和 nowMs 的差可能就是 0～1ms，
+// 卡在边界上会飘。给负值等于「任何 mtime 都算过期」，测的是这条路径通不通，
+// 不是阈值准不准——阈值准不准由第 9 段（默认 30 分钟不误伤）保证。
+//
+// 为什么是 -1000 不是 -1：NTFS 的 mtime 精度比 Date.now() 细，实测写完之后
+// stat 出来的 mtime 能比 Date.now() 大 0.5～1ms（nowMs - mtimeMs 是负的）。
+// 用 -1 的话这个负数有可能「不小于 -1」，判定退回 running，这条就偶尔红一次
+//（第一次跑这套就撞上了）。留 1 秒余量，这个方向再飘也不会翻。
+const STALE_MS_ALL = -1000
+{
+  const box = makeSandbox([{ id: 'c1', title: '跑没影了', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [...turnRecords(null), { type: 'turn/start', seq: 20, time: 1, data: { turn: 2 } }],
+  })
+  const verdict = await readSessionVerdict(box.logFile, { staleMs: STALE_MS_ALL })
+  check('过期阈值下判成 stale', verdict.state === 'stale', JSON.stringify(verdict))
+  check('stale 的原因写 interrupted', verdict.reason === 'interrupted', verdict.reason)
+  // 走完整路由也验一遍：真的把卡从 doing 推到 todo。
+  // 路由走的是 config.settleStaleMs（settleNow 不带 options），所以在这里配。
+  const host = makeHost(box, { settleStaleMs: STALE_MS_ALL })
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('stale 兜底把卡推回 todo', card.status === 'todo', card.status)
+  check('stale 兜底记 settleReason=interrupted', card.settleReason === 'interrupted', card.settleReason)
+  done(host, box)
+}
+
+// —— 10. 一段 turn 事件都没有（空日志 / 只有 header）→ 不猜 ——
+{
+  const box = makeSandbox([{ id: 'c1', title: '啥也没写', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [{ type: 'session', seq: 0, data: { origin: 'main' } }],
+  })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('没有轮次事件时不结算', card.status === 'doing', card.status)
+  done(host, box)
+}
+
+// —— 11. 认不出的 reason.kind → 不猜，保持 doing ——
+{
+  const box = makeSandbox([{ id: 'c1', title: '新原因', status: 'doing', sessionId: 'session-settle1' }], {
+    log: turnRecords('teleported'),
+  })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('认不出的 kind 不结算', card.status === 'doing', card.status)
+  check('认不出的 kind 不写结算字段', card.settledAt === undefined)
+  done(host, box)
+}
+
+// —— 12. 多帧拼接 + turn/end 在最后一帧：证明读的是尾部而不是头部 ——
+{
+  // 前面塞很多帧无关记录，把 turn/end 顶到文件末尾
+  const filler = []
+  for (let i = 0; i < 400; i += 1) {
+    filler.push({ type: 'tool/result', seq: 100 + i, time: 1792828000000 + i, data: { text: 'x'.repeat(200) } })
+  }
+  const box = makeSandbox([{ id: 'c1', title: '尾巴上的结算', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [...turnRecords(null), ...filler, { type: 'turn/end', seq: 999, time: 1792828669580, data: { turn: 1, reason: { kind: 'completed' } } }],
+    frames: 20,
+  })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('末尾帧里的 turn/end 也读得到', card.status === 'review', card.status)
+  done(host, box)
+}
+
+// —— 13. findLastTurnEvent 单元：只认 turn/start 和 turn/end 的先后 ——
+{
+  const text = [
+    JSON.stringify({ type: 'turn/start', data: { turn: 1 } }),
+    JSON.stringify({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+    JSON.stringify({ type: 'turn/start', data: { turn: 2 } }),
+  ].join('\n')
+  const last = findLastTurnEvent(text)
+  check('findLastTurnEvent 认出最后是 start', last?.kind === 'start', JSON.stringify(last))
+  check('findLastTurnEvent 保留 turn 号', last?.turn === 2, String(last?.turn))
+  check('空文本返回 null', findLastTurnEvent('') === null)
+  check('没有 turn 事件返回 null', findLastTurnEvent(JSON.stringify({ type: 'step/start' })) === null)
+  check('坏行不炸', findLastTurnEvent('{这不是 json\n' + JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'error' } } }))?.reason === 'error')
+}
+
+// —— 14b. 重新派卡会清掉上一次的结算戳（不然面板挂着过期的「自动结算」）——
+// dispatch 需要 sessionController，这里给个假的：create 返回一个 id、prompt 不做事。
+// rename 也记下来：派卡之后要把会话改名成「卡id · 卡标题」（t43）。
+{
+  const box = makeSandbox([
+    { id: 'c1', title: '要重派的活', status: 'todo', sessionId: 'session-settle1', settledAt: '2026-01-01T00:00:00.000Z', settleReason: 'completed' },
+  ], { log: turnRecords('completed') })
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = box.home
+  const routes = []
+  const renames = []
+  const ctx = {
+    connection: { requestRejection: () => undefined },
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    webServer: { register: (route) => { routes.push(route); return { dispose() {} } } },
+    sessionController: {
+      create: async () => ({ sessionId: 'session-redispatch' }),
+      prompt: async () => {},
+      rename: async (sessionId, label) => { renames.push({ sessionId, label }); return { title: label } },
+    },
+  }
+  apply(ctx, { boardPath: box.boardPath, workspaceCwd: WS, sessionsRoot: box.sessionsRoot, settleIntervalMs: 0 })
+  const route = routes.find((item) => item.kind === 'prefix' && item.path === '/butler/api')
+  let raw = ''
+  const res = { statusCode: 0, setHeader() {}, end(text) { raw = String(text) } }
+  const req = {
+    method: 'POST',
+    url: '/butler/api/dispatch',
+    on(event, fn) {
+      if (event === 'data') fn(Buffer.from(JSON.stringify({ cardId: 'c1' })))
+      if (event === 'end') fn()
+    },
+  }
+  await route.handler(req, res)
+  const r = JSON.parse(raw)
+  check('重新派卡成功', r?.ok === true, JSON.stringify(r))
+  const card = cardOf(box.boardPath, 'c1')
+  check('重新派卡后 settledAt 被清掉', card.settledAt === undefined, String(card.settledAt))
+  check('重新派卡后 settleReason 被清掉', card.settleReason === undefined, String(card.settleReason))
+  check('重新派卡后 status 是 doing', card.status === 'doing', card.status)
+  // t43：派完卡顺手把会话改名，标题 = 卡id · 卡标题
+  check('派卡后调了一次 rename', renames.length === 1, JSON.stringify(renames))
+  check('rename 打在新会话上', renames[0]?.sessionId === 'session-redispatch', String(renames[0]?.sessionId))
+  check('rename 的标题就是「卡id · 卡标题」', renames[0]?.label === 'c1 · 要重派的活', String(renames[0]?.label))
+  check('返回值带上标题', r?.title === 'c1 · 要重派的活', String(r?.title))
+  check('rename 成功时 renameError 是 null', r?.renameError === null, JSON.stringify(r?.renameError))
+  if (prev === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prev
+  box.cleanup()
+}
+
+// —— 14c. rename 抛错不影响派卡：会话已经建好、任务已经发出去，
+// 标题没改成只是列表不好看，不能让一次成功的派卡变成失败（t43）——
+{
+  const box = makeSandbox([{ id: 'c2', title: '改标题会炸的活', status: 'todo' }])
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = box.home
+  const routes = []
+  let promptSent = 0
+  const ctx = {
+    connection: { requestRejection: () => undefined },
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    webServer: { register: (route) => { routes.push(route); return { dispose() {} } } },
+    sessionController: {
+      create: async () => ({ sessionId: 'session-boom' }),
+      prompt: async () => { promptSent += 1 },
+      rename: async () => { throw new Error('宿主拒绝改名') },
+    },
+  }
+  apply(ctx, { boardPath: box.boardPath, workspaceCwd: WS, sessionsRoot: box.sessionsRoot, settleIntervalMs: 0 })
+  const route = routes.find((item) => item.kind === 'prefix' && item.path === '/butler/api')
+  let raw = ''
+  const res = { statusCode: 0, setHeader() {}, end(text) { raw = String(text) } }
+  const req = {
+    method: 'POST',
+    url: '/butler/api/dispatch',
+    on(event, fn) {
+      if (event === 'data') fn(Buffer.from(JSON.stringify({ cardId: 'c2' })))
+      if (event === 'end') fn()
+    },
+  }
+  await route.handler(req, res)
+  const r = JSON.parse(raw)
+  check('rename 抛错时 dispatch 仍返回 ok:true', r?.ok === true, JSON.stringify(r))
+  check('rename 抛错时任务照样发出去了', promptSent === 1, String(promptSent))
+  check('rename 抛错时 sessionId 照样返回', r?.sessionId === 'session-boom', String(r?.sessionId))
+  check('rename 抛错时 title 是 null', r?.title === null, JSON.stringify(r?.title))
+  check('rename 抛错时错误原因带回来', typeof r?.renameError === 'string' && r.renameError.includes('宿主拒绝改名'), String(r?.renameError))
+  // 最要紧的一条：卡不能停在 todo——那样用户会以为没派出去，又派一次。
+  const card = cardOf(box.boardPath, 'c2')
+  check('rename 抛错时卡照样推到 doing', card.status === 'doing', card.status)
+  check('rename 抛错时卡上照样记了 sessionId', card.sessionId === 'session-boom', String(card.sessionId))
+  if (prev === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prev
+  box.cleanup()
+}
+
+// —— 14d. 标题太长要截断，而且不能切出半个汉字 ——
+// 宿主自己的标题字段也会再截一次，截在哪儿不由我们定；所以这里先按字节截到
+// 59B 以内（跟交接轴同一个预算），保证最终落进宿主的限制里。
+{
+  const longTitle = '这是一张标题特别特别长的卡'.repeat(4)
+  const box = makeSandbox([{ id: 'c9', title: longTitle, status: 'todo' }])
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = box.home
+  const routes = []
+  const renames = []
+  const ctx = {
+    connection: { requestRejection: () => undefined },
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    webServer: { register: (route) => { routes.push(route); return { dispose() {} } } },
+    sessionController: {
+      create: async () => ({ sessionId: 'session-long' }),
+      prompt: async () => {},
+      rename: async (sessionId, label) => { renames.push(label); return { title: label } },
+    },
+  }
+  apply(ctx, { boardPath: box.boardPath, workspaceCwd: WS, sessionsRoot: box.sessionsRoot, settleIntervalMs: 0 })
+  const route = routes.find((item) => item.kind === 'prefix' && item.path === '/butler/api')
+  let raw = ''
+  const res = { statusCode: 0, setHeader() {}, end(text) { raw = String(text) } }
+  const req = {
+    method: 'POST',
+    url: '/butler/api/dispatch',
+    on(event, fn) {
+      if (event === 'data') fn(Buffer.from(JSON.stringify({ cardId: 'c9' })))
+      if (event === 'end') fn()
+    },
+  }
+  await route.handler(req, res)
+  const r = JSON.parse(raw)
+  const label = renames[0] ?? ''
+  check('长标题：派卡成功', r?.ok === true, JSON.stringify(r))
+  check('长标题：rename 还是调了', renames.length === 1, JSON.stringify(renames))
+  check('长标题：截到 59 字节以内', Buffer.byteLength(label, 'utf8') <= 59, Buffer.byteLength(label, 'utf8') + 'B')
+  check('长标题：开头还是「卡id · 」', label.startsWith('c9 · '), label)
+  check('长标题：没被切成半个字（解码回来和原文一致）', Buffer.from(label, 'utf8').toString('utf8') === label, label)
+  check('长标题：确实截短了', label.length < ('c9 · ' + longTitle).length, label.length + ' vs ' + ('c9 · ' + longTitle).length)
+  if (prev === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prev
+  box.cleanup()
+}
+
+// —— 13b. 队列闸门：turn/end 之后还有排队的输入 → 不许结算 ——
+//
+// 真实日志的顺序是 turn/end → agent/inbox/spliced →（窗口）→ 新的 turn/start。
+// 窗口里最后一条**轮次**事件还是 turn/end，只认轮次事件的判活会把这段误判成「这一轮结束了」，
+// 卡被误推到待验收，可工人马上要接着干。实测 46 个这样的窗口，中位 73.7 秒、26 个超过 60 秒。
+//
+// spliced 的 data 形状按真日志抄（c58 那条）：
+//   {target:'next-turn'|'next-step', start:0, inserted:[{content:[{type:'text',text:'继续'}],source:{kind:'user'},role:'user',id:'...'}]}
+const spliced = (target, seq = 10) => ({
+  type: 'agent/inbox/spliced',
+  seq,
+  time: 1792828670000,
+  data: {
+    target,
+    start: 0,
+    inserted: [{
+      content: [{ type: 'text', text: '继续' }],
+      source: { kind: 'user' },
+      role: 'user',
+      id: 'id-' + target + '-' + seq,
+    }],
+  },
+})
+
+// a. turn/end{completed} → spliced{next-turn}，没有新的 turn/start → running
+{
+  const box = makeSandbox([{ id: 'c1', title: '马上接着干', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [...turnRecords('completed'), spliced('next-turn', 10)],
+  })
+  const verdict = await readSessionVerdict(box.logFile)
+  check('next-turn 排队时不判结束', verdict.state === 'running', JSON.stringify(verdict.state))
+  check('next-turn 排队的理由写清楚', String(verdict.why ?? '').includes('队列里还有活'), String(verdict.why))
+  // 字段形状跟别的 running 返回值一致：liveness / text / idleMs / lastActivityAt 一个都不能漏
+  check('next-turn 排队时 liveness 是 session-running',
+    verdict.liveness?.determined === true && verdict.liveness?.alive === true && verdict.liveness?.reason === 'session-running',
+    JSON.stringify(verdict.liveness))
+  check('next-turn 排队时 text 带回来了', typeof verdict.text === 'string' && verdict.text.length > 0, String(verdict.text?.length))
+  check('next-turn 排队时 idleMs 是数字', Number.isFinite(verdict.idleMs), String(verdict.idleMs))
+  check('next-turn 排队时 lastActivityAt 是数字', Number.isFinite(verdict.lastActivityAt), String(verdict.lastActivityAt))
+  // 走完整结算路由：卡必须留在 doing，绝不能进 review
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('next-turn 排队时卡留在 doing', card.status === 'doing', card.status)
+  check('next-turn 排队时不写 settledAt', card.settledAt === undefined, String(card.settledAt))
+  done(host, box)
+}
+
+// b. 同样形状但 target 是 next-step（steer）→ 也必须 running
+{
+  const box = makeSandbox([{ id: 'c1', title: '中途纠方向', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [...turnRecords('completed'), spliced('next-step', 11)],
+  })
+  const verdict = await readSessionVerdict(box.logFile)
+  check('next-step 排队时不判结束', verdict.state === 'running', JSON.stringify(verdict.state))
+  check('next-step 排队的理由写清楚', String(verdict.why ?? '').includes('队列里还有活'), String(verdict.why))
+  const host = makeHost(box)
+  await host.hit('settle')
+  check('next-step 排队时卡留在 doing', cardOf(box.boardPath, 'c1').status === 'doing', cardOf(box.boardPath, 'c1').status)
+  done(host, box)
+}
+
+// c. turn/end{completed}，之后什么都没有 → 仍然 ended，别把正常结算弄坏
+{
+  const box = makeSandbox([{ id: 'c1', title: '真干完了', status: 'doing', sessionId: 'session-settle1' }], {
+    log: turnRecords('completed'),
+  })
+  const verdict = await readSessionVerdict(box.logFile)
+  check('没有排队时照常判结束', verdict.state === 'ended', JSON.stringify(verdict.state))
+  check('没有排队时 reason 还是 completed', verdict.reason === 'completed', String(verdict.reason))
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('没有排队时卡照常落 review', card.status === 'review', card.status)
+  done(host, box)
+}
+
+// d. turn/end → spliced → 新的 turn/start → 老逻辑就是 running（最后一条是 start），回归保护
+{
+  const box = makeSandbox([{ id: 'c1', title: '下一轮已经起来了', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [...turnRecords('completed'), spliced('next-turn', 10), { type: 'turn/start', seq: 12, time: 1792829000000, data: { turn: 2 } }],
+  })
+  const verdict = await readSessionVerdict(box.logFile)
+  check('spliced 之后起了新轮还是 running', verdict.state === 'running', JSON.stringify(verdict.state))
+  check('起了新轮时理由走老那条', String(verdict.why ?? '') === '最后一轮还没结束', String(verdict.why))
+  done(makeHost(box), box)
+}
+
+// e. 只有 turn/end，spliced 在它**之前** → 不算排队（那属于上一段的历史，不是现在的活）
+{
+  const box = makeSandbox([{ id: 'c1', title: '排过但又干完了', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [
+      { type: 'session', seq: 0, data: { origin: 'main' } },
+      { type: 'turn/start', seq: 4, time: 1792828504889, data: { turn: 1 } },
+      spliced('next-step', 5),
+      { type: 'turn/end', seq: 9, time: 1792828669580, data: { turn: 1, reason: { kind: 'completed' } } },
+    ],
+  })
+  const verdict = await readSessionVerdict(box.logFile)
+  check('spliced 在 turn/end 之前不算排队', verdict.state === 'ended', JSON.stringify(verdict.state))
+  done(makeHost(box), box)
+}
+
+// f. 空 inserted = 队列里的东西被取走了（真日志里带 removedCount），不能当成「还有活」
+{
+  const box = makeSandbox([{ id: 'c1', title: '取走了就该结束', status: 'doing', sessionId: 'session-settle1' }], {
+    log: [...turnRecords('completed'), { type: 'agent/inbox/spliced', seq: 13, time: 1792828671000, data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } }],
+  })
+  const verdict = await readSessionVerdict(box.logFile)
+  check('inserted 为空的 spliced 不算排队', verdict.state === 'ended', JSON.stringify(verdict.state))
+  done(makeHost(box), box)
+}
+
+// g. 纯函数单元：坏行不炸、空文本不炸、after 只数 turn/end 之后的
+{
+  const text = [
+    JSON.stringify({ type: 'turn/start', data: { turn: 1 } }),
+    JSON.stringify({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+    '{这不是 json',
+    JSON.stringify({ type: 'agent/inbox/spliced', seq: 21, data: { target: 'next-turn', inserted: [{ role: 'user' }] } }),
+    JSON.stringify({ type: 'agent/inbox/spliced', seq: 22, data: { target: 'next-step', inserted: [{ role: 'user' }] } }),
+  ].join('\n')
+  const q = parseQueuedInputAfterTurnEnd(text)
+  check('纯函数：数出 2 条排队', q.queued === true && q.count === 2, JSON.stringify(q))
+  check('纯函数：两种 target 都收', JSON.stringify(q.targets) === JSON.stringify(['next-turn', 'next-step']), JSON.stringify(q.targets))
+  check('纯函数：记住最后一条的 seq', q.lastSeq === 22, String(q.lastSeq))
+  check('纯函数：坏行被跳过', parseQueuedInputAfterTurnEnd('{坏行\n' + JSON.stringify({ type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted: [{}] } })).count === 1)
+  check('纯函数：空文本不炸', parseQueuedInputAfterTurnEnd('')?.queued === false)
+  check('纯函数：不传参也不炸', parseQueuedInputAfterTurnEnd()?.queued === false)
+  check('纯函数：没有轮次事件时全算排队', parseQueuedInputAfterTurnEnd(JSON.stringify({ type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted: [{}] } })).queued === true)
+}
+
+// —— 14. 结算后的板能被 state 正常读出来（不破坏已有结构）——
+{
+  const box = makeSandbox([
+    { id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1', note: '用户写的备注' },
+    { id: 'c2', title: '别的卡', status: 'todo' },
+  ], { log: turnRecords('completed') })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const after = readBoard(box.boardPath)
+  check('结算后卡数没变', after.cards.length === 2, String(after.cards.length))
+  check('用户备注还在', after.cards[0].note === '用户写的备注', after.cards[0].note)
+  check('别的卡没被碰', after.cards[1].status === 'todo' && after.cards[1].settledAt === undefined)
+  check('板顶层字段没丢', after.project === '结算测试', after.project)
+  check('板写了 updated', typeof after.updated === 'string', after.updated)
+  const s = await host.hit('state', undefined, 'GET')
+  check('结算后 state 还能读', s.data?.ok === true, JSON.stringify(s.data?.error))
+  done(host, box)
+}
+
+// —— 15. 定时器能卸载：ctx.effect 的 dispose 真把 interval 清掉 ——
+{
+  const box = makeSandbox([{ id: 'c1', title: 'x', status: 'doing', sessionId: 'session-settle1' }])
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = box.home
+  const disposers = []
+  const ctx = {
+    connection: { requestRejection: () => undefined },
+    effect: (fn) => {
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return dispose
+    },
+    webServer: { register: () => ({ dispose() {} }) },
+  }
+  apply(ctx, {
+    boardPath: box.boardPath,
+    workspaceCwd: WS,
+    sessionsRoot: box.sessionsRoot,
+    settleIntervalMs: 50,
+  })
+  check('定时器注册了 dispose', disposers.length >= 1, 'disposers=' + disposers.length)
+  // 卸载：把所有 dispose 都跑一遍，不该抛
+  let threw = null
+  try {
+    for (const dispose of disposers) dispose()
+  } catch (error) {
+    threw = error
+  }
+  check('dispose 不抛错', threw === null, String(threw?.message ?? ''))
+  // 定时器真被清掉：等 200ms（4 个周期）后不该还有 tick 在跑。
+  // 直接验「卸载后没有新写入」——给一张 doing 卡配一条已完成日志，
+  // 定时器要是还活着，200ms 后卡就变成 review 了。
+  writeFileSync(box.logFile, makeLog(turnRecords('completed')), 'utf8')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  check('卸载后定时器不再结算', cardOf(box.boardPath, 'c1').status === 'doing', cardOf(box.boardPath, 'c1').status)
+  if (prev === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prev
+  box.cleanup()
+}
+
+// —— 16. 无板工作区：不结算也不建板 ——
+{
+  const root = mkdtempSync(join(tmpdir(), 'butler-settle-noboard-'))
+  const home = join(root, 'dsh')
+  const sessionsRoot = join(home, 'sessions')
+  mkdirSync(join(home, 'storages'), { recursive: true })
+  const boardPath = join(root, 'board.json')
+  const host = makeHost({ home, sessionsRoot, boardPath, cleanup: () => rmSync(root, { recursive: true, force: true }) })
+  const r = await host.hit('settle')
+  check('无板时 settle 不崩', r.data?.ok === true, JSON.stringify(r.data))
+  check('无板时没建 board.json', !readBoardSafe(boardPath), '')
+  host.restore()
+  rmSync(root, { recursive: true, force: true })
+}
+
+function readBoardSafe(path) {
+  try {
+    readFileSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// —— 收尾：真实 board 一个字节没动 ——
+const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+check('真实 board.json 没被改', realAfter === realHash)
+
+console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿')
+process.exit(failures.length ? 1 : 0)
