@@ -29,6 +29,7 @@
     "board-lock.js",
     "data-dir.js",
     "audit-log.js",
+    "card-ids.js",
     "cordis.patch.yml",
     "vendor/",
     "管家开机词.md",

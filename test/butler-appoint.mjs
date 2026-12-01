@@ -21,12 +21,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { apply } from '../src/dsh-butler/index.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
 
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 const REAL_BOOTWORD = new URL('../管家开机词.md', import.meta.url)
 // 插件自带的那份（t43 新增）。**本文件只读它，绝不改名/删除它**——那是真源码。
 // 「两边都没有」这条用例改成跑 src/dsh-butler/ 的副本（见下面的 copyPlugin），
@@ -1089,8 +1089,7 @@ check('点开张不再单独发 POST butler/api/butler',
 // ————————————————————————————————————————————————
 // 四、收尾：真实 board.json / 插件自带开机词 一个字节没动
 // ————————————————————————————————————————————————
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 check('真实 管家开机词.md 还在（没被测试删掉）', (() => {
   try { return readFileSync(REAL_BOOTWORD, 'utf8').includes('项目管家') } catch { return false }
 })())

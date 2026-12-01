@@ -9,7 +9,6 @@
 //       前缀再截 8 位；它只管显示，板里存的值和 --as 比对一律还是完整 id。
 //
 // 只在临时目录造板；真实 board.json 跑完比一次 sha256，证明没被写。
-import { createHash } from 'node:crypto'
 import {
   closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs'
@@ -17,6 +16,7 @@ import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { boardSummary, isButlerCall, shortSessionId, watchBadge } from '../scripts/butler.mjs'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const failures = []
 const check = (label, ok, extra = '') => {
@@ -25,8 +25,7 @@ const check = (label, ok, extra = '') => {
 }
 
 // —— 真实 board 的指纹：跑完再比一次，证明没被写 ——
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const FULL_ID = 'session-272aa4ce-4f76-4c6c-90c7-09ff9a5a44cc'
 
@@ -215,8 +214,7 @@ for (const status of ['review', 'done', 'todo', 'blocked']) {
 }
 
 // ——————— 六、收尾：真实 board 一个字节没动 ———————
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿')
 process.exitCode = failures.length ? 1 : 0

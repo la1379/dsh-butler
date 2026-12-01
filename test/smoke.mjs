@@ -4,6 +4,8 @@ import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { encodeCwd, apply, name, inject } from '../src/dsh-butler/index.js'
+import { skip } from './_lib/assert.mjs'
+import { loadRealBoard } from './_lib/real-board.mjs'
 
 const failures = []
 const check = (label, ok, extra = '') => {
@@ -14,7 +16,11 @@ const check = (label, ok, extra = '') => {
 // 项目根从本文件位置推（test/ 的上一级），不写死路径。
 // 以前写死 default-workspace 下的绝对路径，项目一搬走，测试还在读旧板却报全绿——假阳性。
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
-const BOARD = join(ROOT, 'board.json')
+// 板走公共 helper：clone 下来没有 board.json 时退回 board.example.json，两样都没有才是 none。
+// 以前这里直接 join(ROOT,'board.json')，仓库没板时产品层给空板，下面「读到 board」必红，
+// 于是「删掉 board.json 也能跑全套测试」这条根本达不到。
+const REAL_BOARD = loadRealBoard()
+const BOARD = REAL_BOARD.path ?? join(ROOT, 'board.json')
 const PROJECT_DIR = ROOT.split(/[\\/]/).pop()
 const sessionsRoot = process.env.DSH_HOME
   ? join(process.env.DSH_HOME, 'sessions')
@@ -114,7 +120,12 @@ check('ping 通', ping.data?.ok === true, JSON.stringify(ping.data))
 
 const state = await hit('/butler/api/state')
 check('state 通', state.data?.ok === true, state.data?.error ?? '')
-check('读到 board', (state.data?.board?.cards?.length ?? 0) >= 3, 'cards=' + (state.data?.board?.cards?.length ?? 0))
+// 板在时（真板或示例板都算有板）才比卡数；两样都没有就是这个仓库没带板，跳过不判红。
+if (REAL_BOARD.source === 'none') {
+  skip('读到 board', '仓库里 board.json 和 board.example.json 都不在，没板可比')
+} else {
+  check('读到 board', (state.data?.board?.cards?.length ?? 0) >= 3, 'cards=' + (state.data?.board?.cards?.length ?? 0))
+}
 check('扫到会话', Array.isArray(state.data?.sessions) && state.data.sessions.length > 0, 'sessions=' + (state.data?.sessions?.length ?? 0))
 check('会话带体量', (state.data?.sessions?.[0]?.bytes ?? 0) > 0, (state.data?.sessions?.[0]?.bytes ?? 0) + 'B')
 

@@ -22,7 +22,6 @@
 //
 // 全程只碰临时目录，不碰真实 board.json（结尾比一次 sha256）。
 
-import { createHash } from 'node:crypto'
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -30,12 +29,12 @@ import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { apply } from '../src/dsh-butler/index.js'
 import { createReporter } from './_lib/assert.mjs'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const { check, finish } = createReporter()
 
 const PRESETS = ['read-only', 'workspace-write', 'danger-full-access']
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 // —— 搭一个临时工区：scripts/butler.mjs 的副本 + token + 板 ——
 // 手法照 test/say.mjs / test/archive-cli.mjs：CLI 的 ROOT 按脚本位置算，
@@ -161,8 +160,7 @@ try {
 }
 
 // —— 收尾：真实 board.json 一个字节没动 ——
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 // ============================================================
 // 第 5、6 条：宿主侧真效果。

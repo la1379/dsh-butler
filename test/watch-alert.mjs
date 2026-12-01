@@ -12,12 +12,12 @@
 //   6. 已经派满 3 张 → 第 4 张被拒，错误里点出是哪几张
 //   7. 重新派一张正在做的卡不算自己占名额
 //   8. maxConcurrentDoing = 0 → 不限
-import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import zlib from 'node:zlib'
 import { apply, encodeCwd } from '../src/dsh-butler/index.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
@@ -30,8 +30,7 @@ const check = (label, ok, extra = '') => {
   if (!ok) failures.push(label)
 }
 
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const WS = 'C:\\fake\\butler-alert-ws'
 const IN_SCOPE = ['src/dsh-butler/index.js', 'test/watch.mjs']
@@ -153,6 +152,11 @@ function runningLog(calls) {
   ]
 }
 
+/** 派出时刻：相对现在往回推 minutes 分钟。 */
+const dispatchedAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString()
+/** tool/call 的时间戳：相对现在往回推 minutes 分钟（空转判定看这个，不看步数）。 */
+const msAgo = (minutes) => Date.now() - minutes * 60_000
+
 // —— 1. 越界 → 推给管家 ——
 {
   const log = runningLog([
@@ -217,11 +221,11 @@ function runningLog(calls) {
 
 // —— 4b. 刚派出去的卡连读，一条 alert 都不发（t60：空转有最小观察窗）——
 // 现场实测：三张卡派出后 3~7 分钟各推一条「空转 0 分钟」。
-// 这里原样复现那种形状：派出 3 分钟、连读 10 步。
+// 这里原样复现那种形状：派出 3 分钟、连读 10 步、从头没写过。
 {
   const calls = []
   for (let i = 0; i < 10; i += 1) {
-    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }))
+    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(3) }))
   }
   const box = makeSandbox([{
     id: 'c1',
@@ -229,7 +233,7 @@ function runningLog(calls) {
     status: 'doing',
     sessionId: 'session-watch1',
     scope: IN_SCOPE,
-    dispatchedAt: new Date(Date.now() - 3 * 60_000).toISOString(),
+    dispatchedAt: dispatchedAgo(3),
   }], { log: runningLog(calls) })
   const host = makeHost(box)
   const r = await host.hit('settle')
@@ -240,11 +244,11 @@ function runningLog(calls) {
   done(host, box)
 }
 
-// —— 4c. 派出 16 分钟还在连读 → 照样推一条（真的卡死要报） ——
+// —— 4c. 派出 16 分钟、最后一次写也在 16 分钟前 → 照样推一条（真的卡死要报） ——
 {
   const calls = []
   for (let i = 0; i < 10; i += 1) {
-    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }))
+    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(16) }))
   }
   const box = makeSandbox([{
     id: 'c1',
@@ -252,7 +256,7 @@ function runningLog(calls) {
     status: 'doing',
     sessionId: 'session-watch1',
     scope: IN_SCOPE,
-    dispatchedAt: new Date(Date.now() - 16 * 60_000).toISOString(),
+    dispatchedAt: dispatchedAgo(16),
   }], { log: runningLog(calls) })
   const host = makeHost(box)
   const r = await host.hit('settle')
@@ -262,6 +266,56 @@ function runningLog(calls) {
   check('派出 16 分钟：真的推了消息', host.prompts.length === 1, 'got=' + host.prompts.length)
   done(host, box)
 }
+
+// —— 4d. 回归：stalled → ok → stalled，第二轮不该再发提醒 ——
+// alertedAt 的 bug：ok 分支原来直接写 `card.watch = watch`，watch 里没有 alertedAt，
+// 节流记录被冲掉，level 振荡一次后又被当成「第一次」，2 分钟后再报一条。
+{
+  const stalledCalls = []
+  for (let i = 0; i < 10; i += 1) {
+    stalledCalls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(16) }))
+  }
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '空转又缓过来又空转',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(16),
+  }], { log: runningLog(stalledCalls) })
+  const host = makeHost(box)
+
+  const r1 = await host.hit('settle')
+  check('振荡回归：第一轮 stalled', cardOf(box.boardPath, 'c1').watch?.level === 'stalled',
+    String(cardOf(box.boardPath, 'c1').watch?.level))
+  check('振荡回归：第一轮推了一条', (r1.data?.alerts ?? []).length === 1, JSON.stringify(r1.data?.alerts))
+  const firstAlertedAt = cardOf(box.boardPath, 'c1').watch?.alertedAt
+  check('振荡回归：第一轮记了 alertedAt', typeof firstAlertedAt === 'string', String(firstAlertedAt))
+
+  // 第二轮：2 分钟前刚写过 → ok。这一轮会重写 card.watch。
+  const okLog = runningLog([
+    toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(16) }),
+    toolCall('edit', { file_path: WS + '\\src\\dsh-butler\\index.js', old_string: 'a', new_string: 'b' }, { time: msAgo(2) }),
+  ])
+  writeFileSync(box.logFile, makeLog(okLog))
+  const r2 = await host.hit('settle')
+  check('振荡回归：第二轮 level=ok', cardOf(box.boardPath, 'c1').watch?.level === 'ok',
+    String(cardOf(box.boardPath, 'c1').watch?.level))
+  check('振荡回归：第二轮没发提醒', (r2.data?.alerts ?? []).length === 0, JSON.stringify(r2.data?.alerts))
+  check('振荡回归：ok 那一轮把 alertedAt 沿用了',
+    cardOf(box.boardPath, 'c1').watch?.alertedAt === firstAlertedAt,
+    String(cardOf(box.boardPath, 'c1').watch?.alertedAt))
+
+  // 第三轮：又空转（还是 16 分钟前那串只读）→ 30 分钟节流里，不许再发。
+  writeFileSync(box.logFile, makeLog(runningLog(stalledCalls)))
+  const r3 = await host.hit('settle')
+  check('振荡回归：第三轮又是 stalled', cardOf(box.boardPath, 'c1').watch?.level === 'stalled',
+    String(cardOf(box.boardPath, 'c1').watch?.level))
+  check('振荡回归：第三轮不该再发提醒', (r3.data?.alerts ?? []).length === 0, JSON.stringify(r3.data?.alerts))
+  check('振荡回归：全程只推了一条消息', host.prompts.length === 1, 'got=' + host.prompts.length)
+  done(host, box)
+}
+
 
 // —— 5. 没有管家：不推，但说清为什么 ——
 {
@@ -349,8 +403,7 @@ function runningLog(calls) {
 }
 
 // —— 收尾：真实 board 一个字节没动 ——
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿')
 process.exitCode = failures.length ? 1 : 0

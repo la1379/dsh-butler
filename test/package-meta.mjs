@@ -19,9 +19,12 @@
 // 只读文件，不写盘、不跑 npm、不碰 board.json 的内容以外的任何东西。
 // 签名：node test/package-meta.mjs
 
-import { existsSync, readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, mkdirSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createReporter } from './_lib/assert.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -33,7 +36,7 @@ const EXAMPLE_FILE = join(ROOT, 'board.example.json')
 const REAL_BOARD = join(ROOT, 'board.json')
 const GITIGNORE = join(ROOT, '.gitignore')
 
-const { check, finish } = createReporter({ title: 'package-meta' })
+const { check, skip, finish } = createReporter({ title: 'package-meta' })
 
 const readText = (file) => readFileSync(file, 'utf8')
 const readJson = (file) => JSON.parse(readText(file))
@@ -105,6 +108,103 @@ if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
     .filter((item) => item !== 'LICENSE')
     .filter((item) => !existsSync(join(PKG_DIR, item.replace(/\/$/, ''))))
   check('files 点到的路径都真实存在', missing.length === 0, missing.join(', '))
+
+  // ————————————————————————————————————————————————
+  // 5b. 不变量：源码里 import 的每个相对模块，都必须被 files 覆盖。
+  //     这条不是「card-ids.js 在不在」——那只能防一次。防的是「明天谁新加一个
+  //     `import './xxx.js'` 却忘了加白名单」：装出来的包 import 即崩，而 npm publish
+  //     那一步一个字都不会报。实际栽过（card-ids.js 漏在 files 外）。
+  const isDirEntry = (entry) => {
+    try {
+      return statSync(join(PKG_DIR, entry.replace(/\/$/, ''))).isDirectory()
+    } catch {
+      return false
+    }
+  }
+  const coveredByFiles = (relPath) => list.some((entry) => {
+    const e = entry.replace(/\\/g, '/').replace(/\/$/, '')
+    if (!e) return false
+    if (e === relPath) return true
+    return relPath.startsWith(e + '/')
+  })
+
+  const walkJs = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((item) => {
+    const full = join(dir, item.name)
+    if (item.isDirectory()) return walkJs(full)
+    return /\.m?js$/.test(item.name) ? [full] : []
+  })
+
+  // 相对 import 的三种写法：`from './x.js'`、副作用 `import './x.js'`、动态 `import('./x.js')`。
+  // 先粗去注释，免得注释里举例子（`import './x.js'`）被当成真 import 误报。
+  const stripComments = (text) => text
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:])\/\/[^\n]*/g, '$1 ')
+
+  const specifiers = (text) => {
+    const found = []
+    const source = stripComments(text)
+    const patterns = [
+      /\bfrom\s*['"](\.[^'"\n]+)['"]/g,
+      /\bimport\s*\(\s*['"](\.[^'"\n]+)['"]/g,
+      /\bimport\s+['"](\.[^'"\n]+)['"]/g,
+    ]
+    for (const re of patterns) {
+      for (const match of source.matchAll(re)) {
+        if (match[1]) found.push(match[1])
+      }
+    }
+    return found
+  }
+
+  // 相对路径补扩展名：`./x` → x.js / x/index.js 都算合法解析（Node ESM 不补，但写错的人会有）。
+  const resolveSpecifier = (fromFile, spec) => {
+    const base = resolve(dirname(fromFile), spec)
+    const candidates = [base, base + '.js', base + '.mjs', join(base, 'index.js')]
+    return candidates.find((candidate) => existsSync(candidate)) ?? base
+  }
+
+  const sources = walkJs(PKG_DIR)
+  const uncovered = []
+  const importEdges = []
+  for (const file of sources) {
+    const selfRel = relative(PKG_DIR, file).split(sep).join('/')
+    for (const spec of specifiers(readText(file))) {
+      const target = resolveSpecifier(file, spec)
+      // 指到包目录外的东西不归 files 管（本卡不涉及，出现了单独报）。
+      const inside = !relative(PKG_DIR, target).startsWith('..')
+      const targetRel = relative(PKG_DIR, target).split(sep).join('/')
+      importEdges.push(`${selfRel} -> ${spec}`)
+      if (!inside) {
+        uncovered.push(`${selfRel} -> ${spec}（跑到包目录外了）`)
+        continue
+      }
+      if (!existsSync(target)) {
+        uncovered.push(`${selfRel} -> ${spec}（目标不存在）`)
+        continue
+      }
+      if (!coveredByFiles(targetRel)) {
+        uncovered.push(`${selfRel} -> ${spec}（${targetRel} 不在 files 里）`)
+      }
+    }
+  }
+
+  check(
+    'src/dsh-butler 下每个相对 import 的目标都被 files 白名单覆盖',
+    uncovered.length === 0,
+    uncovered.length
+      ? uncovered.join('；')
+      : `扫了 ${sources.length} 个 js/mjs、${importEdges.length} 条相对 import`,
+  )
+  check(
+    '扫到的相对 import 不是 0 条（断言本身没瞎）',
+    importEdges.length > 0,
+    importEdges.slice(0, 6).join(' / ') || '一条都没扫到，扫描逻辑坏了',
+  )
+  check(
+    'files 里每个目录项都是真目录（不是拼错的文件名）',
+    list.filter((entry) => /\/$/.test(entry)).every(isDirEntry),
+    list.filter((entry) => /\/$/.test(entry) && !isDirEntry(entry)).join(', ') || '',
+  )
 
   // ————————————————————————————————————————————————
   // 6. LICENSE
@@ -277,6 +377,98 @@ if (existsSync(pkgLicense)) {
 } else {
   console.log('NOTE  包目录下还没有 LICENSE 副本：npm 打包只会带上 package.json 的 license 字段，')
   console.log('      权限正文要等 src/dsh-butler/LICENSE 落地（不在本卡 scope 里）。')
+}
+
+// ————————————————————————————————————————————————
+// 11. 真打包冒烟：按 npm pack 的清单把文件拷到临时目录，真的 import 一次 index.js。
+//     为什么要这一条：5b 只说「白名单覆盖到了」，但白名单覆盖 ≠ 装出来能跑
+//     （vendor/ 里少一个被 require 的文件、目录项 copy 漏了，5b 都看不见）。
+//     这里拿 npm 自己算的清单当真相，不手写副本：装出来什么样就测什么样。
+//     不用 tar 解包——Windows 的 tar 会把 `C:` 当远程主机，直接按清单 copy 更稳。
+{
+  // 优先用与当前 node 同目录的 npm（npm.cmd 在 sandbox 下 spawn 会 EINVAL，
+  // 且 shell:true 时参数不转义会被 npm 打 DeprecationWarning）。
+  const findNpmCli = () => {
+    const beside = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    return existsSync(beside) ? beside : null
+  }
+  const runNpm = (npmArgs) => {
+    const cli = findNpmCli()
+    if (cli) {
+      return spawnSync(process.execPath, [cli, ...npmArgs], {
+        cwd: PKG_DIR, encoding: 'utf8', windowsHide: true,
+      })
+    }
+    return spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', npmArgs, {
+      cwd: PKG_DIR, encoding: 'utf8', shell: true, windowsHide: true,
+    })
+  }
+
+  const packResult = runNpm(['pack', '--dry-run', '--json'])
+  let packed = null
+  if (packResult.status === 0) {
+    try {
+      packed = JSON.parse(packResult.stdout)
+    } catch {
+      packed = null
+    }
+  }
+  const packedPaths = Array.isArray(packed?.[0]?.files)
+    ? packed[0].files.map((file) => file.path).filter((p) => typeof p === 'string')
+    : null
+
+  if (!packedPaths || !packedPaths.length) {
+    skip(
+      '真打包冒烟（npm pack 清单 → 拷到临时目录 → import index.js）',
+      'npm 跑不起来或没给出清单：' + String(packResult.error?.message ?? packResult.stderr ?? '').slice(0, 200),
+    )
+  } else {
+    check('npm pack --dry-run 能给出文件清单', packedPaths.length > 0, packedPaths.length + ' 个文件')
+
+    const scratch = mkdtempSync(join(tmpdir(), 'butler-pack-'))
+    try {
+      const copied = []
+      for (const rel of packedPaths) {
+        // npm 清单里的路径已经相对包目录（`vendor/x.js`），没有前导 `./`。
+        const from = join(PKG_DIR, rel)
+        const to = join(scratch, rel)
+        if (!existsSync(from)) continue
+        mkdirSync(dirname(to), { recursive: true })
+        copyFileSync(from, to)
+        copied.push(rel)
+      }
+      check(
+        '按 pack 清单拷出来的文件数对得上',
+        copied.length === packedPaths.length,
+        `${copied.length} / ${packedPaths.length}`,
+      )
+
+      const entry = join(scratch, 'index.js')
+      check('拷出来的目录里有 index.js', existsSync(entry), 'index.js')
+
+      let loaded = null
+      let loadError = null
+      try {
+        loaded = await import(pathToFileURL(entry).href)
+      } catch (error) {
+        loadError = error
+      }
+      check(
+        '装出来的包能 import（不抛 ERR_MODULE_NOT_FOUND 之类）',
+        !loadError,
+        loadError ? String(loadError?.message ?? loadError) : 'import 成功',
+      )
+      const exportCount = loaded ? Object.keys(loaded).filter((key) => key !== 'default').length : 0
+      check('装出来的包有导出', exportCount > 0, exportCount + ' 个导出')
+      check(
+        '装出来的包能拿到 apply，name 报 dsh-butler',
+        typeof loaded?.apply === 'function' && loaded?.name === 'dsh-butler',
+        typeof loaded?.apply + ' / ' + String(loaded?.name),
+      )
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  }
 }
 
 finish()

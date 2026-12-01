@@ -12,19 +12,18 @@
 //   四、前端：client.js 和 panel.html 里「在做 + 有 sessionId」的卡才有入口，别的没有
 //
 // 全程不碰真实 board.json（结尾比一次 sha256）。
-import { createHash } from 'node:crypto'
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { apply } from '../src/dsh-butler/index.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
 
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const failures = []
 let checks = 0
@@ -668,8 +667,7 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
 // ————————————————————————————————————————————————
 // 五、收尾：真实 board.json 一个字节没动
 // ————————————————————————————————————————————————
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 rmSync(tmpRoot, { recursive: true, force: true })
 rmSync(cliRoot, { recursive: true, force: true })

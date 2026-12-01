@@ -19,12 +19,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, resolveScopePaths } from '../src/dsh-butler/index.js'
 import { createReporter } from './_lib/assert.mjs'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const { check, finish } = createReporter()
 
 // 真实板一个字节都不许动：跑完再比一次。
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realBefore = readFileSync(REAL_BOARD)
+const REAL_BOARD = loadRealBoard()
 
 const WS = 'C:\\fake\\butler-cwd-ws'
 
@@ -180,8 +180,7 @@ const cardOf = (path, id) => readBoard(path).cards.find((card) => card.id === id
 
 // —— 7. 真实 board.json 一个字节没动 ——
 {
-  const realAfter = readFileSync(REAL_BOARD)
-  check('真实 board.json 没被改', realBefore.equals(realAfter))
+  checkRealBoardUnchanged(REAL_BOARD, check)
 }
 
 finish()

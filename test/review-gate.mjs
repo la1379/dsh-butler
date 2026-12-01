@@ -1,11 +1,11 @@
 // 验收闸的离线测试：只在临时目录造 board，绝不碰真实 board.json。
 // 验两件事：库里 setCardStatus 拦住「带会话的卡自己结账」，CLI move 真退出非 0。
-import { createHash } from 'node:crypto'
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { addCard, boardSummary, loadBoard, saveBoard, setCardStatus } from '../scripts/butler.mjs'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const failures = []
 const check = (label, ok, extra = '') => {
@@ -14,8 +14,7 @@ const check = (label, ok, extra = '') => {
 }
 
 // —— 真实 board 的指纹：跑完再比一次，证明没被写 ——
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const root = mkdtempSync(join(tmpdir(), 'butler-review-'))
 const boardPath = join(root, 'board.json')
@@ -128,8 +127,7 @@ check('usage 列出 review', usage.includes('status: todo | doing | review | don
 check('usage 说明 move done 会被拒', usage.includes('带会话的卡 move done 会被拒'))
 
 // —— 7. 收尾：真实 board 一个字节没动 ——
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 rmSync(root, { recursive: true, force: true })
 

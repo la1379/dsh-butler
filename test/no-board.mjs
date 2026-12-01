@@ -4,11 +4,11 @@
 //
 // 背景（t6）：老逻辑「目录里已经有 board.json 才切过去」，结果 11 个工作区里
 // 9 个没建板的在里面全显示默认工作区的卡。现在改成「目录在就认」，没板当空白板。
-import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, blankBoard, resolveBoardForReq } from '../src/dsh-butler/index.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const failures = []
 const check = (label, ok, extra = '') => {
@@ -16,8 +16,7 @@ const check = (label, ok, extra = '') => {
   if (!ok) failures.push(label)
 }
 
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 /** 造一个沙盒：默认板目录 + 一个空的「无板工作区」+ 假 sessions 根 */
 function makeSandbox() {
@@ -283,8 +282,7 @@ function startHost(sandbox, extraConfig = {}) {
 
 // —— 10. 收尾：真实 board.json 一个字节没动 ——
 {
-  const after = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-  check('真实 board.json 没被改', after === realHash)
+  checkRealBoardUnchanged(REAL_BOARD, check)
 }
 
 console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿')

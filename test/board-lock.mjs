@@ -14,7 +14,6 @@
 //
 // 全程在临时目录造板，绝不碰真实 board.json（结尾比一次 sha256）。
 // 子进程的 stdio 走临时文件而不是管道：Windows 沙箱禁管道 stdio（EPERM）。
-import { createHash } from 'node:crypto'
 import {
   closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, rmSync, unlinkSync, writeFileSync,
@@ -26,9 +25,9 @@ import {
   acquireFileLock, beginIdem, finishIdem, holdsLock, idemPathFor, lockPathFor,
   payloadFingerprint, readIdemEntry, releaseFileLock, withFileLock,
 } from '../src/dsh-butler/board-lock.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const failures = []
 let checks = 0
@@ -408,8 +407,7 @@ const readBoard = () => JSON.parse(readFileSync(boardPath, 'utf8'))
 // 9. 收尾：真实 board.json 一个字节没动
 // ————————————————————————————————————————————————
 {
-  const after = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-  check('真实 board.json 没被改', after === realHash)
+  checkRealBoardUnchanged(REAL_BOARD, check)
 }
 
 rmSync(root, { recursive: true, force: true })

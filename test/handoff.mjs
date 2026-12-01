@@ -31,6 +31,14 @@ cpSync(fileURLToPath(new URL('../scripts/butler.mjs', import.meta.url)), join(tm
 // 把假 DSH_HOME 指到临时根下（必须在 import 之前设，模块常量是 import 那一刻算定的），
 // 于是 AUDIT_DIR / HANDOFF_DIR 仍然全在 tmp 里，真实的 ~/.dsh 一个字节不碰。
 process.env.DSH_HOME = join(tmpRoot, 'dshhome')
+// 还要钉死「模块眼里的工作区根」，否则它跟着仓库有没有 board.json 飘：
+//   scripts/butler.mjs 的 ROOT = deriveWorkspaceRoot()，① cwd 里有 board.json ② DSH_WORKSPACE ③ script 上一级有板。
+//   仓库里有板时 ① 命中（cwd 就是仓库根），ROOT 和 DATA_DIR 同源，闸门和 seedAudit 读写同一个目录，测试绿。
+//   仓库里没板（clone 下来就是这种）时三条全不成立，ROOT=''；而 DATA_DIR 走 `ROOT || PLUGIN_DIR`
+//   退回脚本目录，writeHandoff 却仍用 ROOT='' —— 于是 seedAudit 写 <...>-scripts、闸门读 <...>-root，
+//   去重闸和速率闸永远读不到造出来的记录，3 条断言假红。
+// 显式给 DSH_WORKSPACE，两个分支就都同源了；有板时 ① 优先，行为与改动前完全一致。
+process.env.DSH_WORKSPACE = tmpRoot
 
 const butler = await import(pathToFileURL(join(tmpRoot, 'scripts', 'butler.mjs')).href)
 const {

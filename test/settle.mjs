@@ -6,12 +6,12 @@
 //   3. 日志缺失 / 损坏 → 不崩、不结算
 //   4. 只碰 doing 且带 sessionId 的卡，别的状态一概不摸
 //   5. mtime 兜底：日志久不动又找不到 turn/end → 认作中断
-import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import zlib from 'node:zlib'
 import { apply, encodeCwd, findLastTurnEvent, parseQueuedInputAfterTurnEnd, readSessionVerdict } from '../src/dsh-butler/index.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const failures = []
 const check = (label, ok, extra = '') => {
@@ -20,8 +20,7 @@ const check = (label, ok, extra = '') => {
 }
 
 // —— 真实 board 的指纹：跑完再比一次，证明没被写 ——
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const WS = 'C:\\fake\\butler-settle-ws'
 
@@ -743,8 +742,7 @@ function readBoardSafe(path) {
 }
 
 // —— 收尾：真实 board 一个字节没动 ——
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿')
 process.exit(failures.length ? 1 : 0)

@@ -13,18 +13,16 @@
 // 签名：node test/note-file.mjs
 
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import {
   closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLI = join(HERE, '..', 'scripts', 'butler.mjs')
-const REAL_BOARD = join(HERE, '..', 'board.json')
-
 const failures = []
 function check(name, ok, detail) {
   if (ok) {
@@ -35,7 +33,7 @@ function check(name, ok, detail) {
   }
 }
 
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const BUTLER_ID = 'session-note-file-0001-aaaa-bbbb-cccccccccccc'
 
@@ -152,8 +150,7 @@ function makeWs() {
 }
 
 // ——————— 收尾：真实 board 一个字节没动 ———————
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿（' + 0 + '）')
 process.exitCode = failures.length ? 1 : 0

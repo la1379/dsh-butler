@@ -1,24 +1,38 @@
 // 离线验面板验收按钮 + 宿主 review 路由。
 // 面板那半：真的加载 client.js，用假 react/document 把 Panel 渲染成元素树，板只用内存副本。
 // 路由那半：临时目录造板，真跑 approve / reject。跑完比真实 board.json 的指纹，证明没被写。
-import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/dsh-butler/index.js'
+import { skip } from './_lib/assert.mjs'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
 
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
+const HAS_REAL_BOARD = REAL_BOARD.source === 'real'
 
-const board = JSON.parse(readFileSync(REAL_BOARD, 'utf8'))
+// 面板那半要拿真板当渲染输入（c1 这张真卡、真实的 review/doing 分布、真实卡数），
+// 示例板（3 张 example-* 卡）造不出等价场景，所以没真板时整段跳过，只跑路由那半。
+// board 仍要给个空板，否则下面 Panel() 渲染会炸在 board.cards 上。
+const reviewBoard = REAL_BOARD.board ?? {
+  project: '（没有真板）',
+  mainline: '',
+  butler: {},
+  cards: [],
+  proposals: [],
+  updated: '2026-01-01T00:00:00.000Z',
+}
+const board = reviewBoard
 // 内存里造一张待验收的卡：c1 是 done 卡，改成 review，那张卡才有按钮。
 const REVIEW_CARD = 'c1'
-for (const card of board.cards) {
-  if (card.id === REVIEW_CARD) card.status = 'review'
-  else if (card.status === 'review') card.status = 'done'
+if (HAS_REAL_BOARD) {
+  for (const card of board.cards) {
+    if (card.id === REVIEW_CARD) card.status = 'review'
+    else if (card.status === 'review') card.status = 'done'
+  }
 }
 
 const failures = []
@@ -147,78 +161,82 @@ const cardRows = () => walk(tree).filter((n) => String(n.props?.style?.borderLef
 const statusBadges = () => cardRows().map((row) => walk(row).find(
   (n) => n.type === 'span' && Object.values({ done: '已收', doing: '在做', todo: '未开', blocked: '卡住', review: '待验收' }).includes(text(n)),
 ))
-await render()
+if (HAS_REAL_BOARD) {
+  await render()
 
-// —— 1. 待验收的卡渲染出两个按钮；非 review 卡一个都没有 ——
-check('review 卡渲染「通过」按钮', button('通过') !== undefined, text(button('通过')))
-check('review 卡渲染「打回」按钮', button('打回') !== undefined, text(button('打回')))
-check('「通过」全板只有 1 颗（其它卡没有）', buttonCount('通过') === 1, 'got=' + buttonCount('通过'))
-check('「打回」全板只有 1 颗', buttonCount('打回') === 1, 'got=' + buttonCount('打回'))
-// 默认 all 档位只渲染「在板上」的卡：归档卡（archivedAt）是 3px 虚线边框，
-// 而且 client.js 的 filterCards 在 all 档位就把它们滤掉了，要点「已归档」chip 才出现。
-// 所以行数跟 board.cards.length 不能比——要比的是板上还活着的卡数。
-const liveCards = board.cards.filter((card) => !card.archivedAt)
-check('全板卡片行 ' + liveCards.length + ' 条，按钮只挂在 1 张上', cardRows().length === liveCards.length, 'rows=' + cardRows().length)
-// 按钮所在那张卡的左边框必须是 review 色（theme.review = onyx #38bdf8），跟 doing 的 #d9a441 不一样。
-// 只比这一张卡自己的颜色：doing 的卡本来就该是黄的，比全板有没有黄等于在骂别的卡。
-// t39 起卡片按状态排序渲染（doing → review → blocked → todo → done），
-// 所以行号不能直接拿 board.json 的数组下标——要按同一套排序规则算出这张卡落在第几行。
-const STATUS_ORDER = ['doing', 'review', 'blocked', 'todo', 'done']
-const rank = (card) => {
-  if (card.archivedAt) return STATUS_ORDER.length + 1
-  const idx = STATUS_ORDER.indexOf(String(card?.status ?? 'todo'))
-  return idx >= 0 ? idx : STATUS_ORDER.indexOf('todo')
+  // —— 1. 待验收的卡渲染出两个按钮；非 review 卡一个都没有 ——
+  check('review 卡渲染「通过」按钮', button('通过') !== undefined, text(button('通过')))
+  check('review 卡渲染「打回」按钮', button('打回') !== undefined, text(button('打回')))
+  check('「通过」全板只有 1 颗（其它卡没有）', buttonCount('通过') === 1, 'got=' + buttonCount('通过'))
+  check('「打回」全板只有 1 颗', buttonCount('打回') === 1, 'got=' + buttonCount('打回'))
+  // 默认 all 档位只渲染「在板上」的卡：归档卡（archivedAt）是 3px 虚线边框，
+  // 而且 client.js 的 filterCards 在 all 档位就把它们滤掉了，要点「已归档」chip 才出现。
+  // 所以行数跟 board.cards.length 不能比——要比的是板上还活着的卡数。
+  const liveCards = board.cards.filter((card) => !card.archivedAt)
+  check('全板卡片行 ' + liveCards.length + ' 条，按钮只挂在 1 张上', cardRows().length === liveCards.length, 'rows=' + cardRows().length)
+  // 按钮所在那张卡的左边框必须是 review 色（theme.review = onyx #38bdf8），跟 doing 的 #d9a441 不一样。
+  // 只比这一张卡自己的颜色：doing 的卡本来就该是黄的，比全板有没有黄等于在骂别的卡。
+  // t39 起卡片按状态排序渲染（doing → review → blocked → todo → done），
+  // 所以行号不能直接拿 board.json 的数组下标——要按同一套排序规则算出这张卡落在第几行。
+  const STATUS_ORDER = ['doing', 'review', 'blocked', 'todo', 'done']
+  const rank = (card) => {
+    if (card.archivedAt) return STATUS_ORDER.length + 1
+    const idx = STATUS_ORDER.indexOf(String(card?.status ?? 'todo'))
+    return idx >= 0 ? idx : STATUS_ORDER.indexOf('todo')
+  }
+  // 归档卡默认不渲染（all 档位就滤掉了），排序输入也得先把它们剔掉，
+  // 否则下标整体错位、下面按行号取的边框颜色会张冠李戴。
+  const renderedCards = [...liveCards].sort((a, b) => rank(a) - rank(b))
+  const edgeColors = cardRows().map((n) => String(n.props?.style?.borderLeft ?? '').toLowerCase())
+  const reviewIndex = renderedCards.findIndex((card) => card.id === REVIEW_CARD)
+  const shownCards = renderedCards
+  check('review 卡左边框用 review 色', edgeColors[reviewIndex] === '3px solid #38bdf8', 'idx=' + reviewIndex + ' color=' + edgeColors[reviewIndex])
+  const doingIndex = shownCards.findIndex((card) => card.status === 'doing')
+  check('doing 卡左边框仍用 doing 的黄', doingIndex < 0 || edgeColors[doingIndex] === '3px solid #d9a441', 'idx=' + doingIndex + ' color=' + edgeColors[doingIndex])
+  // 状态胶囊也带状态色：文字色 = theme[status]
+  const reviewBadgeColor = String(statusBadges()[reviewIndex]?.props?.style?.color ?? '').toLowerCase()
+  check('review 卡状态胶囊带 review 色', reviewBadgeColor === '#38bdf8', 'color=' + reviewBadgeColor)
+
+  // 状态文案
+  check('卡片行显示「待验收」', text(tree).includes('待验收'), '')
+  check('其它卡不显示「待验收」', walk(tree).filter((n) => text(n) === '待验收').length === 1, '')
+
+  // —— 2. 点「通过」→ post('review', {cardId, verdict:'approve'}) ——
+  requests.length = 0
+  button('通过').props.onClick()
+  await settle()
+  const approveReq = requests.find((r) => r.method === 'POST')
+  check('点通过发了 POST', approveReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+  check('通过打到 review 动作', String(approveReq?.url ?? '').includes('butler/api/review'), approveReq?.url)
+  check('通过 body 带卡号', approveReq?.body?.cardId === REVIEW_CARD, JSON.stringify(approveReq?.body))
+  check('通过 body verdict=approve', approveReq?.body?.verdict === 'approve', JSON.stringify(approveReq?.body))
+
+  // —— 3. 打回：prompt 空 → 什么都不发；非空 → post('review', {verdict:'reject', reason}) ——
+  await render()
+  requests.length = 0
+  promptReply = ''
+  button('打回').props.onClick()
+  await settle()
+  check('打回原因留空则一个请求都不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+
+  requests.length = 0
+  promptReply = '   '
+  button('打回').props.onClick()
+  await settle()
+  check('打回原因只有空白也不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+
+  requests.length = 0
+  promptReply = '跑偏了，重做'
+  button('打回').props.onClick()
+  await settle()
+  const rejectReq = requests.find((r) => r.method === 'POST')
+  check('打回发了 POST', rejectReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+  check('打回打到 review 动作', String(rejectReq?.url ?? '').includes('butler/api/review'), rejectReq?.url)
+  check('打回 body verdict=reject', rejectReq?.body?.verdict === 'reject', JSON.stringify(rejectReq?.body))
+  check('打回 body 带原因', rejectReq?.body?.reason === '跑偏了，重做', JSON.stringify(rejectReq?.body))
+} else {
+  skip('面板渲染那半（真板当输入）', '本机没有 board.json，示例板里没有 c1 这张真卡，也造不出 review/doing 的真实分布')
 }
-// 归档卡默认不渲染（all 档位就滤掉了），排序输入也得先把它们剔掉，
-// 否则下标整体错位、下面按行号取的边框颜色会张冠李戴。
-const renderedCards = [...liveCards].sort((a, b) => rank(a) - rank(b))
-const edgeColors = cardRows().map((n) => String(n.props?.style?.borderLeft ?? '').toLowerCase())
-const reviewIndex = renderedCards.findIndex((card) => card.id === REVIEW_CARD)
-const shownCards = renderedCards
-check('review 卡左边框用 review 色', edgeColors[reviewIndex] === '3px solid #38bdf8', 'idx=' + reviewIndex + ' color=' + edgeColors[reviewIndex])
-const doingIndex = shownCards.findIndex((card) => card.status === 'doing')
-check('doing 卡左边框仍用 doing 的黄', doingIndex < 0 || edgeColors[doingIndex] === '3px solid #d9a441', 'idx=' + doingIndex + ' color=' + edgeColors[doingIndex])
-// 状态胶囊也带状态色：文字色 = theme[status]
-const reviewBadgeColor = String(statusBadges()[reviewIndex]?.props?.style?.color ?? '').toLowerCase()
-check('review 卡状态胶囊带 review 色', reviewBadgeColor === '#38bdf8', 'color=' + reviewBadgeColor)
-
-// 状态文案
-check('卡片行显示「待验收」', text(tree).includes('待验收'), '')
-check('其它卡不显示「待验收」', walk(tree).filter((n) => text(n) === '待验收').length === 1, '')
-
-// —— 2. 点「通过」→ post('review', {cardId, verdict:'approve'}) ——
-requests.length = 0
-button('通过').props.onClick()
-await settle()
-const approveReq = requests.find((r) => r.method === 'POST')
-check('点通过发了 POST', approveReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
-check('通过打到 review 动作', String(approveReq?.url ?? '').includes('butler/api/review'), approveReq?.url)
-check('通过 body 带卡号', approveReq?.body?.cardId === REVIEW_CARD, JSON.stringify(approveReq?.body))
-check('通过 body verdict=approve', approveReq?.body?.verdict === 'approve', JSON.stringify(approveReq?.body))
-
-// —— 3. 打回：prompt 空 → 什么都不发；非空 → post('review', {verdict:'reject', reason}) ——
-await render()
-requests.length = 0
-promptReply = ''
-button('打回').props.onClick()
-await settle()
-check('打回原因留空则一个请求都不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
-
-requests.length = 0
-promptReply = '   '
-button('打回').props.onClick()
-await settle()
-check('打回原因只有空白也不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
-
-requests.length = 0
-promptReply = '跑偏了，重做'
-button('打回').props.onClick()
-await settle()
-const rejectReq = requests.find((r) => r.method === 'POST')
-check('打回发了 POST', rejectReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
-check('打回打到 review 动作', String(rejectReq?.url ?? '').includes('butler/api/review'), rejectReq?.url)
-check('打回 body verdict=reject', rejectReq?.body?.verdict === 'reject', JSON.stringify(rejectReq?.body))
-check('打回 body 带原因', rejectReq?.body?.reason === '跑偏了，重做', JSON.stringify(rejectReq?.body))
 
 // —— 4. 宿主路由 /butler/api/review：临时目录造板，真跑一遍 approve / reject ——
 // 全在临时目录里，绝不写真实 board.json。
@@ -304,8 +322,7 @@ check('缺 cardId 报错', r.data?.ok === false && String(r.data?.error ?? '').i
 rmSync(tmpRoot, { recursive: true, force: true })
 
 // —— 5. 收尾：真实 board.json 一个字节没动 ——
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿')
 process.exit(failures.length ? 1 : 0)

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import zlib from 'node:zlib'
 import { appendAutoApprove } from './audit-log.js'
@@ -67,13 +67,16 @@ const SETTLE_KIND_STATUS = {
 // settle 每轮只回答「跑完没有」，running 一律跳过，等于不看它在干什么。
 // 这里补的是「读日志尾部 → 看最近碰了哪些文件 → 跟卡上的 scope 比」。
 //
-// 连续多少步没写过文件就算空转。8 步是量出来的：本工区的工人改一次源码通常是
-// 读(3~5 步) + 写(1~2 步) 这样交替，一轮活里最长的一次纯读段是 6 步；
-// 取 8 给两倍余量，正常干活不会被误报成空转。
-const WATCH_STALL_STEPS = 8
-// 空转判定的最小观察窗：派出后这段时间内即使连续读也不报。
+// 距最后一次写文件多久算空转。
+//
+// 2026-11-28 改：原来按「连续多少步没写」判（阈值 8），不成立——步数和耗时没有
+// 稳定关系。跑一次 `node test/all.mjs` 是一步，可能三分钟；读八个小文件是八步，
+// 可能二十秒。当晚 c69/c71 各报一次「空转 0 分钟」，那会儿它们都在等全量测试跑完。
+// 现在看绝对时间：最后一次写盘到现在的距离。
+const WATCH_STALL_WRITE_IDLE_MS = 15 * 60_000
+// 空转判定的最小观察窗：派出后这段时间内即使没写过文件也不报。
 // 理由：工人开局必然要摸清现状（读卡、读 scope、读要改的文件、读测试口径），
-// 8 步门槛在派出后两分钟就满足了，实测每条提醒都是误报。
+// 这段时间本来就不写盘，按「最后一次写」判会把它当成空转。
 // 15 分钟 = 一次正常「摸清+动手」的节奏；真的卡死的卡在 15 分钟后照样报。
 const WATCH_STALL_MIN_AGE_MS = 15 * 60_000
 // card.watch.recentTools 记几个工具名。5 个够看出「它在干嘛」（读?搜?跑命令?），
@@ -706,7 +709,9 @@ function collectCallPaths(args, depth = 0) {
  * 返回 {
  *   calls: [{ name, step, time, paths, write, writePaths }],  // 日志顺序，旧→新
  *   recentTools: string[],   // 最后几个工具名（去重，最多 WATCH_RECENT_TOOLS 个）
- *   stepsSinceWrite: number, // 最后一次写盘之后又走了几个 tool/call
+ *   stepsSinceWrite: number, // 最后一次写盘之后又走了几个 tool/call（2026-11-28 起不再参与
+ *                            // 空转判定——步数跟耗时没有稳定关系，改成看绝对时间了；字段留着，
+ *                            // 别的地方可能在用）
  *   lastAt: number|null,     // 最后一次 tool/call 的时间戳
  * }
  *
@@ -845,6 +850,70 @@ function watchPathInScope(rel, scopeList) {
 }
 
 /**
+ * 裸名字（`state_tmp` 而不是 `state_tmp/`）的兜底：它在磁盘上**真的是个目录**时按目录算。
+ *
+ * 为什么要有（2026-12-01）：scope 里写目录必须带结尾斜杠，写成裸名字就只按文件精确比。
+ * c64、c69/c70 全栽在这上面——工人把临时脚本放进 `state_tmp`（scope 里写的就是裸名），
+ * 每张卡白报一次越界。规矩（必须写斜杠）不变，但「裸名恰好是真实目录」太容易踩，
+ * 加一层探测兜底：只把「原本报越界」的翻成「不越界」，不会反过来。
+ *
+ * 三条硬约束：
+ *   - **纯函数不动**：watchPathInScope 里一个文件系统调用都不能有（它被单测直接调用），
+ *     探测全在这个薄包装里做，命中的裸名改写成 `名字/` 再交给纯函数。
+ *   - **不许跑出工作区**：拼完 resolve，前缀必须还在 workspaceCwd 下面；`..`、`../outside`
+ *     这类 resolve 到外面的项一律当「不是目录」，退回精确匹配。
+ *   - **探测失败一律当不是目录**：statSync 抛错（不存在 / 没权限）就退回原逻辑。
+ *     宁可漏判一次越界，也不能把「文件不存在」当成目录——那会让真正越界的写静默过去。
+ *
+ * 每个裸名一次调用里只 stat 一次（本轮这些写路径共用一份缓存）。故意不做跨调用缓存：
+ * 目录会在两轮之间被建出来 / 删掉，而且同一台机器上测试反复造拆同名目录，跨轮缓存
+ * 会让「没有这个目录」的用例被上一轮的 true 污染。一轮一次的代价可以忽略。
+ */
+export function watchPathInScopeWithDisk(rel, scopeList, workspaceCwd) {
+  const list = Array.isArray(scopeList) ? scopeList : []
+  let probe = null
+  const decorated = []
+  for (const raw of list) {
+    const entry = String(raw ?? '').trim().replace(/\\/g, '/')
+    // 空项、已经带 / 或 ** 的项：纯函数自己会处理，原样交过去
+    if (!entry || entry.endsWith('/') || entry.endsWith('**')) {
+      decorated.push(raw)
+      continue
+    }
+    if (!probe) probe = makeBareDirProbe(workspaceCwd)
+    decorated.push(probe(entry) ? entry + '/' : raw)
+  }
+  return watchPathInScope(rel, decorated)
+}
+
+/** 造一个「这个裸名字在 workspaceCwd 下是不是目录」的探测器（带一次调用内的缓存） */
+function makeBareDirProbe(workspaceCwd) {
+  const cache = new Map()
+  const base = String(workspaceCwd ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!base) return () => false
+  const root = resolve(base)
+  const rootKey = root.replace(/\\/g, '/').toLowerCase()
+  return (relName) => {
+    if (cache.has(relName)) return cache.get(relName)
+    let ok = false
+    const name = String(relName ?? '').trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')
+    if (name && name !== '.') {
+      try {
+        const target = resolve(root, name)
+        const key = target.replace(/\\/g, '/').toLowerCase()
+        // 必须严格在 root 下面：root 自己（比如 `x/..` 又 resolve 回来）不算目录项，
+        // 否则等于给整张卡开了「工作区随便写」。
+        if (key !== rootKey && key.startsWith(rootKey + '/')) ok = statSync(target).isDirectory()
+      } catch {
+        ok = false
+      }
+    }
+    cache.set(relName, ok)
+    return ok
+  }
+}
+
+/**
  * 给一张在跑的卡做一次监督：它在碰哪些文件、有没有写、跟 scope 对不对得上。
  *
  * **只产出结论，不动卡。** 状态、abort、note 都不在这里碰——检测和处置分开，
@@ -853,7 +922,7 @@ function watchPathInScope(rel, scopeList) {
  *
  * level 只有三档：
  *   out-of-scope  碰了 scope 外的文件（写盘才算；读别处是守则允许的）
- *   stalled       连续 WATCH_STALL_STEPS 步以上没有任何写操作，**且**派出已满 WATCH_STALL_MIN_AGE_MS
+ *   stalled       距最后一次写文件已满 WATCH_STALL_WRITE_IDLE_MS，**且**派出已满 WATCH_STALL_MIN_AGE_MS
  *   ok            都对得上，而且还在写
  *
  * 两张盾：
@@ -861,9 +930,13 @@ function watchPathInScope(rel, scopeList) {
  *   - 解析不出任何 tool/call（读不到日志 / 尾部正好没有调用）→ 返回 null，不误报
  *     「空转」：没有证据不等于它没干活。
  *
- * 「空转」为什么还要时间维（2026-11-28）：刚派出去的会话开局必然连着读——读卡、读 scope、
- * 读要改的文件、读测试口径，十来个 read 很正常，8 步门槛派出后两分钟就满足了。
- * 实测三张卡派出后 3~7 分钟各推一条「空转 0 分钟」，全是误报。多噪声的报警等于没报警。
+ * 「空转」按什么算（2026-11-28 改）：看绝对时间，不看步数。
+ *   - 起点 = 最后一个 write === true 的 call 的 time；
+ *     一条 write 都没有 → 用第一条 call 的 time（比 dispatchedAt 保守：派出到第一条
+ *     call 之间通常只隔几秒）。
+ *   - 起点拿不到（没有 calls，或 time 全是 null）→ 不报 stalled。宁可漏报。
+ *   - 步数估时间不成立：跑一次全量测试是一步、三分钟，读八个小文件是八步、二十秒。
+ *     当晚 c69/c71 各报一次「空转 0 分钟」，那会儿都在等测试跑完。
  *   - 只给 stalled 加时间维。越界是硬信号，派出后第一分钟碰了也是碰了，照报。
  *   - options.ageMs 缺失（老卡没有 dispatchedAt）→ 一律不报 stalled。宁可漏报。
  *   - 这里仍然是纯函数：时间也由调用方算好传进来，不在这里解析时间戳。
@@ -879,7 +952,7 @@ function buildCardWatch(activity, scope, options = {}) {
     for (const raw of call.writePaths ?? []) {
       const resolved = resolveWatchPath(raw, options.workspaceCwd)
       if (!resolved) continue
-      if (resolved.inWorkspace && watchPathInScope(resolved.rel, scopeList)) continue
+      if (resolved.inWorkspace && watchPathInScopeWithDisk(resolved.rel, scopeList, options.workspaceCwd)) continue
       const label = resolved.rel || String(raw)
       if (seen.has(label)) continue
       seen.add(label)
@@ -892,18 +965,35 @@ function buildCardWatch(activity, scope, options = {}) {
     ? Number(options.ageMs)
     : null
 
+  // 最后一次写盘的时刻。一条 write 都没有 → 退到第一条 call 的时间。
+  // 全拿不到（没有 time 字段）→ null，不报 stalled。
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+  let lastWriteAt = null
+  for (const call of activity.calls) {
+    if (call.write && Number.isFinite(call.time)) lastWriteAt = call.time
+  }
+  if (lastWriteAt === null) {
+    const first = activity.calls[0]?.time
+    if (Number.isFinite(first)) lastWriteAt = first
+  }
+  const idleWriteMs = lastWriteAt === null ? null : Math.max(0, nowMs - lastWriteAt)
+
   let level = 'ok'
   if (outOfScope.length) level = 'out-of-scope'
   else if (
-    activity.stepsSinceWrite >= WATCH_STALL_STEPS
+    idleWriteMs !== null
+    && idleWriteMs >= WATCH_STALL_WRITE_IDLE_MS
     && ageMs !== null
     && ageMs >= WATCH_STALL_MIN_AGE_MS
   ) level = 'stalled'
 
   const idleMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs) : 0
   return {
-    at: new Date(options.nowMs ?? Date.now()).toISOString(),
+    at: new Date(nowMs).toISOString(),
     idleMin: Math.round(idleMs / 60_000),
+    // 最后一次写文件距今几分钟。面板/CLI 以后要看这个：
+    // 「空转」的直接证据是它，不是步数。拿不到起点时留 null（不写假的 0）。
+    idleWriteMin: idleWriteMs === null ? null : Math.round(idleWriteMs / 60_000),
     level,
     outOfScope: outOfScope.slice(0, 8),
     recentTools: activity.recentTools.slice(0, WATCH_RECENT_TOOLS),
@@ -2687,6 +2777,12 @@ export function apply(ctx, rawConfig = {}) {
             // （settleRound 里）。在锁里发 prompt 会把一次建会话+发消息的耗时
             // 塞进锁里，别的写板要排队。代价是「标记了但发送失败会白等 30 分钟」——
             // 认了：发送失败本来就少见，而每条提醒都不是命，下一张卡还会再提醒。
+            //
+            // alertedAt 必须三条分支都照顾到（2026-11-28 修）：buildCardWatch 返回的
+            // watch 不带 alertedAt，只有真发提醒那一支才该更新它。其它两支漏了它就等于
+            // 把节流记录冲掉——level 在 ok 和 stalled 之间振荡一次，下一轮
+            // prev?.alertedAt 为空、当成第一次，2 分钟后又报一条。
+            const keptAlertedAt = prev && typeof prev === 'object' ? prev.alertedAt : undefined
             if (watch.level !== 'ok') {
               const lastAlert = Date.parse(String(prev?.alertedAt ?? ''))
               if (!Number.isFinite(lastAlert) || nowMs - lastAlert >= WATCH_ALERT_GAP_MS) {
@@ -2701,11 +2797,11 @@ export function apply(ctx, rawConfig = {}) {
                   sessionId,
                 })
               } else if (!same) {
-                card.watch = { ...watch, alertedAt: prev.alertedAt }
+                card.watch = { ...watch, alertedAt: keptAlertedAt }
                 result.changed = true
               }
             } else if (!same) {
-              card.watch = watch
+              card.watch = { ...watch, alertedAt: keptAlertedAt }
               result.changed = true
             }
           }

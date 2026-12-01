@@ -13,17 +13,16 @@
 //   6. 带 force → 覆盖
 //   7. 翻译结果空字符串 → 不写
 // 结尾比一次真实 board.json 的 sha256，证明没碰用户的板。
-import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/dsh-butler/index.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
 
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const failures = []
 let checks = 0
@@ -280,8 +279,7 @@ rmSync(emptyRoot, { recursive: true, force: true })
 rmSync(tmpRoot, { recursive: true, force: true })
 
 // —— 14. 收尾：真实 board.json 一个字节没动 ——
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length ? `\n${failures.length} 项失败（共 ${checks} 条断言）` : `\n全绿（共 ${checks} 条断言）`)
 process.exit(failures.length ? 1 : 0)

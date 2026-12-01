@@ -1,4 +1,4 @@
-﻿# 把 src/dsh-butler 同步进已安装的 profile，让热重载接上。
+﻿# 把 src/dsh-butler 同步进已安装的 profile。这个脚本只拷文件，不重启进程。
 # 用法：pwsh -File scripts/sync-plugin.ps1 [-Profile desktop,test]
 param([string[]]$Profile = @('desktop', 'test'))
 
@@ -69,6 +69,5 @@ foreach ($name in $Profile) {
 }
 
 Write-Host ''
-Write-Host '宿主半边：等 2 秒自动热重载，或在会话里敲 /reload dsh-butler'
-Write-Host '前端半边：Ctrl+R 刷新页面（浏览器已缓存 client.js）'
-Write-Host '依赖变了才需要整进程重启；只改代码不用。'
+Write-Host '同步完了，但还没生效：必须重启 DSH 才看得到改动（服务端 index.js 和前端 client.js / panel.html 都一样）。'
+Write-Host '宿主热重载实测不生效，新增的路由会一直 404；页面刷新也不够，桌面壳把 Ctrl+R 吞了。'

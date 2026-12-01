@@ -25,6 +25,8 @@ handoff/
 audit/
 state/
 state_tmp/
+# 本机私有备份目录：里面是 board.json / handoff / 会话摘录的私货，绝不能进 git
+.dsh-private-backup/
 # 临时探针 / 一次性脚本
 .tmp-*.mjs
 board.json.probe*

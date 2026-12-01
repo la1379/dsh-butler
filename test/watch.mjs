@@ -2,8 +2,12 @@
 //
 // 验的是「settle 每轮顺手看一眼在跑的卡在干什么」这条：
 //   1. 越界能报 —— 写了 scope 外的文件 → level='out-of-scope'，文件名列出来
-//   2. 空转能报 —— 派出满 15 分钟、连续 8 步以上没有写操作 → level='stalled'
-//   2b. 7 步没写不报（阈值 8 不能提前报）
+//   2. 空转能报 —— 派出满 15 分钟、最后一次写文件在 15 分钟前 → level='stalled'
+//   2b. 派出 16 分钟但 2 分钟前刚写过 → level='ok'（判据是写盘时间，不是步数）
+//   2b2. 派出 16 分钟、30 步只读、2 分钟前刚写过 → level='ok'（2026-11-28 四条误报的原样复现）
+//   2b3. 最后一次写距今 20 分钟、中间夹 20 步 pwsh（不算写）→ level='stalled'
+//   2b4. 一条 write 都没有、但第一条 call 是 1 分钟前 → level='ok'
+//   2b5. 日志里 time 全是 null → level='ok'（拿不到起点就不报）
 //   2c. 刚派出（3 分钟）连读 10 步 → level='ok'（空转有最小观察窗，t60 修误报）
 //   2d. 派出 3 分钟就碰 scope 外文件 → level='out-of-scope'（越界不受时间窗影响）
 //   2e. 老卡没记 dispatchedAt、连续 8 步只读 → level='ok'（宁可漏报也别误报）
@@ -12,12 +16,12 @@
 //   5. 老板没 watch 字段不崩 —— 之前没有这个字段，读不到就是没有
 //   6. 读不到日志不误报 —— 解不出 tool/call 时不许报 stalled
 // 外加一张「检测归检测」的底线：监督只写 card.watch，不动 status / note / abort。
-import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import zlib from 'node:zlib'
-import { apply, encodeCwd, readSessionActivity } from '../src/dsh-butler/index.js'
+import { apply, encodeCwd, readSessionActivity, watchPathInScopeWithDisk } from '../src/dsh-butler/index.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const failures = []
 const check = (label, ok, extra = '') => {
@@ -26,8 +30,7 @@ const check = (label, ok, extra = '') => {
 }
 
 // —— 真实 board 的指纹：跑完再比一次，证明没被写 ——
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const WS = 'C:\\fake\\butler-watch-ws'
 
@@ -47,12 +50,12 @@ function makeLog(records, { frames = 4 } = {}) {
 }
 
 /** 造一套假 home + sessions + board，返回 {root, home, sessionsRoot, boardPath, logFile, cleanup} */
-function makeSandbox(cards, { log = null, logBytes = null, sessionId = 'session-watch1' } = {}) {
+function makeSandbox(cards, { log = null, logBytes = null, sessionId = 'session-watch1', ws = WS } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'butler-watch-'))
   const home = join(root, 'dsh')
   const sessionsRoot = join(home, 'sessions')
   const boardPath = join(root, 'board.json')
-  const sessionDir = join(sessionsRoot, encodeCwd(WS), sessionId)
+  const sessionDir = join(sessionsRoot, encodeCwd(ws), sessionId)
   mkdirSync(sessionDir, { recursive: true })
   mkdirSync(join(home, 'storages'), { recursive: true })
   writeFileSync(join(home, 'storages', 'workspace.json'), JSON.stringify({ unit: 'v1', global: {}, tables: {} }), 'utf8')
@@ -147,6 +150,8 @@ const IN_SCOPE = ['src/dsh-butler/index.js', 'test/watch.mjs']
 
 /** 派出时刻：相对现在往回推 minutes 分钟（空转判定要看派出多久了）。 */
 const dispatchedAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString()
+/** 一条 tool/call 的时间戳：相对现在往回推 minutes 分钟。空转判定现在看的是它，不是步数。 */
+const msAgo = (minutes) => Date.now() - minutes * 60_000
 
 // —— 1. 越界能报：写了 scope 外的文件 ——
 {
@@ -169,11 +174,13 @@ const dispatchedAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISO
   done(host, box)
 }
 
-// —— 2. 空转能报：派出满 15 分钟 + 连续 8 步以上只有读，一个写都没有 ——
+// —— 2. 空转能报：派出满 15 分钟 + 从头到尾没写过 ——
+// 判据是「最后一次写文件到现在多久」；一条 write 都没有 → 起点取第一条 call 的时间。
+// 所以这里把 call 的 time 造成 16 分钟前，不是靠步数堆。
 {
   const calls = []
   for (let i = 0; i < 10; i += 1) {
-    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }))
+    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(16) }))
   }
   const box = makeSandbox([{
     id: 'c1',
@@ -192,17 +199,20 @@ const dispatchedAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISO
   check('空转：level=stalled', card.watch?.level === 'stalled', String(card.watch?.level))
   check('空转：outOfScope 是空的', Array.isArray(card.watch?.outOfScope) && card.watch.outOfScope.length === 0, JSON.stringify(card.watch?.outOfScope))
   check('空转：recentTools 记下了 read', Array.isArray(card.watch?.recentTools) && card.watch.recentTools.includes('read'), JSON.stringify(card.watch?.recentTools))
+  check('空转：idleWriteMin 是 16 分钟左右', Number.isInteger(card.watch?.idleWriteMin) && card.watch.idleWriteMin >= 15 && card.watch.idleWriteMin <= 17, String(card.watch?.idleWriteMin))
   done(host, box)
 }
 
-// —— 2b. 7 步没写还算正常（阈值 8 不能提前报警）——
-// 派出 16 分钟也不报：缺的是步数，不是时间。
+// —— 2b. 派出 16 分钟，但 2 分钟前刚写过文件 → 不报 ——
+// 这是新判据真正要挡的东西：时间没到，不是步数不够。
 {
-  const calls = []
-  for (let i = 0; i < 7; i += 1) calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }))
+  const calls = [
+    toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(16) }),
+    toolCall('edit', { file_path: WS + '\\src\\dsh-butler\\index.js', old_string: 'a', new_string: 'b' }, { time: msAgo(2) }),
+  ]
   const box = makeSandbox([{
     id: 'c1',
-    title: '刚读了一会儿',
+    title: '刚写过，在接着干',
     status: 'doing',
     sessionId: 'session-watch1',
     scope: IN_SCOPE,
@@ -212,7 +222,107 @@ const dispatchedAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISO
   })
   const host = makeHost(box)
   await host.hit('settle')
-  check('7 步没写不报空转', cardOf(box.boardPath, 'c1').watch?.level === 'ok', String(cardOf(box.boardPath, 'c1').watch?.level))
+  const card = cardOf(box.boardPath, 'c1')
+  check('派出 16 分钟但 2 分钟前刚写过：level=ok', card.watch?.level === 'ok', String(card.watch?.level))
+  check('派出 16 分钟但 2 分钟前刚写过：idleWriteMin=2', card.watch?.idleWriteMin === 2, String(card.watch?.idleWriteMin))
+  done(host, box)
+}
+
+// —— 2b2. 派出 16 分钟、跑了 30 步只读，但 2 分钟前刚写过 → 不报 ——
+// 2026-11-28 四条误报的原样复现：步数多不等于空转，那一刻它在等全量测试。
+{
+  const calls = [toolCall('edit', { file_path: WS + '\\src\\dsh-butler\\index.js', old_string: 'a', new_string: 'b' }, { time: msAgo(2) })]
+  for (let i = 0; i < 30; i += 1) {
+    calls.push(toolCall('read', { file_path: WS + '\\test\\watch.mjs' }, { time: msAgo(1 + i * 0.01) }))
+  }
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '30 步只读但刚写过',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(16),
+  }], {
+    log: runningLog(calls),
+  })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('30 步只读但 2 分钟前刚写过：level=ok', card.watch?.level === 'ok', String(card.watch?.level))
+  check('30 步只读但 2 分钟前刚写过：outOfScope 空', Array.isArray(card.watch?.outOfScope) && card.watch.outOfScope.length === 0, JSON.stringify(card.watch?.outOfScope))
+  done(host, box)
+}
+
+// —— 2b3. 最后一次写距今 20 分钟，中间夹了 20 步 pwsh（跑测试，不算写）→ 报空转 ——
+{
+  const calls = [toolCall('edit', { file_path: WS + '\\test\\watch.mjs', old_string: 'a', new_string: 'b' }, { time: msAgo(20) })]
+  for (let i = 0; i < 20; i += 1) {
+    calls.push(toolCall('pwsh', { command: 'node test/all.mjs', description: '跑全量测试' }, { time: msAgo(19 - i * 0.5) }))
+  }
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '跑了二十分钟测试没再写',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(25),
+  }], {
+    log: runningLog(calls),
+  })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('20 步 pwsh 不算写：level=stalled', card.watch?.level === 'stalled', String(card.watch?.level))
+  check('20 步 pwsh 不算写：idleWriteMin 是 20 分钟左右', Number.isInteger(card.watch?.idleWriteMin) && card.watch.idleWriteMin >= 19 && card.watch.idleWriteMin <= 21, String(card.watch?.idleWriteMin))
+  done(host, box)
+}
+
+// —— 2b4. 一条 write 都没有，但第一条 call 是 1 分钟前 → 不报 ——
+// 「没写过」不等于「空转」：起点退到第一条 call，它才刚动起来。
+{
+  const calls = []
+  for (let i = 0; i < 10; i += 1) {
+    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(1) }))
+  }
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '刚开工还没写',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(16),
+  }], {
+    log: runningLog(calls),
+  })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('从没写过但第一条 call 是 1 分钟前：level=ok', card.watch?.level === 'ok', String(card.watch?.level))
+  check('从没写过但第一条 call 是 1 分钟前：idleWriteMin=1', card.watch?.idleWriteMin === 1, String(card.watch?.idleWriteMin))
+  done(host, box)
+}
+
+// —— 2b5. 日志里 time 全是 null → 拿不到起点，不报（宁可漏报）——
+{
+  const calls = []
+  for (let i = 0; i < 10; i += 1) {
+    calls.push(toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: null }))
+  }
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '日志没有 time 字段',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(16),
+  }], {
+    log: runningLog(calls),
+  })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('time 全是 null：level=ok', card.watch?.level === 'ok', String(card.watch?.level))
+  check('time 全是 null：idleWriteMin 是 null（不写假的 0）', card.watch?.idleWriteMin === null, String(card.watch?.idleWriteMin))
   done(host, box)
 }
 
@@ -334,6 +444,129 @@ const dispatchedAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISO
   await host.hit('settle')
   check('目录形式的 scope 能命中目录里的文件', cardOf(box.boardPath, 'c1').watch?.level === 'ok', JSON.stringify(cardOf(box.boardPath, 'c1').watch))
   done(host, box)
+}
+
+// —— 3c. 裸名字兜底：scope 写 `state_tmp`（没带斜杠）但工作区里真有这个目录 → 按目录算 ——
+// c64、c69/c70 三次都栽在这：工人往 state_tmp 里放临时脚本，被白报越界。
+// 兜底只让「原来判越界」的变成「不越界」，不会反过来。
+function makeWsTree({ dirs = ['state_tmp', 'docs'], files = ['notes.txt'] } = {}) {
+  const base = mkdtempSync(join(tmpdir(), 'butler-watch-ws-'))
+  const ws = join(base, 'ws')
+  mkdirSync(ws, { recursive: true })
+  for (const dir of dirs) mkdirSync(join(ws, dir), { recursive: true })
+  for (const file of files) writeFileSync(join(ws, file), 'x', 'utf8')
+  // 工作区外的一个真实目录：拿它验路径穿越不许被兜底放行
+  mkdirSync(join(base, 'outside'), { recursive: true })
+  return { base, ws, cleanup: () => rmSync(base, { recursive: true, force: true }) }
+}
+
+{
+  const tree = makeWsTree()
+  try {
+    const log = runningLog([
+      toolCall('write', { file_path: join(tree.ws, 'state_tmp', 'scratch.mjs'), content: 'x' }),
+    ])
+    const box = makeSandbox([{ id: 'c1', title: '裸名目录', status: 'doing', sessionId: 'session-watch1', scope: ['state_tmp'] }], { log, ws: tree.ws })
+    const host = makeHost(box, { workspaceCwd: tree.ws })
+    await host.hit('settle')
+    const card = cardOf(box.boardPath, 'c1')
+    check('裸名 scope 指向真实目录：level=ok', card.watch?.level === 'ok', JSON.stringify(card.watch))
+    check('裸名 scope 指向真实目录：outOfScope 空', Array.isArray(card.watch?.outOfScope) && card.watch.outOfScope.length === 0, JSON.stringify(card.watch?.outOfScope))
+    done(host, box)
+  } finally {
+    tree.cleanup()
+  }
+}
+
+// —— 3d. 防「瞎兜底」：scope 写 `state_tmp` 但工作区里没有这个目录 → 退回精确匹配，仍算越界 ——
+{
+  const tree = makeWsTree({ dirs: ['docs'], files: [] })
+  try {
+    const log = runningLog([
+      toolCall('write', { file_path: join(tree.ws, 'state_tmp', 'scratch.mjs'), content: 'x' }),
+    ])
+    const box = makeSandbox([{ id: 'c1', title: '裸名但没这个目录', status: 'doing', sessionId: 'session-watch1', scope: ['state_tmp'] }], { log, ws: tree.ws })
+    const host = makeHost(box, { workspaceCwd: tree.ws })
+    await host.hit('settle')
+    const card = cardOf(box.boardPath, 'c1')
+    check('裸名目录不存在：仍判越界', card.watch?.level === 'out-of-scope', JSON.stringify(card.watch))
+    check('裸名目录不存在：越界文件列出来', (card.watch?.outOfScope ?? []).includes('state_tmp/scratch.mjs'), JSON.stringify(card.watch?.outOfScope))
+    done(host, box)
+  } finally {
+    tree.cleanup()
+  }
+}
+
+// —— 3e. 裸名指向真实**文件**（不是目录）→ 只精确命中那个文件，`.bak` 不算 ——
+{
+  const tree = makeWsTree({ dirs: ['docs'], files: ['notes.txt'] })
+  try {
+    const inLog = runningLog([toolCall('write', { file_path: join(tree.ws, 'notes.txt'), content: 'x' })])
+    const box1 = makeSandbox([{ id: 'c1', title: '裸名指向文件', status: 'doing', sessionId: 'session-watch1', scope: ['notes.txt'] }], { log: inLog, ws: tree.ws })
+    const host1 = makeHost(box1, { workspaceCwd: tree.ws })
+    await host1.hit('settle')
+    check('裸名指向真实文件：精确命中不算越界', cardOf(box1.boardPath, 'c1').watch?.level === 'ok', JSON.stringify(cardOf(box1.boardPath, 'c1').watch))
+    done(host1, box1)
+
+    const bakLog = runningLog([toolCall('write', { file_path: join(tree.ws, 'notes.txt.bak'), content: 'x' })])
+    const box2 = makeSandbox([{ id: 'c1', title: '文件旁边的 bak', status: 'doing', sessionId: 'session-watch1', scope: ['notes.txt'] }], { log: bakLog, ws: tree.ws })
+    const host2 = makeHost(box2, { workspaceCwd: tree.ws })
+    await host2.hit('settle')
+    const card2 = cardOf(box2.boardPath, 'c1')
+    check('裸名指向真实文件：notes.txt.bak 算越界', card2.watch?.level === 'out-of-scope', JSON.stringify(card2.watch))
+    check('裸名指向真实文件：bak 被列出来', (card2.watch?.outOfScope ?? []).includes('notes.txt.bak'), JSON.stringify(card2.watch?.outOfScope))
+    done(host2, box2)
+  } finally {
+    tree.cleanup()
+  }
+}
+
+// —— 3f. 带斜杠的目录 scope 行为不变（不依赖磁盘，照旧前缀命中）——
+{
+  const tree = makeWsTree({ dirs: ['docs'], files: [] })
+  try {
+    const log = runningLog([toolCall('write', { file_path: join(tree.ws, 'docs', 'a.md'), content: 'x' })])
+    const box = makeSandbox([{ id: 'c1', title: '带斜杠目录', status: 'doing', sessionId: 'session-watch1', scope: ['docs/'] }], { log, ws: tree.ws })
+    const host = makeHost(box, { workspaceCwd: tree.ws })
+    await host.hit('settle')
+    check('带斜杠的目录 scope 照旧前缀命中', cardOf(box.boardPath, 'c1').watch?.level === 'ok', JSON.stringify(cardOf(box.boardPath, 'c1').watch))
+    done(host, box)
+  } finally {
+    tree.cleanup()
+  }
+}
+
+// —— 3g. 路径穿越：scope 写 `..` / `../outside`，工作区外真有目录 → 不许被兜底放行 ——
+{
+  const tree = makeWsTree()
+  try {
+    check('scope 写 ..：工作区外的目录不当成 scope 内', watchPathInScopeWithDisk('outside/x.txt', ['..'], tree.ws) === false)
+    check('scope 写 ../outside：工作区外的目录不当成 scope 内', watchPathInScopeWithDisk('../outside/x.txt', ['../outside'], tree.ws) === false)
+    check('scope 写 .. 本身：不把工作区根当成可写', watchPathInScopeWithDisk('', ['..'], tree.ws) === false)
+
+    const log = runningLog([toolCall('write', { file_path: join(tree.base, 'outside', 'x.txt'), content: 'x' })])
+    const box = makeSandbox([{ id: 'c1', title: '往工作区外写', status: 'doing', sessionId: 'session-watch1', scope: ['..', '../outside'] }], { log, ws: tree.ws })
+    const host = makeHost(box, { workspaceCwd: tree.ws })
+    await host.hit('settle')
+    check('穿越路径照样判越界', cardOf(box.boardPath, 'c1').watch?.level === 'out-of-scope', JSON.stringify(cardOf(box.boardPath, 'c1').watch))
+    done(host, box)
+  } finally {
+    tree.cleanup()
+  }
+}
+
+// —— 3h. 纯函数底线：watchPathInScope 里不能有文件系统调用（探测全在包装层）——
+{
+  const src = readFileSync(new URL('../src/dsh-butler/index.js', import.meta.url), 'utf8')
+  const start = src.indexOf('function watchPathInScope(')
+  const end = start < 0 ? -1 : src.indexOf('\n}\n', start)
+  const body = start >= 0 && end > start ? src.slice(start, end) : ''
+  check('watchPathInScope 还能在源码里找到', body.length > 0)
+  check(
+    'watchPathInScope 里没有文件系统调用',
+    body.length > 0 && !/statSync|existsSync|readdirSync|resolve\(|realpathSync/.test(body),
+    body.match(/statSync|existsSync|readdirSync|resolve\(|realpathSync/)?.[0] ?? '',
+  )
 }
 
 // —— 4. 没 scope 的卡跳过：不给老卡编范围 ——
@@ -497,8 +730,7 @@ const dispatchedAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISO
 }
 
 // —— 收尾：真实 board 一个字节没动 ——
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length ? `\n${failures.length} 项失败` : '\n全绿')
 process.exitCode = failures.length ? 1 : 0

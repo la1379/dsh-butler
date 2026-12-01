@@ -14,14 +14,13 @@
 // 所以这里没有一处 className 判断（下面还反过来断言 client.js 里没有 className）。
 //
 // 全程只在内存里造板，不碰真实 board.json（结尾比一次 sha256）。
-import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
 
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const failures = []
 let checks = 0
@@ -1057,8 +1056,7 @@ globalThis.document.baseURI = 'http://dsh.internal/'
 // ————————————————————————————————————————————————
 // 二十、收尾：真实 board.json 一个字节没动
 // ————————————————————————————————————————————————
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length
   ? `\n${failures.length} 项失败（共 ${checks} 条断言）`

@@ -7,17 +7,16 @@
 //   断言验收闸的后端底线（带 sessionId 的 doing 卡改 done 被拒、review→done 放行、
 //   台账卡放行、只改别的字段放行），以及字段保护（少发 sessionId 也不会被冲掉）。
 // 全程不碰真实 board.json（结尾比一次 sha256）。
-import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/dsh-butler/index.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
 
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const failures = []
 let checks = 0
@@ -1334,8 +1333,7 @@ check('回归：卡片上没有任何「阶段」字样',
   nodes().every((n) => !/阶段/.test(text(n))), JSON.stringify(nodes().map(text).filter((t) => /阶段/.test(t))))
 
 // —— 15. 收尾：真实 board.json 一个字节没动 ——
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length ? `\n${failures.length} 项失败（共 ${checks} 条断言）` : `\n全绿（共 ${checks} 条断言）`)
 process.exit(failures.length ? 1 : 0)

@@ -3,12 +3,12 @@
 // 手法跟 test/review-gate.mjs 一样：把 scripts/butler.mjs 拷进临时目录，
 // 模块常量 ROOT / AUDIT_DIR 就跟着指向临时目录，真 board.json / audit/ 一个字节都不碰。
 // 全程只跑子进程 CLI（闸门和退出码本来就是调用方看到的东西，纯函数测不出来）。
-import { createHash } from 'node:crypto'
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolveDataDir } from '../src/dsh-butler/data-dir.js'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const failures = []
 let checks = 0
@@ -19,8 +19,7 @@ const check = (label, ok, extra = '') => {
 }
 
 // —— 真实 board / 当月审计的指纹：跑完再比一次，证明没被写 ——
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realBoardHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 const root = mkdtempSync(join(tmpdir(), 'butler-worker-note-'))
 const boardPath = join(root, 'board.json')
@@ -181,8 +180,7 @@ check('usage 里 note 说明含「自己那张」', usage.includes('自己那张
 check('usage 里 note 不再是纯统筹动作', !usage.includes('propose/accept/drop/note/handoff'), '')
 
 // ——————— 八、收尾：真实 board 一个字节没动 ———————
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realBoardHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 rmSync(root, { recursive: true, force: true })
 

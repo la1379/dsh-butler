@@ -12,11 +12,11 @@
 //   · board 默认不显示归档卡，--archived 只看归档，--all 一起看
 //   · 旧板里残留的 phases / card.phase 不影响任何命令（阶段概念已删）
 // 注意：test/archived.mjs 测的是「归档会话」，跟这里「归档卡片」是两码事。
-import { createHash } from 'node:crypto'
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const failures = []
 let checks = 0
@@ -27,8 +27,7 @@ const check = (label, ok, extra = '') => {
 }
 
 // —— 真实 board 的指纹：跑完再比一次，证明没被写 ——
-const REAL_BOARD = new URL('../board.json', import.meta.url)
-const realHash = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
+const REAL_BOARD = loadRealBoard()
 
 // —— 造临时根：tmp/scripts/butler.mjs + tmp/board.json ——
 const tmpRoot = mkdtempSync(join(tmpdir(), 'butler-archive-cli-'))
@@ -284,8 +283,7 @@ try {
 }
 
 // —— 收尾：真实 board.json 一个字节没动 ——
-const realAfter = createHash('sha256').update(readFileSync(REAL_BOARD)).digest('hex')
-check('真实 board.json 没被改', realAfter === realHash)
+checkRealBoardUnchanged(REAL_BOARD, check)
 
 console.log(failures.length ? `\n${failures.length} 项失败（共 ${checks} 条断言）` : `\n全绿（共 ${checks} 条断言）`)
 process.exit(failures.length ? 1 : 0)

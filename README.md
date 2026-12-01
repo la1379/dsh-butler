@@ -6,7 +6,7 @@ DSH web 插件，v0.1.0。在 DSH 界面右下角挂一个小窗，告诉你这�
 
 是：一个读 `board.json` 的看板小窗。项目主线、卡片状态、卡片认领的会话（标题、代号、体量、多久前活跃、压缩次数）都从这份账本和本机会话日志里来。
 
-是：一套约定。`board.json` 是唯一真相，插件只读，写入走 CLI（`src/dsh-butler/butler-cli.mjs`）或宿主路由。
+是：一套约定。`board.json` 是唯一真相，写入走面板（加卡、改状态、派卡、归档）或 CLI（`src/dsh-butler/butler-cli.mjs`），两边写的是同一份账本。
 
 不是任务管理系统。没有优先级、排期、甘特图、成员权限、评论。它只回答一个问题：这个项目现在做到哪。
 
@@ -64,7 +64,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/sync-plugin.ps1
 - **别用 `pwsh`**——很多机器 PATH 里没有，用 `powershell.exe`（或 `& "$PSHOME\powershell.exe"`）。
 - 脚本是**整目录同步**，不是照文件名清单拷。同步完会逐个比 SHA256，不一致就退出码 1。别自己写死文件名列表——2026-11-04 就因为这个漏了两个文件（`board-lock.js`、`工人守则.md`），profile 里的 `index.js` import 一个不存在的模块，插件起不来。
 - 脚本不碰 `package.json` 和 `cordis.patch.yml`；改了两者要走整进程重启（改 `cordis.patch.yml` 得重新 `add` 一次）。
-- 脚本打印的「等 2 秒自动热重载」是过时的，别信，宿主热重载实测不生效（见已知限制）。
+- 脚本打印的「必须重启 DSH」是真的：它只拷文件、不重启进程，拷完不重启等于没改（见已知限制）。
 
 
 ## 怎么用
@@ -162,10 +162,10 @@ node <插件目录>/butler-cli.mjs move c15 done
 node <插件目录>/butler-cli.mjs move c15 review
 
 # 把卡绑到一个开着的会话；会同时把状态改成 doing（id 换成你自己的）
-node <插件目录>/butler-cli.mjs claim c15 session-2e621ced-a0d4-44eb-b97b-89ddc2425f0e
+node <插件目录>/butler-cli.mjs claim c15 session-xxxxxxxx
 
 # 只写备注，不动状态
-node <插件目录>/butler-cli.mjs note c15 "安装段已补，等验收" --as session-2e621ced-a0d4-44eb-b97b-89ddc2425f0e
+node <插件目录>/butler-cli.mjs note c15 "安装段已补，等验收" --as session-xxxxxxxx
 
 # 提一张卡等人点头；出来的 id 是 pN，不是卡
 node <插件目录>/butler-cli.mjs propose "面板配色统一成四套" --why "内嵌三套，独立页四套，容易看岔"
@@ -269,16 +269,12 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 
 ## 已知限制
 
-1. **客户端插件只读。** 不能写文件，不能建会话。小窗能看不能改；写卡、改状态、写交接档走 `butler-cli.mjs`，建会话/发消息只有宿主路由能做。
+1. **面板不是只读了。** 加卡、改标题、改状态、删卡、归档、派卡、补话、叫停都能直接在小窗里做，写的是同一份 `board.json`。还留在命令行那边的只有两件：写交接档（`handoff`）和改主线（`mainline`）。
 2. **宿主路由对非浏览器请求返回 403。** 用 curl 之类直接打 `/butler/api/*` 会被挡。CLI 走的是另一条路（`/butler/local/*`，只收 loopback + token），不受这条影响。
-3. **DSH 桌面壳吞 `Ctrl+R`。** 改了前端（`client.js` / `panel.html`）刷新不了页面，必须重启 DSH 才看得到。
-4. **宿主侧（`index.js`）改完必须重启 DSH。** 插件热重载实测不生效；`sync-plugin.ps1` 打印的「等 2 秒自动热重载」是过时的。只改代码不用重装，但要重启。
-5. **独立窗口方案否决过。** Edge `--app` 实测占 412MB，约等于 DSH 内存的三成，所以只做内嵌。源码里还留着「弹出」按钮和 `/butler/panel` 独立页，是遗留入口，不是主路线。
-6. **自动写交接档仍然没做，** 做的是「提示 + 工具化」（面板灰字「建议交接」、`audit` 流水、三闸门）。「到点自动写档」需要能判断「源会话该交班了」的宿主侧触发器，还没接。
-7. ~~**`cordis.patch.yml` 里两条路径写死绝对路径。**~~ **已解决（2026-11-28）。** 两条路径改成推导：`workspaceCwd` 按 `DSH_WORKSPACE` → 进程工作目录 → `$DSH_HOME` 取第一个真实存在的目录，`boardPath` 就是它下面的 `board.json`；显式填了绝对路径就照用、不推导。推导结果在 `/butler/api/ping` 和 `/butler/api/state` 的 `config` 字段里能看见（`derived: true` 表示是推出来的）。
-8. ~~**每个工作区得各存一份 `butler.mjs`。**~~ **已解决（2026-11-29，c67）。** CLI 收进了插件包：`src/dsh-butler/butler-cli.mjs`，任何工作区都能直接跑，不必再存副本。板的位置按 `--ws` → 当前目录有 `board.json` → `DSH_WORKSPACE` → 脚本上一级的老布局 推，一条都对不上就报错并列出候选（不再静默兜底到别处）。装错了一步用 `--self-check` 一次看清五行：脚本在哪、读哪个板、数据目录、token、宿主端口。**注意 `scripts/butler.mjs` 和它现在是两份内容相同的文件**（老工区还按相对路径调那份，所以不能变成转发壳——测试里有多处把那份单独拷到临时目录跑）；改 CLI 时两边都要改，`test/cli-portable.mjs` 会盯着。
-9. **提交进 git 的还有本机私有数据。** `board.json`、`handoff/`、`audit/` 都在版本控制里，分享前要清出去，另放一份 `board.example.json` 做模板。
-10. **插件不会自己盯着派出去的会话。** 结算每 60 秒只回答「跑完没有」，`running` 一律跳过，不看它在干什么。所以「工人跑了四小时什么都没写」这种情况，插件不会报警，只能靠人定期抽查。
+3. **改完必须重启 DSH。** 前端（`client.js` / `panel.html`）和后端（`index.js`）都一样：宿主热重载实测不生效（新增的路由会一直 404），页面刷新也不够——桌面壳把 `Ctrl+R` 吞了。同步脚本只负责把文件拷进 profile，它不会重启进程。
+4. **独立窗口是主路线之一。** `/butler/panel` 本身就是一个能单独打开的完整页面：自带 React 和 `client.js`，页内限宽 420、铺满高度，浏览器直接开 `http://127.0.0.1:<宿主端口>/butler/panel` 就能用，不再需要拿浏览器 `--app` 参数另开一个窗口。小窗标题栏的「弹出」按钮走的就是这条路，带 `?ws=<工作区绝对路径>` 时可以指定看哪块板。
+5. **自动写交接档仍然没做，** 做的是「提示 + 工具化」（面板灰字「建议交接」、`audit` 流水、三闸门）。「到点自动写档」需要能判断「源会话该交班了」的宿主侧触发器，还没接。
+6. **派出去的卡有人盯，但只看两类信号。** 结算每 60 秒扫一次，看两件事：① 它碰的文件在不在卡的 `scope` 里（越界）；② 连续多步只读不写（空转，且只在派出满 15 分钟后才判，免得刚开工就误报）。结果写进卡的 `watch` 字段，`butler board` 会在卡号后面显示 `[越界] 文件名` 或 `[空转] 静默 N 分钟` 角标；异常还会主动推一条提醒给管家会话（同一张卡 30 分钟内只提醒一次）。**它不判断活干得对不对，只看得见「没在动」和「动错地方」。**
 
 
 ## 宿主能力边界（调研实证，2026-10-29）
@@ -310,7 +306,7 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 - **宿主侧**：路由按请求带的 `?ws=` 绝对路径把板/会话/audit/titles 都路由到那个工作区目录（`resolveBoardForReq`），`/butler/api/*` 和 `/butler/local/*` 都支持。结算定时器还会读 `workspace.json` 把「有板的工作区」都扫一遍。
 - **CLI 侧**：`--ws <绝对路径>` 让一份 CLI 能管任意工区，token 也按目标工区读。CLI 已在插件包内（`butler-cli.mjs`，c67），工作区不再需要副本。
 
-**已解决（c67）**：工作区不再需要 `butler.mjs` 副本。`scripts/butler.mjs` 留着只为老工区按相对路径调它，内容与插件包里那份相同。
+老工区还按相对路径调 `scripts/butler.mjs`，所以仓库里那份留着，**内容与插件包里的 `butler-cli.mjs` 逐字相同**（`test/cli-portable.mjs:157` 有断言盯着，改 CLI 时两边都要改）。
 
 ## 目录里有什么
 
