@@ -221,10 +221,10 @@ const metaSpansOf = (shell) => walk(shell).filter((n) => n.props?.style?.gap ===
 
 const shells = cardShells()
 check('每张在板上的卡一个外壳（' + LIVE + ' 条）', shells.length === LIVE, 'got=' + shells.length)
-check('卡外壳按状态给左边框色（doing = #d9a441）',
-  String(shells[0].props.style.borderLeft).toLowerCase() === '3px solid #d9a441', shells[0].props.style.borderLeft)
+check('卡外壳按状态给左边框色（doing = #c4a671）',
+  String(shells[0].props.style.borderLeft).toLowerCase() === '3px solid #c4a671', shells[0].props.style.borderLeft)
 check('状态胶囊存在且带状态色（doing）',
-  badgeTexts(shells[0]).includes('在做') && String(badgesOf(shells[0])[0].props.style.color).toLowerCase() === '#d9a441',
+  badgeTexts(shells[0]).includes('在做') && String(badgesOf(shells[0])[0].props.style.color).toLowerCase() === '#c4a671',
   JSON.stringify(badgeTexts(shells[0])))
 check('卡片上不再有阶段胶囊（阶段已删）',
   !badgeTexts(shells[0]).some((t) => /^阶段 /.test(t) || t === '未归'), JSON.stringify(badgeTexts(shells[0])))
@@ -266,7 +266,35 @@ for (const label of ['未开', '在做', '待验收', '卡住', '删除', '收�
   check('编辑条里有「' + label + '」', button(label) !== undefined, '')
 }
 check('带会话的 doing 卡：编辑条里没有「已收」', button('已收') === undefined, JSON.stringify(buttons('已收').map(text)))
-check('编辑条全板只有一条（只展开被点的那张）', buttons('删除').length === 1, 'got=' + buttons('删除').length)
+// t46 起「删除」有两个出入口：编辑条那颗（marginLeft:'auto'，贴着编辑条右端）
+// 和未开账本卡卡面上那颗（cardDeleteStyle，没有 marginLeft）。
+// 所以「全板只有一条」这句已经不成立了，改成按位置分开数：
+//   编辑条那颗 —— 只有一条，就是刚点开的这张；
+//   卡面那颗 —— 等于夹具里「未开 + 没 sessionId + 没归档」的张数（c2 / p1 / p2 三张）。
+const deleteBtns = () => buttons('删除')
+const editBarDeletes = () => deleteBtns().filter((n) => n.props?.style?.marginLeft === 'auto')
+const faceDeleteBtns = () => deleteBtns().filter((n) => n.props?.style?.marginLeft !== 'auto')
+const faceDeletesOf = (shell) => walk(shell).filter(
+  (n) => n.type === 'button' && text(n) === '删除' && n.props?.style?.marginLeft !== 'auto',
+)
+check('编辑条全板只有一条（只展开被点的那张）', editBarDeletes().length === 1,
+  'got=' + editBarDeletes().length + ' / 全部删除按钮 ' + deleteBtns().length + ' 颗')
+check('未开的账本卡在卡面上有删除（c2 / p1 / p2 三张）',
+  faceDeleteBtns().length === board.cards.filter(
+    (c) => !c.archivedAt && !c.sessionId && String(c.status ?? 'todo') === 'todo',
+  ).length,
+  'got=' + faceDeleteBtns().length + ' vs 夹具里未开且没会话 '
+    + board.cards.filter((c) => !c.archivedAt && !c.sessionId && String(c.status ?? 'todo') === 'todo').length)
+// 负向：带 sessionId 的 c1（doing）卡面上不许有删除——那种卡只能在编辑条里删，
+// 卡面上一点就删会让人丢掉会话线索。以后谁把 canDelete 的 sessionId 那半边去掉，这条立刻红。
+// c1 这会儿正开着编辑条（标题变成输入框，按标题认不到），按第 4 层的会话代号认：
+// 在板且没归档的卡里只有 c1 带 sessionId，所以带「session-」代号的壳就是它。
+const c1Shell = cardShells().find(
+  (shell) => walk(shell).some((n) => n.type === 'span' && text(n) === 'session-'),
+)
+check('带 sessionId 的卡（c1）卡面上没有删除按钮（只能进编辑条删）',
+  c1Shell !== undefined && faceDeletesOf(c1Shell).length === 0,
+  'c1=' + (c1Shell !== undefined) + ' got=' + faceDeletesOf(c1Shell ?? null).length)
 check('编辑态标题变输入框', inputs().some((n) => n.props.value === '原来叫这个'), JSON.stringify(inputs().map((n) => n.props.value)))
 
 // —— 2.5 编辑条的「已收」按状态给：review / done / 台账卡才有 ——
@@ -920,7 +948,9 @@ await render()
 const archShell = shellOfTitle('归档了的老活')
 check('点「已归档」chip 后归档卡出现在列表里', archShell !== undefined, '')
 check('归档卡外壳是虚线边框', String(archShell?.props?.style?.borderLeft ?? '').startsWith('3px dashed '), String(archShell?.props?.style?.borderLeft))
-check('归档卡透明度 0.45（比 done 的 0.62 更弱）', archShell?.props?.style?.opacity === 0.45, String(archShell?.props?.style?.opacity))
+check('归档卡不压暗（opacity 必须缺省或 1，压暗会把摘要压到 4.5:1 以下）',
+  archShell?.props?.style?.opacity === undefined || Number(archShell?.props?.style?.opacity) === 1,
+  String(archShell?.props?.style?.opacity))
 check('归档卡带「已归档」胶囊', badgeTexts(archShell).includes('已归档'), JSON.stringify(badgeTexts(archShell)))
 // 归档的核心价值：note / prompt / sessionId 在归档卡上照样看得见
 check('归档卡的 note 还在（摘要层显示）', text(summaryOf(archShell) ?? '') === '归档前的备注', text(summaryOf(archShell) ?? ''))

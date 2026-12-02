@@ -173,6 +173,39 @@ if (typeof cliDuplicateNumbers === 'function') {
 }
 
 // ————————————————————————————————————————————————
+// 二·五、board 的撞号提示按前缀分组（只改展示，不改判重）
+// ————————————————————————————————————————————————
+// 为什么单拎出来测：判重（duplicateNumbers）的语义是「按数字判」，必须保持不变；
+// 但看板上「两个 c5」和「c25 + t25」的处置完全不同——前者是真撞号，后者是历史遗留。
+// 展示层要分开、且真问题排前面，否则几十组历史遗留会把唯一的真撞号挤进「还有 N 组」。
+const { boardSummary } = await import('../scripts/butler.mjs')
+const dupBoard = {
+  project: '撞号展示',
+  mainline: '',
+  butler: { sessionId: 'session-x' },
+  cards: [
+    { id: 'c25', title: '本工区卡住的' },
+    { id: 't25', title: '早期手工批 25 号' },
+    { id: 'c7', title: '真撞号甲' },
+    { id: 'c07', title: '真撞号乙' },
+  ],
+  proposals: [],
+}
+const dupText = boardSummary(dupBoard)
+check('撞号提示分开统计组数（1 组同前缀、1 组跨前缀）',
+  dupText.includes('1 组同前缀、1 组跨前缀'), dupText.split('\n').filter((l) => l.includes('组卡撞号')).join(''))
+check('同前缀撞号被标出「同前缀」',
+  /7 号：c7、c07\s+← 同前缀/.test(dupText), dupText.split('\n').find((l) => l.includes('7 号')) ?? '')
+check('跨前缀撞号被标出「跨前缀」',
+  /25 号：c25、t25\s+← 跨前缀/.test(dupText), dupText.split('\n').find((l) => l.includes('25 号')) ?? '')
+// 排序：同前缀（真问题）必须排在跨前缀前面，不受号大小影响
+const line7 = dupText.split('\n').findIndex((l) => l.includes('7 号：'))
+const line25 = dupText.split('\n').findIndex((l) => l.includes('25 号：'))
+check('同前缀排前面（7 号在 25 号之前）', line7 >= 0 && line25 >= 0 && line7 < line25, line7 + ' / ' + line25)
+// 判重语义没被展示层带走：c7/c07 仍是两组 id 原样，不合并、不改写
+check('展示不改写 id 原文（c07 原样保留）', dupText.includes('c7、c07'), dupText.split('\n').find((l) => l.includes('7 号')) ?? '')
+
+// ————————————————————————————————————————————————
 // 三、后端发号闸：真跑 POST /butler/api/board
 // ————————————————————————————————————————————————
 const { apply } = await import('../src/dsh-butler/index.js')

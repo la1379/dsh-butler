@@ -26,8 +26,10 @@ const reviewBoard = REAL_BOARD.board ?? {
   updated: '2026-01-01T00:00:00.000Z',
 }
 const board = reviewBoard
-// 内存里造一张待验收的卡：c1 是 done 卡，改成 review，那张卡才有按钮。
-const REVIEW_CARD = 'c1'
+// 内存里造一张待验收的卡：优先用板上真实存在的 review 卡（现在是 c81），
+// 没有就退化到第一张未归档卡。判据是「恰好一张 review 卡」，不绑死某个卡号。
+const REVIEW_CARD = board.cards.find((c) => c.status === 'review')?.id
+  ?? board.cards.find((c) => !c.archivedAt)?.id
 if (HAS_REAL_BOARD) {
   for (const card of board.cards) {
     if (card.id === REVIEW_CARD) card.status = 'review'
@@ -174,7 +176,7 @@ if (HAS_REAL_BOARD) {
   // 所以行数跟 board.cards.length 不能比——要比的是板上还活着的卡数。
   const liveCards = board.cards.filter((card) => !card.archivedAt)
   check('全板卡片行 ' + liveCards.length + ' 条，按钮只挂在 1 张上', cardRows().length === liveCards.length, 'rows=' + cardRows().length)
-  // 按钮所在那张卡的左边框必须是 review 色（theme.review = onyx #38bdf8），跟 doing 的 #d9a441 不一样。
+  // 按钮所在那张卡的左边框必须是 review 色（theme.review = onyx #7db1ca），跟 doing 的 #c4a671 不一样。
   // 只比这一张卡自己的颜色：doing 的卡本来就该是黄的，比全板有没有黄等于在骂别的卡。
   // t39 起卡片按状态排序渲染（doing → review → blocked → todo → done），
   // 所以行号不能直接拿 board.json 的数组下标——要按同一套排序规则算出这张卡落在第几行。
@@ -190,12 +192,12 @@ if (HAS_REAL_BOARD) {
   const edgeColors = cardRows().map((n) => String(n.props?.style?.borderLeft ?? '').toLowerCase())
   const reviewIndex = renderedCards.findIndex((card) => card.id === REVIEW_CARD)
   const shownCards = renderedCards
-  check('review 卡左边框用 review 色', edgeColors[reviewIndex] === '3px solid #38bdf8', 'idx=' + reviewIndex + ' color=' + edgeColors[reviewIndex])
+  check('review 卡左边框用 review 色', edgeColors[reviewIndex] === '3px solid #7db1ca', 'idx=' + reviewIndex + ' color=' + edgeColors[reviewIndex])
   const doingIndex = shownCards.findIndex((card) => card.status === 'doing')
-  check('doing 卡左边框仍用 doing 的黄', doingIndex < 0 || edgeColors[doingIndex] === '3px solid #d9a441', 'idx=' + doingIndex + ' color=' + edgeColors[doingIndex])
+  check('doing 卡左边框仍用 doing 的黄', doingIndex < 0 || edgeColors[doingIndex] === '3px solid #c4a671', 'idx=' + doingIndex + ' color=' + edgeColors[doingIndex])
   // 状态胶囊也带状态色：文字色 = theme[status]
   const reviewBadgeColor = String(statusBadges()[reviewIndex]?.props?.style?.color ?? '').toLowerCase()
-  check('review 卡状态胶囊带 review 色', reviewBadgeColor === '#38bdf8', 'color=' + reviewBadgeColor)
+  check('review 卡状态胶囊带 review 色', reviewBadgeColor === '#7db1ca', 'color=' + reviewBadgeColor)
 
   // 状态文案
   check('卡片行显示「待验收」', text(tree).includes('待验收'), '')
@@ -235,7 +237,7 @@ if (HAS_REAL_BOARD) {
   check('打回 body verdict=reject', rejectReq?.body?.verdict === 'reject', JSON.stringify(rejectReq?.body))
   check('打回 body 带原因', rejectReq?.body?.reason === '跑偏了，重做', JSON.stringify(rejectReq?.body))
 } else {
-  skip('面板渲染那半（真板当输入）', '本机没有 board.json，示例板里没有 c1 这张真卡，也造不出 review/doing 的真实分布')
+  skip('面板渲染那半（真板当输入）', '本机没有 board.json，示例板里没有可当 review 卡的真卡，也造不出 review/doing 的真实分布')
 }
 
 // —— 4. 宿主路由 /butler/api/review：临时目录造板，真跑一遍 approve / reject ——

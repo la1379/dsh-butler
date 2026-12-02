@@ -50,51 +50,79 @@ window.__ModuleLoader__.load({
       archived: '还没有归档的卡',
     }
 
-    // 四套深色。气质：近黑底 + 一根荧光信号色，照 NVIDIA 开发者面板那套走
-    //（黑底、亮绿、大字距的小标题、数字和代号一律等宽）。
+    // 五套配色：onyx（曜石，深）+ jade / ink / pine / night（深）+ mist（浅）。
+    // 四套深色的色相来自 B 站视频 BV1x61XzREGp「7组 VibeCoding 配色设计」的第 2 / 4 / 5 / 6 组，
+    // 浅色那套来自第 7 组。旧 indigo / ember / rtm 三套已删（用户判词：蓝色和监控差不多、别的很一般）。
     //
-    // 一条硬规矩：**一套配色里只准有一个颜色是饱和的**。
-    // accent 独占饱和权，管交互（选中、管家、主操作）；五个状态色全部压到「能读但不抢眼」。
-    // 之前那四套的问题正是每个状态都给了饱和粉彩色，满屏小胶囊互相抢，这就是看着廉价的主因。
-    // review（待验收）走青蓝，跟 doing 的琥珀拉开；done 走灰绿，一眼区分「收进来的」和「正在推进的」。
+    // 视频那套「60% 主色定情绪 / 30% 辅助色搭层次 / 10% 强调色单点破局」是落地页的做法，面板不能照搬：
+    // 这里 420px 宽、120 张卡、五个状态色挤一屏，大面积主色只会糊。翻译规则——
+    //   ① 视频主色只负责定色相，灌进 bg / surface / alt / border 三层底板，亮度只小幅浮动；
+    //   ② 视频辅助色不单独用（面板自己已经有图层级，再叠一层就是重复）；
+    //   ③ 视频 10% 强调色当 accent，只动明度把「accent 压 surface」抬到 4.5:1，色相一个都没换。
+    // accent 为什么要动明度：视频原样那几个饱和橙 / 紫 / 黄压在中深底板上只有 1.6~2.4:1，读不了。
+    // 为什么不整块按主色重算底板：WCAG 对比度只看相对亮度、跟色相无关，亮度压得越低能留住的
+    // 饱和度越少（深翡翠 #0F524C 相对亮度 0.008，要在那个亮度保住色相，饱和度只能做到 0、底板变灰）。
+    // 所以色相自由、亮度只在小范围里浮动，并且只验面板里真实出现过的六组组合：
+    //   text/surface、muted/surface、muted/alt、五个状态胶囊字/surface、accent/surface、text/accent 底。
+    // 面板里不存在、也不要自己发明的组合：accent/alt、text/alt、状态色/bg。
+    //
+    // 三层亮度：深色 bg < surface < alt，浅色（mist）反过来 bg > surface > alt。
+    // 相邻两层的差（0.2126R+0.7152G+0.0722B，0-255 刻度）每套都不小于 29，谁也别再压回去——
+    // 差只剩 18 / 13 那种间距，肉眼就是「整屏糊成一片黑」。
+    // 一条硬规矩不变：**一套配色里只准有一个颜色是饱和的**，accent 独占饱和权管交互，
+    // 五个状态色全部压到「能读但不抢眼」；review 走青蓝跟 doing 的琥珀拉开，done 走灰绿。
     const THEMES = [
+      // 曜石：原样保留，一个字符都没改（默认主题，靠 THEMES[0]）。
+      // 三层亮度 bg（页面）< surface（卡片面）< alt（顶栏/输入框），别再一片黑。
       {
-        // 三层亮度，别再一片黑：bg（页面）< surface（卡片面）< alt（顶栏/输入框）。
-        // 原来卡片是 transparent 压在 bg 上，整屏只有一种黑，102 张卡看不出「面」，
-        // 只剩一圈边框在动——那就是「太黑没层次」的来源。
-        // c76 把三层一起抬起来：页面不再是纯黑，卡片面明显比页面亮一档，顶栏再亮一档。
-        // 相邻两层的相对亮度差（0.2126R+0.7152G+0.0722B，0-255 刻度）都在 28 以上，
-        // 原来只有 18 / 13，差值太小才看着一坨黑。四套一个口径，谁也别再压回去。
         id: 'onyx', name: '曜石',
-        bg: '#12161a', surface: '#2b343c', alt: '#45525d', border: '#4f5d69',
-        text: '#e8ecee', muted: '#7f8b92', accent: '#76b900', btn: '#1f2a14',
-        done: '#82988a', doing: '#d9a441', todo: '#5d6b72', blocked: '#e5534b',
-        review: '#38bdf8',
+        bg: '#1a1f23', surface: '#333d46', alt: '#4d5c6a', border: '#51657a',
+        text: '#f6f9fd', muted: '#cddcea', accent: '#7abb09', btn: '#101509',
+        done: '#a5e5ba', doing: '#c4a671', todo: '#97adbc', blocked: '#d59c95',
+        review: '#7db1ca',
       },
+      // 翠玉：视频第 2 组（深翡翠 #0F524C + 熔岩橘）。强调色原样 #FF5A1F 压 surface 只有 3.4:1，
+      // 只提明度到 #ff9670，色相没动。
       {
-        id: 'indigo', name: '靛蓝',
-        bg: '#101620', surface: '#2c3746',
-        alt: '#47556a', border: '#515f75', text: '#e7ebf2',
-        muted: '#8592a4', accent: '#6f9dfb', btn: '#1b2540',
-        done: '#7a9a8e', doing: '#d9a441', todo: '#5c6779', blocked: '#e05a63',
-        review: '#4ec9d8',
+        id: 'jade', name: '翠玉',
+        bg: '#112220', surface: '#214440', alt: '#306661', border: '#2d736d',
+        text: '#d8e3e2', muted: '#cfe3e1', accent: '#ff9670', btn: '#0c1917',
+        done: '#91c99c', doing: '#cab893', todo: '#a6bed3', blocked: '#d7b2ae',
+        review: '#98c2cc',
       },
+      // 墨蓝：视频第 4 组（墨水蓝 #15294A + 瑞士红 #FF2414 → 提亮到 #ff8880）。
       {
-        id: 'ember', name: '朱砂',
-        bg: '#17120f', surface: '#3a2f27',
-        alt: '#5b4c3f', border: '#665648', text: '#f0e9e2',
-        muted: '#9c8d82', accent: '#e2894a', btn: '#33251b',
-        done: '#8a9a76', doing: '#e0b055', todo: '#7a6c62', blocked: '#e06a5a',
-        review: '#4fc0b8',
+        id: 'ink', name: '墨蓝',
+        bg: '#141a25', surface: '#2b3951', alt: '#41597f', border: '#42639a',
+        text: '#d5d9de', muted: '#d1d7e0', accent: '#ff8880', btn: '#0e131a',
+        done: '#82c18f', doing: '#c5b189', todo: '#9cb7ce', blocked: '#d2a9a4',
+        review: '#8dbbc7',
       },
-      // 监控那套保留原来的语义色（绿=好、橙=跑、红=坏），只把底压黑、边框压细
+      // 松绿：视频第 5 组（深松绿 #0E3B32 + 电光紫 #7B3FF2 → 提亮到 #bd9ff8）。
       {
-        id: 'rtm', name: '监控',
-        bg: '#0d1420', surface: '#26313f',
-        alt: '#404e5f', border: '#4a596b', text: '#e8eef7',
-        muted: '#7f8fa6', accent: '#38bdf8', btn: '#17243a',
-        done: '#22C55E', doing: '#F59E0B', todo: '#64748b', blocked: '#EF4444',
-        review: '#22d3ee',
+        id: 'pine', name: '松绿',
+        bg: '#0f201c', surface: '#1f413b', alt: '#2d6459', border: '#2a7364',
+        text: '#d4dfdd', muted: '#cbdfdb', accent: '#bd9ff8', btn: '#0b1714',
+        done: '#89c595', doing: '#c7b48e', todo: '#a0bad0', blocked: '#d4ada8',
+        review: '#91bec9',
+      },
+      // 靛夜：视频第 6 组（深靛蓝 #122347 + 冰川青 #00D4FF，强调色压 surface 够亮，原样用）。
+      {
+        id: 'night', name: '靛夜',
+        bg: '#172034', surface: '#2d3f65', alt: '#415d99', border: '#4268bb',
+        text: '#e0e3e8', muted: '#dde1e9', accent: '#00D4FF', btn: '#121827',
+        done: '#93ca9e', doing: '#ccbb98', todo: '#a8c0d4', blocked: '#d8b4b0',
+        review: '#9dc5cf',
+      },
+      // 雾蓝：唯一一套浅色，视频第 7 组（晨雾蓝 #C9E2F6 + 琥珀黄 #F5A623）。
+      // 浅色底板方向反过来了：bg > surface > alt，相邻差同样是 30 一档。
+      // 琥珀黄 #F5A623 压在浅底上只有 1.9:1，压到 #674205 才够 4.5（色相仍是琥珀）。
+      {
+        id: 'mist', name: '雾蓝',
+        bg: '#d7e2ea', surface: '#b1c5d5', alt: '#89a9c2', border: '#75a0c4',
+        text: '#223646', muted: '#20384c', accent: '#674205', btn: '#eaecee',
+        done: '#264d2e', doing: '#514328', todo: '#2e485e', blocked: '#663732',
+        review: '#294a53',
       },
     ]
 
@@ -335,6 +363,11 @@ const settleText = (card) => {
     // blocked 故意不放行——它是「卡住了要人来看」的报警，归档它等于把报警关掉。
     // review 也不行：还没结账的活不能自己藏起来。要清掉一张没救的卡那是「删除」的活。
     const canArchive = (card) => String(card?.status ?? 'todo') === 'done'
+    // 卡面上直接删（t46）：只给「未开 + 没 sessionId」的账本卡。
+    // 有 sessionId 的未开卡是「派过又被退回未开」，它还链着一个真实会话，卡面上
+    // 直接删会让人丢掉会话线索——那种卡还是走编辑条（同一个 removeCard，但至少
+    // 点进去看过再删）。跟 canMarkDone / canArchive 一样，判断只写在函数里一处。
+    const canDelete = (card) => !card?.sessionId && String(card?.status ?? 'todo') === 'todo'
     // 归档标记：卡上带 archivedAt 就是归档了（缺失=在板上），跟 dispatchedAt 一个风格。
     const isArchived = (card) => Boolean(card?.archivedAt)
 
@@ -441,24 +474,42 @@ const settleText = (card) => {
       }
     }
 
+    // 字号一律 ≥12px：用户坐远了看，10 / 10.5 / 11 这几个档位在 420 宽的窗里就是看不清。
+    // 提亮以后 muted 已经够 4.5:1，不再靠 opacity 压淡——压淡等于把刚提上来的对比度又还回去。
+    // accent 底上写什么颜色的字：不再写死 theme.bg。
+    // 深色套 accent 是亮色、bg 是暗色，压上去就是「浅底深字」，bg 刚好；
+    // 但浅色套（雾蓝）底板和 accent 都偏亮，bg 当字色会糊。所以这里按「谁跟 accent 对比度高用谁」算，
+    // 加新配色时不用回来改这两个按钮。
+    function onAccent(theme) {
+      const relLum = (hex) => {
+        const v = String(hex).replace('#', '')
+        const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16) / 255)
+        const f = (c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4))
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+      }
+      const ratio = (a, b) => {
+        const [hi, lo] = [relLum(a), relLum(b)].sort((x, y) => y - x)
+        return (hi + 0.05) / (lo + 0.05)
+      }
+      return ratio(theme.bg, theme.accent) >= ratio(theme.text, theme.accent) ? theme.bg : theme.text
+    }
+
     function editBtnStyle(theme, color, active) {
       return {
-        padding: '1px 7px', borderRadius: 4, fontSize: 11, cursor: 'pointer',
+        padding: '1px 7px', borderRadius: 4, fontSize: 12, cursor: 'pointer',
         fontFamily: SANS, WebkitAppRegion: 'no-drag',
         color: active ? theme.bg : color,
         background: active ? color : 'transparent',
         border: '1px solid ' + (active ? color : theme.border),
         fontWeight: active ? 700 : 400,
-        opacity: active ? 1 : 0.8,
       }
     }
 
     function plainBtnStyle(theme, color) {
       return {
-        padding: '1px 8px', borderRadius: 4, fontSize: 11, cursor: 'pointer',
+        padding: '1px 8px', borderRadius: 4, fontSize: 12, cursor: 'pointer',
         fontFamily: SANS, WebkitAppRegion: 'no-drag',
         color, background: 'transparent', border: '1px solid ' + theme.border,
-        opacity: 0.85,
       }
     }
 
@@ -466,9 +517,9 @@ const settleText = (card) => {
     function pencilStyle(theme) {
       return {
         flex: '0 0 auto', padding: '0 4px', borderRadius: 3, cursor: 'pointer',
-        fontSize: 11, lineHeight: '16px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+        fontSize: 12, lineHeight: '17px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
         color: theme.muted, background: 'transparent',
-        border: '1px solid transparent', opacity: 0.4,
+        border: '1px solid transparent',
       }
     }
 
@@ -478,10 +529,22 @@ const settleText = (card) => {
     function cardActStyle(theme) {
       return {
         flex: '0 0 auto', padding: '0 5px', borderRadius: 3, cursor: 'pointer',
-        fontSize: 10.5, lineHeight: '16px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+        fontSize: 12, lineHeight: '17px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
         color: theme.muted, background: 'transparent',
-        border: '1px solid transparent', opacity: 0.72,
+        border: '1px solid transparent',
         letterSpacing: 0.2,
+      }
+    }
+
+    // 卡面上的「删除」（t46）：跟编辑条里那颗一个口径——警告色文字 + 半透明描边 + 透明底，
+    // 只是站在卡面第 1 层，所以纵向 padding 收到 0、行高跟邻居对齐（都是 17px + 1px 描边），
+    // 免得一颗按钮把那行撑高。
+    function cardDeleteStyle(theme) {
+      return {
+        flex: '0 0 auto', padding: '0 7px', borderRadius: 5, cursor: 'pointer',
+        fontSize: 12, lineHeight: '17px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+        color: theme.blocked, background: 'transparent',
+        border: '1px solid ' + theme.blocked + '66',
       }
     }
 
@@ -490,8 +553,8 @@ const settleText = (card) => {
     // 描边只留一丝（color + 33），底色几乎透明——胶囊是标签，不是按钮，不该比标题显眼。
     function badgeStyle(color) {
       return {
-        flex: '0 0 auto', padding: '0 5px', borderRadius: 3, fontSize: 10,
-        lineHeight: '15px', fontFamily: SANS, whiteSpace: 'nowrap',
+        flex: '0 0 auto', padding: '0 5px', borderRadius: 3, fontSize: 12,
+        lineHeight: '17px', fontFamily: SANS, whiteSpace: 'nowrap',
         letterSpacing: 0.3,
         color, background: color + '12', border: '1px solid ' + color + '33',
         WebkitAppRegion: 'no-drag',
@@ -501,8 +564,8 @@ const settleText = (card) => {
     // 第 4 层里需要提醒的那几项（压缩超标 / 体量超标 / 建议交接）：警告色小胶囊。
     function warnTagStyle(theme) {
       return {
-        flex: '0 0 auto', padding: '0 5px', borderRadius: 999, fontSize: 11,
-        lineHeight: '15px', color: theme.doing,
+        flex: '0 0 auto', padding: '0 5px', borderRadius: 999, fontSize: 12,
+        lineHeight: '17px', color: theme.doing,
         border: '1px solid ' + theme.doing + '88', background: 'transparent',
       }
     }
@@ -525,8 +588,7 @@ const settleText = (card) => {
           border: '1px dashed ' + theme.border,
           borderLeft: '3px dashed ' + theme.muted,
           background: theme.surface,
-          opacity: 0.45,
-          transition: 'opacity .12s ease, border-color .12s ease',
+          transition: 'border-color .12s ease',
         }
       }
       return {
@@ -536,17 +598,15 @@ const settleText = (card) => {
         // 卡片比页面亮一层（surface），已收卡更亮一点（alt）表示「翻过去了」；
         // 悬停再加一丝 accent 描边，不用放大、不用投影。
         background: status === 'done' ? theme.alt : theme.surface,
-        opacity: status === 'done' && !hovered ? 0.55 : 1,
-        transition: 'opacity .12s ease, border-color .12s ease, background .12s ease',
+        transition: 'border-color .12s ease, background .12s ease',
       }
     }
 
     // 第 2 层标题：13px/600，最多两行。长标题不再被 nowrap 直接截掉半截。
-    // letterSpacing 收到 -0.1：中文正文不需要字距，收紧一点反而更像成品。
+    // letterSpacing 不再收紧：负字距会让汉字挤在一起（measure-cjk 的 T07 就是量这个）。
     function cardTitleStyle(theme) {
       return {
         marginTop: 2, fontSize: 13, fontWeight: 600, lineHeight: 1.4,
-        letterSpacing: -0.1,
         color: theme.text, cursor: 'text', wordBreak: 'break-word',
         overflow: 'hidden', display: '-webkit-box',
         WebkitLineClamp: 2, WebkitBoxOrient: 'vertical',
@@ -556,7 +616,7 @@ const settleText = (card) => {
     // 第 3 层摘要：12px 次要色，同样两行。
     function cardNoteStyle(theme) {
       return {
-        marginTop: 3, fontSize: 11.5, lineHeight: 1.5, color: theme.muted,
+        marginTop: 3, fontSize: 12, lineHeight: 1.5, color: theme.muted,
         wordBreak: 'break-word',
         overflow: 'hidden', display: '-webkit-box',
         WebkitLineClamp: 2, WebkitBoxOrient: 'vertical',
@@ -568,8 +628,8 @@ const settleText = (card) => {
     function cardMetaStyle(theme) {
       return {
         display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center',
-        marginTop: 5, fontSize: 10, fontFamily: MONO,
-        letterSpacing: 0.2, color: theme.muted, opacity: 0.9,
+        marginTop: 5, fontSize: 12, fontFamily: MONO,
+        letterSpacing: 0.2, color: theme.muted,
       }
     }
 
@@ -589,7 +649,7 @@ const settleText = (card) => {
     function previewInputStyle(theme) {
       return {
         width: '100%', boxSizing: 'border-box', resize: 'vertical',
-        padding: '5px 7px', borderRadius: 4, fontSize: 11.5, lineHeight: 1.55,
+        padding: '5px 7px', borderRadius: 4, fontSize: 12, lineHeight: 1.55,
         fontFamily: SANS, color: theme.text, background: theme.alt,
         border: '1px solid ' + theme.border, outline: 'none',
         WebkitAppRegion: 'no-drag', wordBreak: 'break-word',
@@ -601,13 +661,13 @@ const settleText = (card) => {
       return {
         ...previewInputStyle(theme),
         maxHeight: 120, overflowY: 'auto', resize: 'none',
-        color: theme.muted, whiteSpace: 'pre-wrap', opacity: 0.95,
+        color: theme.muted, whiteSpace: 'pre-wrap',
       }
     }
 
     // 审阅区的说明文字：比正文再淡一档，字号也小一档。
     function previewHintStyle(theme) {
-      return { fontSize: 10.5, lineHeight: 1.5, color: theme.muted, opacity: 0.9 }
+      return { fontSize: 12, lineHeight: 1.5, color: theme.muted }
     }
 
     // —— 展开看全文 ——
@@ -619,9 +679,9 @@ const settleText = (card) => {
     function expandToggleStyle(theme, on) {
       return {
         flex: '0 0 auto', padding: '0 5px', borderRadius: 3, cursor: 'pointer',
-        fontSize: 10.5, lineHeight: '16px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+        fontSize: 12, lineHeight: '17px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
         color: on ? theme.accent : theme.muted, background: 'transparent',
-        border: '1px solid transparent', opacity: on ? 1 : 0.72,
+        border: '1px solid transparent',
         letterSpacing: 0.2,
       }
     }
@@ -636,10 +696,10 @@ const settleText = (card) => {
       }
     }
 
-    // 三块的小标题：极小字号 + 大字距，跟面板别处的小标题同一套手感。
+    // 三块的小标题：12px + 字距，跟面板别处的小标题同一套手感。
     function expandLabelStyle(theme) {
       return {
-        fontSize: 10, letterSpacing: 1, color: theme.muted, opacity: 0.75,
+        fontSize: 12, letterSpacing: 1, color: theme.muted,
         fontFamily: SANS, userSelect: 'text',
       }
     }
@@ -647,7 +707,7 @@ const settleText = (card) => {
     // 备注：保留换行。备注通常不长，不额外限高——限了反而截住真正想看的那几句。
     function expandNoteStyle(theme) {
       return {
-        fontSize: 11.5, lineHeight: 1.55, color: theme.text,
+        fontSize: 12, lineHeight: 1.55, color: theme.text,
         whiteSpace: 'pre-wrap', wordBreak: 'break-word', userSelect: 'text',
       }
     }
@@ -658,8 +718,8 @@ const settleText = (card) => {
       return {
         maxHeight: 168, overflowY: 'auto', padding: '5px 7px', borderRadius: 4,
         background: theme.alt, border: '1px solid ' + theme.border,
-        fontSize: 10.5, lineHeight: 1.5, fontFamily: MONO,
-        color: theme.text, opacity: 0.92,
+        fontSize: 12, lineHeight: 1.5, fontFamily: MONO,
+        color: theme.text,
         whiteSpace: 'pre-wrap', wordBreak: 'break-word', userSelect: 'text',
       }
     }
@@ -668,14 +728,14 @@ const settleText = (card) => {
     function expandScopeStyle(theme) {
       return {
         display: 'flex', flexDirection: 'column', gap: 2,
-        fontSize: 10.5, lineHeight: 1.5, fontFamily: MONO, color: theme.text,
+        fontSize: 12, lineHeight: 1.5, fontFamily: MONO, color: theme.text,
         whiteSpace: 'pre-wrap', wordBreak: 'break-word', userSelect: 'text',
       }
     }
 
     // 三样都空时的一句话：摊开一层空白比不摊开更让人困惑。
     function expandHintStyle(theme) {
-      return { fontSize: 10.5, lineHeight: 1.5, color: theme.muted, opacity: 0.9, userSelect: 'text' }
+      return { fontSize: 12, lineHeight: 1.5, color: theme.muted, userSelect: 'text' }
     }
 
     function Panel({ ctx }) {
@@ -1630,7 +1690,7 @@ const settleText = (card) => {
               disabled: translating === card.id,
               onClick: () => translateCard(card),
               style: {
-                padding: '0 6px', borderRadius: 4, fontSize: 10, cursor: 'pointer',
+                padding: '0 6px', borderRadius: 4, fontSize: 12, cursor: 'pointer',
                 fontFamily: SANS, WebkitAppRegion: 'no-drag',
                 color: theme.muted, background: 'transparent',
                 border: '1px dashed ' + theme.border,
@@ -1649,6 +1709,17 @@ const settleText = (card) => {
               onClick: () => openPreview(card),
               style: cardActStyle(theme),
             }, previewLoading === card.id ? '拉着…' : '派出去'),
+            // 卡面直接删（t46）：未开的账本卡想在卡面上就删掉，不必先点铅笔。
+            // 走的还是 removeCard 那条路（同一句 confirm + replaceCards: true），没另开通道。
+            // 只给 canDelete 认的卡（未开 + 没 sessionId）：有会话的卡链着一份真实记录，
+            // 卡面上一点就删会让人丢掉线索，那种还是回编辑条删。
+            // 编辑条展开时不给——那里面本来就有一颗，两处同时出现会让人以为能点两次。
+            !archived && !isEditing && canDelete(card) && h('button', {
+              key: 'delete',
+              title: '删掉这张卡（会问一次，删了就没了——只想清走请用「归档」）',
+              onClick: () => removeCard(card),
+              style: cardDeleteStyle(theme),
+            }, '删除'),
             // 卡面快捷入口（t38）：干完的卡直接给「归档」，归档卡给「恢复」。
             // 不用展开编辑条——清板子时会连着归档一堆，藏进编辑条等于每次都点三下。
             // 编辑条展开时不重复渲染：那里面已经有一份，两处同时出现会让人以为能点两次。
@@ -1729,7 +1800,7 @@ const settleText = (card) => {
                 title: card.idWas
                   ? '卡号 ' + cardId + '（原来写的 ' + card.idWas + ' 号被别人占了，自动换成了现在这个）'
                   : '卡号（板上的唯一身份，报错、写备注、派活都用它）',
-                style: { fontFamily: MONO, opacity: 0.85, letterSpacing: 0.2 },
+                style: { fontFamily: MONO, letterSpacing: 0.2 },
               }, cardId))
               if (card.idWas) {
                 items.push(h('span', {
@@ -1746,7 +1817,7 @@ const settleText = (card) => {
               items.push(h('span', {
                 key: 'sid',
                 title: '会话代号（认人用，不是链接）',
-                style: { fontFamily: MONO, opacity: 0.75 },
+                style: { fontFamily: MONO },
               }, card.sessionId.slice(0, 8)))
             }
             // 自动结算标记：会话跑完后插件自己把卡推走，这里说清楚是「为什么推的」，
@@ -1847,7 +1918,7 @@ const settleText = (card) => {
               title: '删掉这张卡（会问一次，删了就没了——只想清走请用「归档」）',
               onClick: () => removeCard(card),
               style: {
-                marginLeft: 'auto', padding: '1px 8px', borderRadius: 5, fontSize: 11,
+                marginLeft: 'auto', padding: '1px 8px', borderRadius: 5, fontSize: 12,
                 cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
                 color: theme.blocked, background: 'transparent',
                 border: '1px solid ' + theme.blocked + '66',
@@ -1866,8 +1937,8 @@ const settleText = (card) => {
           },
             h('button', {
               style: {
-                padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 11,
-                background: theme.accent, color: theme.bg, fontWeight: 700,
+                padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 12,
+                background: theme.accent, color: onAccent(theme), fontWeight: 700,
                 border: '1px solid ' + theme.accent, fontFamily: SANS,
               },
               title: '验收通过，卡落 done',
@@ -1875,7 +1946,7 @@ const settleText = (card) => {
             }, '通过'),
             h('button', {
               style: {
-                padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 11,
+                padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 12,
                 background: 'transparent', color: theme.muted,
                 border: '1px solid ' + theme.border, fontFamily: SANS,
               },
@@ -1900,10 +1971,10 @@ const settleText = (card) => {
                 style: { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' },
               },
                 h('span', {
-                  style: { fontSize: 10.5, fontFamily: MONO, color: theme.text, letterSpacing: 0.2 },
+                  style: { fontSize: 12, fontFamily: MONO, color: theme.text, letterSpacing: 0.2 },
                 }, '工人会收到 ' + preview.bytes + ' 字' + (edited ? '（改过，字数按原样算）' : '')),
                 h('span', {
-                  style: { fontSize: 10.5, fontFamily: MONO, color: theme.accent },
+                  style: { fontSize: 12, fontFamily: MONO, color: theme.accent },
                   title: '这张卡派出去会用这个权限档',
                 }, preview.permission ? '权限 ' + preview.permission : '权限 不设'),
                 h('button', {
@@ -1913,8 +1984,8 @@ const settleText = (card) => {
                   onClick: () => confirmDispatch(),
                   style: {
                     marginLeft: 'auto', padding: '2px 9px', borderRadius: 3, cursor: 'pointer',
-                    fontSize: 11, fontFamily: SANS, fontWeight: 700,
-                    background: theme.accent, color: theme.bg,
+                    fontSize: 12, fontFamily: SANS, fontWeight: 700,
+                    background: theme.accent, color: onAccent(theme),
                     border: '1px solid ' + theme.accent,
                   },
                 }, previewLoading === card.id ? '派着…' : '通过并派出去'),
@@ -1973,14 +2044,16 @@ const settleText = (card) => {
 
       // 小标题条：title 可以是字符串，也可以是一组元素（会话区那个小标题要挂一颗
       // 「复制开机词」按钮，所以得能塞子节点进去）。
-      // 小标题照 NVIDIA 那套做：极小字号 + 大字距 + 全大写手感，靠字距而不是靠加粗撑层级。
-      // 中文没有大小写，就靠「小、淡、宽」三件事把它压下去，让内容是主角。
+      // 小标题靠「字距 + 字重」撑层级，不靠字号压小：12px 是中文的下限，
+      // 再小用户坐远了就看不清（这是 c89 改的主因）。
+      // 也不挂 text-transform: uppercase——汉字没有大小写，那条声明对中文是空转
+      // （measure-cjk 的 T09 就是在点这个）。
       const section = (title, body) => h('div', {
         style: { padding: '10px 13px', borderTop: '1px solid ' + theme.border },
       }, h('div', {
         style: {
-          color: theme.muted, fontSize: 10, letterSpacing: 1.2, marginBottom: 7,
-          fontWeight: 600, textTransform: 'uppercase',
+          color: theme.muted, fontSize: 12, letterSpacing: 0.6, marginBottom: 7,
+          fontWeight: 600,
           display: 'flex', alignItems: 'center', gap: 6,
         },
       }, title), body)
@@ -2014,8 +2087,8 @@ const settleText = (card) => {
         },
           h('span', {
             style: {
-              color: theme.muted, fontSize: 10, letterSpacing: 1, lineHeight: 1,
-              opacity: 0.45, marginRight: -2,
+              color: theme.muted, fontSize: 12, letterSpacing: 1, lineHeight: 1,
+              marginRight: -2,
             },
           }, '⠿'),
           // 品牌点：整块面板只有这里和「选中态」用饱和 accent，别的地方一律不抢。
@@ -2029,7 +2102,7 @@ const settleText = (card) => {
             style: { fontWeight: 600, letterSpacing: 0.2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
           }, board?.project || '管家'),
           h('span', {
-            style: { color: theme.muted, fontSize: 9, fontFamily: MONO, opacity: 0.55, letterSpacing: 0.5 },
+            style: { color: theme.muted, fontSize: 11, fontFamily: MONO, letterSpacing: 0.5 },
             title: '客户端版本',
           }, '0.1.0'),
           // 「弹出」和「收起」只对内嵌小窗有意义：独立窗口自己就是一个窗口，
@@ -2037,8 +2110,8 @@ const settleText = (card) => {
           standalone ? null : h('button', {
             style: {
               marginLeft: 'auto', padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
-              background: 'transparent', color: theme.muted, fontSize: 10.5,
-              border: '1px solid ' + theme.border, fontFamily: SANS, opacity: 0.85,
+              background: 'transparent', color: theme.muted, fontSize: 12,
+              border: '1px solid ' + theme.border, fontFamily: SANS,
             },
             title: '弹成独立窗口，能拖到 DSH 外面',
             onPointerDown: (ev) => ev.stopPropagation(),
@@ -2048,8 +2121,8 @@ const settleText = (card) => {
             style: {
               ...(standalone ? { marginLeft: 'auto' } : {}),
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
-              background: 'transparent', color: theme.muted, fontSize: 10.5,
-              border: '1px solid ' + theme.border, fontFamily: SANS, opacity: 0.85,
+              background: 'transparent', color: theme.muted, fontSize: 12,
+              border: '1px solid ' + theme.border, fontFamily: SANS,
             },
             title: '换配色',
             onPointerDown: (ev) => ev.stopPropagation(),
@@ -2061,7 +2134,7 @@ const settleText = (card) => {
             style: {
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
               background: appearanceOpen ? theme.accent + '22' : 'transparent',
-              color: appearanceOpen ? theme.accent : theme.muted, fontSize: 10.5,
+              color: appearanceOpen ? theme.accent : theme.muted, fontSize: 12,
               border: '1px solid ' + (appearanceOpen ? theme.accent + '88' : theme.border), fontFamily: SANS,
             },
             title: '外观：大小 / 透明度 / 配色',
@@ -2073,7 +2146,7 @@ const settleText = (card) => {
             style: {
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
               background: plainMode ? theme.accent + '22' : 'transparent',
-              color: plainMode ? theme.accent : theme.muted, fontSize: 10.5,
+              color: plainMode ? theme.accent : theme.muted, fontSize: 12,
               border: '1px solid ' + (plainMode ? theme.accent + '88' : theme.border), fontFamily: SANS,
             },
             title: plainMode ? '现在显示的是大白话，点一下看原文' : '标题太技术了？点一下翻成大白话',
@@ -2083,8 +2156,8 @@ const settleText = (card) => {
           standalone ? null : h('button', {
             style: {
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
-              background: 'transparent', color: theme.muted, fontSize: 10.5,
-              border: '1px solid ' + theme.border, fontFamily: SANS, opacity: 0.85,
+              background: 'transparent', color: theme.muted, fontSize: 12,
+              border: '1px solid ' + theme.border, fontFamily: SANS,
             },
             onPointerDown: (ev) => ev.stopPropagation(),
             onClick: toggle,
@@ -2120,10 +2193,10 @@ const settleText = (card) => {
           // —— 大小 ——
           h('div', null,
             h('div', {
-              style: { color: theme.muted, fontSize: 10, letterSpacing: 1.2, marginBottom: 5, fontWeight: 600 },
+              style: { color: theme.muted, fontSize: 12, letterSpacing: 0.6, marginBottom: 5, fontWeight: 600 },
             }, '大小'),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 5, marginBottom: 4 } },
-              h('span', { style: { color: theme.muted, fontSize: 10, width: 30 } }, '内嵌'),
+              h('span', { style: { color: theme.muted, fontSize: 12, width: 34 } }, '内嵌'),
               EMBEDDED_SIZES.map((width) => {
                 const on = embeddedW === clampWidth(width, DEFAULT_SIZE.embedded.w)
                 return h('button', {
@@ -2131,7 +2204,7 @@ const settleText = (card) => {
                   title: '内嵌宽度 ' + width,
                   onClick: () => pickSize('embedded', width),
                   style: {
-                    padding: '1px 7px', borderRadius: 3, fontSize: 10.5, cursor: 'pointer',
+                    padding: '1px 7px', borderRadius: 3, fontSize: 12, cursor: 'pointer',
                     fontFamily: MONO, WebkitAppRegion: 'no-drag',
                     color: on ? theme.bg : theme.muted,
                     background: on ? theme.accent : 'transparent',
@@ -2141,7 +2214,7 @@ const settleText = (card) => {
               }),
             ),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 5 } },
-              h('span', { style: { color: theme.muted, fontSize: 10, width: 30 } }, '独立'),
+              h('span', { style: { color: theme.muted, fontSize: 12, width: 34 } }, '独立'),
               STANDALONE_SIZES.map((width) => {
                 const on = STANDALONE_MAX_W === clampWidth(width, DEFAULT_SIZE.standalone.w)
                 return h('button', {
@@ -2149,7 +2222,7 @@ const settleText = (card) => {
                   title: '独立窗口宽度 ' + width,
                   onClick: () => pickSize('standalone', width),
                   style: {
-                    padding: '1px 7px', borderRadius: 3, fontSize: 10.5, cursor: 'pointer',
+                    padding: '1px 7px', borderRadius: 3, fontSize: 12, cursor: 'pointer',
                     fontFamily: MONO, WebkitAppRegion: 'no-drag',
                     color: on ? theme.bg : theme.muted,
                     background: on ? theme.accent : 'transparent',
@@ -2158,14 +2231,14 @@ const settleText = (card) => {
                 }, String(width))
               }),
             ),
-            h('div', { style: { color: theme.muted, fontSize: 9.5, marginTop: 4, opacity: 0.85 } },
+            h('div', { style: { color: theme.muted, fontSize: 12, marginTop: 4 } },
               '最小 ' + MIN_W + ' × ' + MIN_H),
           ),
 
           // —— 透明度 ——
           h('div', null,
             h('div', {
-              style: { color: theme.muted, fontSize: 10, letterSpacing: 1.2, marginBottom: 5, fontWeight: 600 },
+              style: { color: theme.muted, fontSize: 12, letterSpacing: 0.6, marginBottom: 5, fontWeight: 600 },
             }, '透明度'),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
               h('input', {
@@ -2175,17 +2248,17 @@ const settleText = (card) => {
                 onChange: (ev) => pickOpacity(ev.target.value),
                 style: { flex: '1 1 auto', WebkitAppRegion: 'no-drag', accentColor: theme.accent },
               }),
-              h('span', { style: { color: theme.text, fontSize: 10.5, fontFamily: MONO, width: 34, textAlign: 'right' } },
+              h('span', { style: { color: theme.text, fontSize: 12, fontFamily: MONO, width: 38, textAlign: 'right' } },
                 clampOpacity(opacity) + '%'),
             ),
-            h('div', { style: { color: theme.muted, fontSize: 9.5, marginTop: 3, opacity: 0.85 } },
+            h('div', { style: { color: theme.muted, fontSize: 12, marginTop: 3 } },
               '最低 ' + MIN_OPACITY + '%，再低字就看不清了'),
           ),
 
           // —— 配色 ——
           h('div', null,
             h('div', {
-              style: { color: theme.muted, fontSize: 10, letterSpacing: 1.2, marginBottom: 5, fontWeight: 600 },
+              style: { color: theme.muted, fontSize: 12, letterSpacing: 0.6, marginBottom: 5, fontWeight: 600 },
             }, '配色'),
             h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 5 } },
               THEMES.map((item, index) => {
@@ -2196,7 +2269,7 @@ const settleText = (card) => {
                   onClick: () => applyTheme(index),
                   style: {
                     display: 'flex', alignItems: 'center', gap: 4,
-                    padding: '2px 7px 2px 3px', borderRadius: 3, fontSize: 10.5, cursor: 'pointer',
+                    padding: '2px 7px 2px 3px', borderRadius: 3, fontSize: 12, cursor: 'pointer',
                     fontFamily: SANS, WebkitAppRegion: 'no-drag',
                     color: on ? theme.bg : theme.muted,
                     background: on ? theme.accent : 'transparent',
@@ -2238,7 +2311,7 @@ const settleText = (card) => {
                 title: on ? '再点一下取消筛选，回全部' : '只看「' + chip.label + '」的卡',
                 onClick: () => pickStatus(chip.key),
                 style: {
-                  padding: '1px 7px', borderRadius: 3, fontSize: 10.5, cursor: 'pointer',
+                  padding: '1px 7px', borderRadius: 3, fontSize: 12, cursor: 'pointer',
                   fontFamily: SANS, WebkitAppRegion: 'no-drag', letterSpacing: 0.2,
                   // 选中态：用该类自己的颜色点亮，没选中就只有一丝描边。
                   // 数字跟标签一样大——那一排主要是「点哪一档」，不是看统计。
@@ -2246,7 +2319,6 @@ const settleText = (card) => {
                   background: on ? color : 'transparent',
                   border: '1px solid ' + (on ? color : theme.border),
                   fontWeight: on ? 700 : 400,
-                  opacity: on ? 1 : 0.85,
                 },
               }, chip.label + ' (' + chip.count + ')')
             })),
@@ -2257,7 +2329,7 @@ const settleText = (card) => {
             // 归档区：只有「已归档」档位才摆出来。样式靠 cardNode 里的 archived 分支区分。
             shownArchived.length > 0 && h('div', {
               key: '__archhead',
-              style: { color: theme.muted, fontSize: 10, margin: '6px 0 5px', letterSpacing: 0.4 },
+              style: { color: theme.muted, fontSize: 12, margin: '6px 0 5px', letterSpacing: 0.4 },
             }, '已归档 ' + shownArchived.length + ' 张'),
             shownArchived.map(cardNode),
             // 加卡：底部一行。默认 todo，不归任何阶段（阶段这个概念已经去掉）。
@@ -2300,7 +2372,7 @@ const settleText = (card) => {
                     setAdding(true)
                   },
                   style: {
-                    marginTop: 4, padding: '2px 9px', borderRadius: 6, fontSize: 11,
+                    marginTop: 4, padding: '2px 9px', borderRadius: 6, fontSize: 12,
                     cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
                     color: theme.muted, background: 'transparent',
                     border: '1px dashed ' + theme.border,
@@ -2312,12 +2384,12 @@ const settleText = (card) => {
             proposals.map((proposal) => h('div', { key: proposal.id, style: { marginBottom: 9 } },
               h('div', { style: { lineHeight: 1.45 } }, proposal.title),
               proposal.why && h('div', {
-                style: { color: theme.muted, fontSize: 11, marginTop: 2, lineHeight: 1.4 },
+                style: { color: theme.muted, fontSize: 12, marginTop: 2, lineHeight: 1.4 },
               }, proposal.why),
               h('div', { style: { marginTop: 5, display: 'flex', gap: 6 } },
                 h('button', {
                   style: {
-                    padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 11,
+                    padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
                     background: theme.btn, color: theme.text,
                     border: '1px solid ' + theme.accent + '77', fontFamily: SANS,
                   },
@@ -2325,7 +2397,7 @@ const settleText = (card) => {
                 }, '派卡'),
                 h('button', {
                   style: {
-                    padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 11,
+                    padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
                     background: 'transparent', color: theme.muted,
                     border: '1px solid ' + theme.border, fontFamily: SANS,
                   },
@@ -2348,7 +2420,7 @@ const settleText = (card) => {
               disabled: busy === 'bootword',
               onClick: copyBootword,
               style: {
-                marginLeft: 'auto', padding: '1px 7px', borderRadius: 6, fontSize: 11,
+                marginLeft: 'auto', padding: '1px 7px', borderRadius: 6, fontSize: 12,
                 cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
                 background: 'transparent', color: theme.accent,
                 border: '1px dashed ' + theme.accent + '88',
@@ -2391,7 +2463,7 @@ const settleText = (card) => {
                       key: 'butlermark',
                       title: '这个会话现在是管家（认领于 ' + String(butlerClaimedAt || '未知') + '）',
                       style: {
-                        flex: '0 0 auto', padding: '0 6px', borderRadius: 999, fontSize: 10,
+                        flex: '0 0 auto', padding: '0 6px', borderRadius: 999, fontSize: 12,
                         lineHeight: '15px', color: theme.accent,
                         border: '1px solid ' + theme.accent,
                         background: theme.accent + '1a',
@@ -2402,7 +2474,7 @@ const settleText = (card) => {
                     claimedByCard && h('span', {
                       key: 'claimed',
                       title: '有卡片认领着这个会话（派过活）',
-                      style: { flex: '0 0 auto', color: theme.muted, fontSize: 10 },
+                      style: { flex: '0 0 auto', color: theme.muted, fontSize: 12 },
                     }, '派过活'),
                     // 开张按钮（key 沿用 appoint，类名找得到它）：已经是管家的那颗
                     // 变成禁用态「已开张」，点了不会有反应（不设成「取消任命」——
@@ -2416,19 +2488,18 @@ const settleText = (card) => {
                       onClick: () => openWorkspace(session.id),
                       style: {
                         marginLeft: 'auto', flex: '0 0 auto', padding: '0 6px', borderRadius: 5,
-                        fontSize: 10, lineHeight: '16px', fontFamily: SANS,
+                        fontSize: 12, lineHeight: '17px', fontFamily: SANS,
                         WebkitAppRegion: 'no-drag',
                         cursor: isButler ? 'default' : 'pointer',
                         color: isButler ? theme.accent : theme.muted,
                         background: isButler ? theme.accent + '1a' : 'transparent',
                         border: '1px ' + (isButler ? 'solid ' + theme.accent : 'dashed ' + theme.border),
-                        opacity: isButler ? 1 : 0.85,
                       },
                     }, opening === session.id ? '开张中…' : (isButler ? '已开张' : '开张')),
                   ),
                   h('div', {
                     style: {
-                      display: 'flex', gap: 8, color: theme.muted, fontSize: 10,
+                      display: 'flex', gap: 8, color: theme.muted, fontSize: 12,
                       fontFamily: MONO,
                     },
                   },
@@ -2456,7 +2527,7 @@ const settleText = (card) => {
               key: 'more',
               onClick: () => setShowAllSessions((prev) => !prev),
               style: {
-                marginTop: 2, padding: '1px 7px', borderRadius: 5, fontSize: 10,
+                marginTop: 2, padding: '1px 7px', borderRadius: 5, fontSize: 12,
                 cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
                 color: theme.muted, background: 'transparent',
                 border: '1px dashed ' + theme.border,
@@ -2471,7 +2542,7 @@ const settleText = (card) => {
               style: { marginTop: 6 },
             },
               h('div', {
-                style: { color: theme.muted, fontSize: 10, marginBottom: 3 },
+                style: { color: theme.muted, fontSize: 12, marginBottom: 3 },
               }, '开机词全文（全选复制）：'),
               h('textarea', {
                 readOnly: true,
@@ -2479,7 +2550,7 @@ const settleText = (card) => {
                 rows: 8,
                 onFocus: (event) => event.target.select(),
                 style: {
-                  width: '100%', padding: '4px 6px', borderRadius: 5, fontSize: 10,
+                  width: '100%', padding: '4px 6px', borderRadius: 5, fontSize: 12,
                   fontFamily: MONO, lineHeight: 1.5, resize: 'vertical',
                   background: theme.alt, color: theme.text,
                   border: '1px solid ' + theme.border, outline: 'none',

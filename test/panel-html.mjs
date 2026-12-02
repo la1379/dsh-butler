@@ -16,6 +16,7 @@
 // 全程只在内存里造板，不碰真实 board.json（结尾比一次 sha256）。
 import { readFileSync } from 'node:fs'
 import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
+import { skip } from './_lib/assert.mjs'
 
 globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
@@ -66,6 +67,8 @@ check('client.js 里有归档白名单（canArchive 只认 done）',
   /const canArchive = \(card\) => String\(card\?\.status \?\? 'todo'\) === 'done'/.test(clientSource))
 check('client.js 里有归档标记判断（isArchived 认 archivedAt）',
   /const isArchived = \(card\) => Boolean\(card\?\.archivedAt\)/.test(clientSource))
+check('client.js 里有个口子判断（canDelete：未开 + 没 sessionId 才给卡面删除）',
+  /const canDelete = \(card\) => !card\?\.sessionId && String\(card\?\.status \?\? 'todo'\) === 'todo'/.test(clientSource))
 check('client.js 里有排序键（STATUS_ORDER 五档）',
   /const STATUS_ORDER = \['doing', 'review', 'blocked', 'todo', 'done'\]/.test(clientSource))
 check('client.js 里有筛选档位键（dsh-butler:status）', /dsh-butler:status/.test(clientSource))
@@ -80,9 +83,11 @@ check('client.js 全文件只有一处 fetch(', (clientSource.match(/fetch\(/g) 
 check('client.js 零 CSS 类（没有 className）', !/className/.test(clientSource))
 check('client.js 卡片行靠 borderLeft 认（3px solid）', /borderLeft: '3px solid '/.test(clientSource))
 check('client.js 归档卡靠虚线认（3px dashed）', /borderLeft: '3px dashed '/.test(clientSource))
-check('client.js 有四套配色（THEMES 四个 id）',
-  ['onyx', 'indigo', 'ember', 'rtm'].every((id) => new RegExp("id: '" + id + "'").test(clientSource)))
-check('client.js 里 review 色统一走青蓝（#38bdf8）', /review: '#38bdf8'/.test(clientSource))
+check('client.js 有六套配色（THEMES 六个 id：onyx + 四套深色 + 一套浅色）',
+  ['onyx', 'jade', 'ink', 'pine', 'night', 'mist'].every((id) => new RegExp("id: '" + id + "'").test(clientSource)))
+check('旧的 indigo / ember / rtm 三套已经删掉，不保留',
+  ['indigo', 'ember', 'rtm'].every((id) => !new RegExp("id: '" + id + "'").test(clientSource)))
+check('client.js 里 review 色统一走青蓝（#7db1ca）', /review: '#7db1ca'/.test(clientSource))
 check('client.js 里有空态文案表（EMPTY_BY_STATUS）', /const EMPTY_BY_STATUS = \{/.test(clientSource))
 check('client.js 里空态文案按档位算（emptyText）', /function emptyText\(cards, filter\)/.test(clientSource))
 check('空态里保留「板上的卡都归档了」指路', /板上的卡都归档了，点「已归档」看/.test(clientSource))
@@ -238,7 +243,9 @@ const promptCalls = []
 let promptReply = '原因写这里'
 globalThis.prompt = (message) => { promptCalls.push(String(message)); return promptReply }
 let confirmReply = true
-globalThis.confirm = () => confirmReply
+// 记下每次 confirm 的文案：t46 之后卡面上也能删卡，两处都得是同一句问话。
+const confirmCalls = []
+globalThis.confirm = (message) => { confirmCalls.push(String(message)); return confirmReply }
 
 // ————————————————————————————————————————————————
 // 五、加载 client.js，从 createRoot.render 抓 Panel
@@ -337,10 +344,13 @@ const edgeColor = (row) => String(row?.props?.style?.borderLeft ?? '').toLowerCa
 
 // 第 1 层（卡面）的按钮：铅笔 + 归档/恢复 + 翻成人话。
 const faceBtns = (row) => buttonsOf(row?.props?.children?.[0]).map(text)
-// 编辑条：唯一那个「直接子节点里有『删除』」的 div（删除只在这一处渲染）。
+// 编辑条：直接子节点里同时有「删除」和「收起」的那个 div。
+// t46 起卡面（第 1 层）也有一颗「删除」，只靠「有删除」认会把卡面那行错认成编辑条，
+// 所以这里多要一颗「收起」——它只在编辑条里出现。
 const editBarOf = (row) => walk(row).find((n) => n.type === 'div'
   && Array.isArray(n.props?.children)
-  && n.props.children.some((kid) => kid && kid.type === 'button' && text(kid) === '删除'))
+  && n.props.children.some((kid) => kid && kid.type === 'button' && text(kid) === '删除')
+  && n.props.children.some((kid) => kid && kid.type === 'button' && text(kid) === '收起'))
 const editBtns = (row) => { const bar = editBarOf(row); return bar ? walk(bar).filter((n) => n.type === 'button').map(text) : [] }
 // 所有卡片行（板上 + 归档）：归档视图下只有虚线行，所以不能只看 cardRows()。
 const allRows = () => [...cardRows(), ...archivedRows()]
@@ -393,12 +403,12 @@ check('排序：done 沉底', badgeText(rows.at(-1)) === '已收', badgeText(row
 check('排序结果跟 client.js 的 STATUS_ORDER 对得上',
   rows.map(badgeText).join('|') === renderedLive().map((card) => STATUS_LABEL[card.status]).join('|'))
 check('每行都有状态胶囊', rows.every((row) => statusBadge(row) !== undefined))
-check('doing 卡的左边框是 doing 色（#d9a441）', edgeColor(rows[0]) === '3px solid #d9a441', edgeColor(rows[0]))
-check('review 卡的左边框是 review 色（#38bdf8）', edgeColor(rows[1]) === '3px solid #38bdf8', edgeColor(rows[1]))
-check('blocked 卡的左边框是 blocked 色（#e5534b）', edgeColor(rows[2]) === '3px solid #e5534b', edgeColor(rows[2]))
-check('doing 卡的状态胶囊带 doing 色', badgeColor(rows[0]) === '#d9a441', badgeColor(rows[0]))
-check('review 卡的状态胶囊带 review 色', badgeColor(rows[1]) === '#38bdf8', badgeColor(rows[1]))
-check('blocked 卡的状态胶囊带 blocked 色', badgeColor(rows[2]) === '#e5534b', badgeColor(rows[2]))
+check('doing 卡的左边框是 doing 色（#c4a671）', edgeColor(rows[0]) === '3px solid #c4a671', edgeColor(rows[0]))
+check('review 卡的左边框是 review 色（#7db1ca）', edgeColor(rows[1]) === '3px solid #7db1ca', edgeColor(rows[1]))
+check('blocked 卡的左边框是 blocked 色（#d59c95）', edgeColor(rows[2]) === '3px solid #d59c95', edgeColor(rows[2]))
+check('doing 卡的状态胶囊带 doing 色', badgeColor(rows[0]) === '#c4a671', badgeColor(rows[0]))
+check('review 卡的状态胶囊带 review 色', badgeColor(rows[1]) === '#7db1ca', badgeColor(rows[1]))
+check('blocked 卡的状态胶囊带 blocked 色', badgeColor(rows[2]) === '#d59c95', badgeColor(rows[2]))
 
 // ————————————————————————————————————————————————
 // 九、验收闸：review 卡才出「通过」「打回」
@@ -648,10 +658,14 @@ check('有「已归档」chip（张数挂在上面）', archChip !== undefined, 
 await act(() => archChip.props.onClick())
 check('点「已归档」chip：归档卡出现在列表里', archivedRows().length === 1, 'rows=' + archivedRows().length)
 check('归档卡用虚线左边框（3px dashed + muted）',
-  String(archivedRows()[0]?.props?.style?.borderLeft ?? '').toLowerCase() === '3px dashed #7f8b92',
+  String(archivedRows()[0]?.props?.style?.borderLeft ?? '').toLowerCase() === '3px dashed #cddcea',
   String(archivedRows()[0]?.props?.style?.borderLeft))
-check('归档卡压低透明度（opacity 0.45）', Number(archivedRows()[0]?.props?.style?.opacity) === 0.45,
-  String(archivedRows()[0]?.props?.style?.opacity))
+// c89：归档卡原来压 opacity 0.45 表示「收进档案了」，但压暗等于把 muted 从 4.75:1 拉回 3.6:1，
+// 坐远了根本看不清。现在靠「虚线 + 中性描边」区分层级，不再压暗。这条断言盯的就是别再压回去。
+const archivedOpacity = archivedRows()[0]?.props?.style?.opacity
+check('归档卡不再压暗（opacity 不 <1，压暗会把摘要压到 4.5:1 以下）',
+  archivedOpacity === undefined || Number(archivedOpacity) === 1,
+  String(archivedOpacity))
 check('归档卡带「已归档」胶囊', walk(archivedRows()[0]).some((n) => n.type === 'span' && text(n) === '已归档'))
 check('归档区有「已归档 ' + ARCH.length + ' 张」小标题', text(tree).includes('已归档 ' + ARCH.length + ' 张'))
 check('筛「已归档」时板上的卡不出现', rowOfTitle('干完还没归档的活') === undefined)
@@ -900,23 +914,30 @@ await act(() => chipOf('全部 (' + LIVE.length + ')').props.onClick())
 check('恢复板子：回全部视图', cardRows().length === LIVE.length, 'rows=' + cardRows().length)
 
 // ————————————————————————————————————————————————
-// 十六、四套配色
+// 十六、六套配色
 // ————————————————————————————————————————————————
-const themeBtn = () => nodes().find((n) => n.type === 'button' && ['曜石', '靛蓝', '朱砂', '监控'].includes(text(n)))
+const THEME_NAMES = ['曜石', '翠玉', '墨蓝', '松绿', '靛夜', '雾蓝']
+const themeBtn = () => nodes().find((n) => n.type === 'button' && THEME_NAMES.includes(text(n)))
 check('顶栏有换配色按钮，当前是「曜石」', text(themeBtn()) === '曜石', String(text(themeBtn())))
 await act(() => themeBtn().props.onClick())
-check('点一次变「靛蓝」', text(themeBtn()) === '靛蓝', String(text(themeBtn())))
-check('配色存进 localStorage（dsh-butler:theme=indigo）', storage.get('dsh-butler:theme') === 'indigo',
+check('点一次变「翠玉」', text(themeBtn()) === '翠玉', String(text(themeBtn())))
+check('配色存进 localStorage（dsh-butler:theme=jade）', storage.get('dsh-butler:theme') === 'jade',
   String(storage.get('dsh-butler:theme')))
-check('换配色后卡片边框跟着换（靛蓝的 review = #4ec9d8）',
-  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid #4ec9d8',
+check('换配色后卡片边框跟着换（翠玉的 review = #98c2cc）',
+  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid #98c2cc',
   edgeColor(cardRows().find((row) => badgeText(row) === '待验收')))
 await act(() => themeBtn().props.onClick())
-check('再点变「朱砂」', text(themeBtn()) === '朱砂', String(text(themeBtn())))
+check('再点变「墨蓝」', text(themeBtn()) === '墨蓝', String(text(themeBtn())))
 await act(() => themeBtn().props.onClick())
-check('再点变「监控」', text(themeBtn()) === '监控', String(text(themeBtn())))
+check('再点变「松绿」', text(themeBtn()) === '松绿', String(text(themeBtn())))
 await act(() => themeBtn().props.onClick())
-check('第四套之后循环回「曜石」', text(themeBtn()) === '曜石', String(text(themeBtn())))
+check('再点变「靛夜」', text(themeBtn()) === '靛夜', String(text(themeBtn())))
+await act(() => themeBtn().props.onClick())
+check('再点变「雾蓝」（唯一一套浅色）', text(themeBtn()) === '雾蓝', String(text(themeBtn())))
+check('浅色那套也存进 localStorage（dsh-butler:theme=mist）', storage.get('dsh-butler:theme') === 'mist',
+  String(storage.get('dsh-butler:theme')))
+await act(() => themeBtn().props.onClick())
+check('六套之后循环回「曜石」', text(themeBtn()) === '曜石', String(text(themeBtn())))
 check('主题回到 onyx', storage.get('dsh-butler:theme') === 'onyx', String(storage.get('dsh-butler:theme')))
 
 // ————————————————————————————————————————————————
@@ -941,9 +962,9 @@ const parsedThemes = themeEntries.map((block) => {
   }
 })
 
-check('THEMES 解析出四套', parsedThemes.length === 4, 'got=' + parsedThemes.length)
-check('四套 id 还是 onyx / indigo / ember / rtm',
-  parsedThemes.map((t) => t.id).join(',') === 'onyx,indigo,ember,rtm',
+check('THEMES 解析出六套', parsedThemes.length === 6, 'got=' + parsedThemes.length)
+check('六套 id 是 onyx / jade / ink / pine / night / mist（onyx 必须排第一，默认主题靠 THEMES[0]）',
+  parsedThemes.map((t) => t.id).join(',') === 'onyx,jade,ink,pine,night,mist',
   parsedThemes.map((t) => t.id).join(','))
 check('每套都有 surface 字段', parsedThemes.every((t) => /^#[0-9a-fA-F]{6}$/.test(String(t.surface))),
   parsedThemes.map((t) => t.id + '=' + t.surface).join(' '))
@@ -958,22 +979,29 @@ const relLum = (hexColor) => {
   const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16))
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
 }
-check('每套都是 bg < surface < alt（页面底 < 卡片面 < 顶栏）',
-  parsedThemes.every((t) => relLum(t.bg) < relLum(t.surface) && relLum(t.surface) < relLum(t.alt)),
-  parsedThemes.map((t) => t.id + ':' + [t.bg, t.surface, t.alt].map((v) => relLum(v).toFixed(3)).join('<')).join(' '))
+// 方向按深浅分流：深色套 bg < surface < alt，浅色套（雾蓝）反过来 bg > surface > alt。
+// 判深浅的办法不写死 id，用「bg 够不够亮」自己判——以后再加浅色套不用回来改这张表。
+const isLightTheme = (t) => relLum(t.bg) > 0.6
+check('每套都是深色 bg < surface < alt、浅色 bg > surface > alt（页面底 / 卡片面 / 顶栏三档不糊）',
+  parsedThemes.every((t) => (isLightTheme(t)
+    ? relLum(t.bg) > relLum(t.surface) && relLum(t.surface) > relLum(t.alt)
+    : relLum(t.bg) < relLum(t.surface) && relLum(t.surface) < relLum(t.alt))),
+  parsedThemes.map((t) => t.id + ':' + [t.bg, t.surface, t.alt].map((v) => relLum(v).toFixed(3)).join(isLightTheme(t) ? '>' : '<')).join(' '))
 // 真实面板上量到的是 18.5 / 12.9（0-255 刻度）。只剩 18 和 13 的差，肉眼分不出两层，
 // 整屏糊成一片黑——这就是 c76 要治的病。所以下限不再是「>8 就算分得开」，
 // 而是 bg→surface 至少 22、surface→alt 至少 26：卡片面和顶栏都得明显亮出一档。
-check('每套相邻两层的亮度差都够（bg→surface ≥ 22、surface→alt ≥ 26，0-255 刻度）',
-  parsedThemes.every((t) => (relLum(t.surface) - relLum(t.bg)) * 255 >= 22
-    && (relLum(t.alt) - relLum(t.surface)) * 255 >= 26),
+// 浅色套方向相反，比的是绝对差（不能取负，取负就永远过不了、也就等于把这条废掉）。
+check('每套相邻两层的亮度差都够（bg→surface ≥ 22、surface→alt ≥ 26，0-255 刻度，浅色取绝对值）',
+  parsedThemes.every((t) => Math.abs(relLum(t.surface) - relLum(t.bg)) * 255 >= 22
+    && Math.abs(relLum(t.alt) - relLum(t.surface)) * 255 >= 26),
   parsedThemes.map((t) => t.id + ':'
-    + ((relLum(t.surface) - relLum(t.bg)) * 255).toFixed(1) + '/'
-    + ((relLum(t.alt) - relLum(t.surface)) * 255).toFixed(1)).join(' '))
-// 页面底也不能再是「纯黑一片」：原来的 #0a0c0d 只有 11.6，抬完应该到 18 以上。
-check('每套的页面底不再压到纯黑（bg 相对亮度 > 15，0-255 刻度）',
-  parsedThemes.every((t) => relLum(t.bg) * 255 > 15),
-  parsedThemes.map((t) => t.id + ':' + (relLum(t.bg) * 255).toFixed(1)).join(' '))
+    + (Math.abs(relLum(t.surface) - relLum(t.bg)) * 255).toFixed(1) + '/'
+    + (Math.abs(relLum(t.alt) - relLum(t.surface)) * 255).toFixed(1)).join(' '))
+// 深色套的页面底也不能再是「纯黑一片」：原来的 #0a0c0d 只有 11.6，抬完应该到 18 以上。
+// 浅色套这条恒真（bg 本来就亮），但留着不删——它管的是深色那五套，删了就等于放弃深色的守门。
+check('每套的页面底不再压到纯黑（深色 bg 相对亮度 > 15，0-255 刻度）',
+  parsedThemes.filter((t) => !isLightTheme(t)).every((t) => relLum(t.bg) * 255 > 15),
+  parsedThemes.filter((t) => !isLightTheme(t)).map((t) => t.id + ':' + (relLum(t.bg) * 255).toFixed(1)).join(' '))
 
 // 卡片面：不是 transparent，且就是当前这套配色的 surface / alt。
 // done 卡用 alt（比普通卡再亮一档，表示「翻过去了」），归档卡用 surface。
@@ -1065,9 +1093,9 @@ check('点「外观」后浮层出现', nodes().some((n) => text(n) === '透明�
 check('浮层有「大小」一组', nodes().some((n) => text(n) === '大小'))
 check('浮层有「透明度」一组', nodes().some((n) => text(n) === '透明度'))
 check('浮层有「配色」一组', nodes().some((n) => text(n) === '配色'))
-check('浮层四套配色都在（色块 + 名字）',
-  ['曜石', '靛蓝', '朱砂', '监控'].every((name) => themePick(name) !== undefined),
-  ['曜石', '靛蓝', '朱砂', '监控'].filter((name) => themePick(name) === undefined).join(','))
+check('浮层六套配色都在（色块 + 名字）',
+  THEME_NAMES.every((name) => themePick(name) !== undefined),
+  THEME_NAMES.filter((name) => themePick(name) === undefined).join(','))
 check('浮层写明保底尺寸', text(tree).includes('最小 280 × 420'))
 
 // 内嵌档位：330 → 400 → 280
@@ -1106,14 +1134,14 @@ check('透明度低于保底（30）仍是 0.6，不许糊成看不见',
 await act(() => opacityInput().props.onChange({ target: { value: '100' } }))
 check('透明度拉回 100：外壳恢复不透明', tree.props?.style?.opacity === '1.0', String(tree.props?.style?.opacity))
 
-// 配色：浮层里选靛蓝，卡片边框与顶栏按钮文字都得跟着走（两条路同一个状态）
-await act(() => themePick('靛蓝').props.onClick())
-check('浮层选靛蓝：卡片左边框变靛蓝 review 色',
-  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid #4ec9d8',
+// 配色：浮层里选墨蓝，卡片边框与顶栏按钮文字都得跟着走（两条路同一个状态）
+await act(() => themePick('墨蓝').props.onClick())
+check('浮层选墨蓝：卡片左边框变墨蓝 review 色',
+  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid #8dbbc7',
   edgeColor(cardRows().find((row) => badgeText(row) === '待验收')))
-check('浮层选靛蓝：顶栏那颗轮换按钮文字也变靛蓝',
-  nodes().some((n) => n.type === 'button' && n.props?.title === '换配色' && text(n) === '靛蓝'))
-check('浮层选靛蓝：写进 localStorage', storage.get('dsh-butler:theme') === 'indigo', storage.get('dsh-butler:theme'))
+check('浮层选墨蓝：顶栏那颗轮换按钮文字也变墨蓝',
+  nodes().some((n) => n.type === 'button' && n.props?.title === '换配色' && text(n) === '墨蓝'))
+check('浮层选墨蓝：写进 localStorage', storage.get('dsh-butler:theme') === 'ink', storage.get('dsh-butler:theme'))
 
 // 关浮层：点浮层内部不该关、点外面（挡板）该关、按 Esc 该关、再点按钮该关
 const popLayer = () => nodes().find((n) => n.props?.style?.zIndex === 2 && typeof n.props?.onClick === 'function')
@@ -1285,6 +1313,140 @@ storage.delete('dsh-butler:expanded')
 states.length = 0
 effectsRun.clear()
 await paint()
+
+// ————————————————————————————————————————————————
+// 二十点五、卡面「删除」（t46）：未开 + 没 sessionId 才给，走同一条 removeCard
+// ————————————————————————————————————————————————
+// 用户原话：「未开的卡不能直接删卡」。以前想删一张未开卡得点铅笔、进编辑条、再点删除，
+// 三个动作，而且编辑条里全是状态按钮，手一抖就点成「在做」。
+//
+// 只在卡面（第 1 层）补一颗「删除」，条件收在 canDelete 里：未开 + 没有 sessionId。
+// 有 sessionId 的未开卡是「派过又被退回未开」，它链着一个真实会话，卡面上一点就删
+// 会让人失去会话线索——那种还是进编辑条删（同一个 removeCard，只是多看一眼）。
+//
+// 这几条盯三件事：卡面有没有这颗、有没有多给、点下去是不是走的同一条路。
+const FACE_DELETE = '删除'
+const faceDeletes = () => cardRows().filter((row) => faceBtns(row).includes(FACE_DELETE))
+// onyx 的 blocked 色值。十六点五 那段只解析了 bg/surface/alt，这里就地取一次，
+// 不动那段已有的解析（那段的断言全靠它）。取不到就是 undefined，下面的样式断言会跟着红。
+const ONYX_BLOCKED = (clientSource.match(/id: 'onyx'[\s\S]*?blocked: '(#[0-9a-fA-F]{6})'/) ?? [])[1]
+check('取得 onyx 的 blocked 色值（后面样式断言的分母）', /^#[0-9a-f]{6}$/i.test(String(ONYX_BLOCKED)),
+  String(ONYX_BLOCKED))
+
+check('未开的卡（没 sessionId）卡面上有「删除」',
+  faceBtns(rowOfTitle('没白话的老卡')).includes(FACE_DELETE),
+  JSON.stringify(faceBtns(rowOfTitle('没白话的老卡'))))
+// 跟「派出去」并排：派出去在左、删除紧挨着它在右（派活是主动作，删是危险动作放右边）。
+check('「删除」紧挨在「派出去」右边（并排，不隔别的按钮）', (() => {
+  const btns = faceBtns(rowOfTitle('没白话的老卡'))
+  return btns.indexOf('派出去') >= 0 && btns.indexOf(FACE_DELETE) === btns.indexOf('派出去') + 1
+})(), JSON.stringify(faceBtns(rowOfTitle('没白话的老卡'))))
+// 样式跟编辑条那颗一个口径（theme.blocked 文字 + blocked+66 描边 + 透明底），
+// 字号不低于 12px——卡面这一行本来就挤，再小就看不清了。
+check('「删除」样式跟编辑条那颗同一个口径（blocked 文字 / blocked 描边 / 透明底 / 12px）', (() => {
+  const style = faceBtnOf(rowOfTitle('没白话的老卡'), FACE_DELETE)?.props?.style ?? {}
+  return style.color === ONYX_BLOCKED
+    && style.border === '1px solid ' + ONYX_BLOCKED + '66'
+    && style.background === 'transparent'
+    && Number(style.fontSize) >= 12
+})(), JSON.stringify(faceBtnOf(rowOfTitle('没白话的老卡'), FACE_DELETE)?.props?.style))
+
+// 别的状态一颗都不给：删除是未开账本卡的口子，不是通用按钮。
+check('doing / review / blocked / done 卡卡面上都没有「删除」',
+  ['带会话的在做卡', '待验收的卡', '卡住的卡', '干完还没归档的活']
+    .every((title) => !faceBtns(rowOfTitle(title)).includes(FACE_DELETE)),
+  ['带会话的在做卡', '待验收的卡', '卡住的卡', '干完还没归档的活']
+    .map((title) => title + '=' + faceBtns(rowOfTitle(title)).join('/')).join(' '))
+// 编辑条开着的时候卡面那颗要收起：编辑条里本来就有一颗，两处同时出现会让人以为能点两次。
+pencilOf(rowOfTitle('没白话的老卡')).props.onClick()
+await paint()
+check('展开编辑条后卡面上那颗「删除」收起（编辑条里本来就有一颗）',
+  !faceBtns(rowOfTitle('没白话的老卡')).includes(FACE_DELETE),
+  JSON.stringify(faceBtns(rowOfTitle('没白话的老卡'))))
+check('展开编辑条后编辑条里那颗「删除」还在（收起的是卡面那颗，不是编辑条那颗）',
+  editBtns(editingRow()).includes(FACE_DELETE), JSON.stringify(editBtns(editingRow())))
+buttonOf('收起').props.onClick()
+await paint()
+
+// 派过又被退回未开的卡：照样能派、但卡面不给「删除」，只能进编辑条删。
+const BACK_TO_TODO_TITLE = '派过又退回未开的卡'
+board.cards = [...board.cards, {
+  id: 'q1', title: BACK_TO_TODO_TITLE, status: 'todo', sessionId: 'session-back0001',
+}]
+await paint()
+check('有 sessionId 的未开卡，卡面上没有「删除」',
+  !faceBtns(rowOfTitle(BACK_TO_TODO_TITLE)).includes(FACE_DELETE),
+  JSON.stringify(faceBtns(rowOfTitle(BACK_TO_TODO_TITLE))))
+check('有 sessionId 的未开卡照样能「派出去」（门只挡删除，不挡派活）',
+  faceBtns(rowOfTitle(BACK_TO_TODO_TITLE)).includes('派出去'),
+  JSON.stringify(faceBtns(rowOfTitle(BACK_TO_TODO_TITLE))))
+check('全板卡面「删除」数 = 未开且没 sessionId 的卡数（2 张未开里有 1 张有会话 → 1 颗）',
+  faceDeletes().length === 1, 'got=' + faceDeletes().length + ' rows=' + JSON.stringify(faceDeletes().map(badgeText)))
+
+// —— 点卡面「删除」：还是 removeCard 那条路（先问一句，再整表替换）——
+// 文案必须跟编辑条那颗一字不差：两处删卡，用户听到的得是同一句话。
+const DELETE_CONFIRM = '删掉这张卡？\n没白话的老卡\n\n会话不会被删，只是不再挂在管家板上。'
+confirmCalls.length = 0
+requests.length = 0
+confirmReply = true
+await act(() => faceBtnOf(rowOfTitle('没白话的老卡'), FACE_DELETE).props.onClick())
+check('点卡面「删除」先问一次 confirm', confirmCalls.length === 1, 'got=' + confirmCalls.length)
+check('卡面删除问的话跟编辑条那颗一字不差', confirmCalls[0] === DELETE_CONFIRM, JSON.stringify(confirmCalls[0]))
+const faceDelReq = lastPost('board')
+check('卡面删除发的还是 POST api/board（没另开删除通道）',
+  faceDelReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('卡面删除也带 replaceCards: true（后端默认按 id 合并，少发一张不等于删一张）',
+  faceDelReq?.body?.replaceCards === true, String(faceDelReq?.body?.replaceCards))
+check('卡面删除后整表少一张', (faceDelReq?.body?.cards ?? []).length === board.cards.length - 1,
+  'len=' + (faceDelReq?.body?.cards ?? []).length)
+check('卡面删除删掉的正是刚点的那张', (faceDelReq?.body?.cards ?? []).every((card) => card.id !== 'c3'),
+  JSON.stringify((faceDelReq?.body?.cards ?? []).map((card) => card.id)))
+
+// confirm 回 false：一个请求都不发（不许绕过确认）
+await paint()
+confirmReply = false
+confirmCalls.length = 0
+requests.length = 0
+await act(() => faceBtnOf(rowOfTitle('没白话的老卡'), FACE_DELETE).props.onClick())
+check('卡面删除 confirm 回 false：一个请求都不发', requests.length === 0,
+  JSON.stringify(requests.map((r) => r.url)))
+confirmReply = true
+
+// 收拾：把临时那张退回未开的卡拿掉
+board.cards = board.cards.filter((card) => card.id !== 'q1')
+states.length = 0
+effectsRun.clear()
+await paint()
+
+// 真板：卡面「删除」数必须正好等于「未开 + 没 sessionId」的张数。
+// 这条是把 canDelete 的两半（状态、会话）跟渲染真的对上——只靠假板验不到板子上
+// 有没有多冒出一颗。板上有真数据才谈得上，分享出去的仓库里没有板就跳过。
+if (REAL_BOARD.source === 'none' || !Array.isArray(REAL_BOARD.board?.cards)) {
+  skip('真板上卡面「删除」数 = 未开且没 sessionId 的卡数', '仓库里没有可当真实板用的 json')
+} else {
+  const realCards = REAL_BOARD.board.cards
+  const expectedDeletes = realCards.filter((card) => !card.archivedAt
+    && !card.sessionId && String(card.status ?? 'todo') === 'todo').length
+  const savedCardsForReal = board.cards.slice()
+  board.cards = realCards.slice()
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  const liveReal = realCards.filter((card) => !card.archivedAt).length
+  check('换真板渲染：行数 = 板上的卡（' + liveReal + ' 行）', cardRows().length === liveReal,
+    'rows=' + cardRows().length)
+  check('真板上卡面「删除」数 = 未开且没 sessionId 的卡数（' + expectedDeletes + ' 颗）',
+    faceDeletes().length === expectedDeletes,
+    'got=' + faceDeletes().length + ' vs ' + expectedDeletes)
+  check('真板上「删除」一颗都没落在有 sessionId 的卡上', faceDeletes().every((row) => {
+    const badge = walk(row).find((n) => n.type === 'span' && LABELS.includes(text(n)))
+    return text(badge) === '未开'
+  }), JSON.stringify(faceDeletes().map(badgeText)))
+  board.cards = savedCardsForReal
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+}
 
 // ————————————————————————————————————————————————
 // 二十一、收尾：真实 board.json 一个字节没动

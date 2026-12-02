@@ -748,7 +748,7 @@ check('「管家」胶囊带 accent 色', String(butlerChips[0]?.props?.style?.c
 // 整行高亮：管家那行左边框是 accent 实线，别的行是 transparent
 const sessionRows = nodes().filter((n) => String(n.props?.style?.borderLeft ?? '').includes('2px solid'))
 check('管家那一行整行有左边框高亮（accent）', sessionRows.some(
-  (n) => String(n.props.style.borderLeft).includes('#76b900'),
+  (n) => String(n.props.style.borderLeft).includes('#7abb09'),
 ), JSON.stringify(sessionRows.map((n) => n.props.style.borderLeft)))
 check('非管家那几行左边框是透明的（不整屏染色）', sessionRows.filter(
   (n) => String(n.props.style.borderLeft).includes('transparent'),
@@ -1001,7 +1001,7 @@ const shellRows = () => shellNodes().filter((n) => String(n.props?.style?.border
 check('会话区列的是全部会话（' + shellSessions.length + ' 行）',
   shellRows().length === shellSessions.length, 'got=' + shellRows().length)
 check('管家那一行整行高亮（accent 左边框）',
-  shellRows().some((n) => String(n.props.style.borderLeft).includes('#76b900')),
+  shellRows().some((n) => String(n.props.style.borderLeft).includes('#7abb09')),
   JSON.stringify(shellRows().map((n) => n.props.style.borderLeft)))
 check('非管家那几行左边框是透明的（不整屏染色）',
   shellRows().filter((n) => String(n.props.style.borderLeft).includes('transparent')).length === shellSessions.length - 1,

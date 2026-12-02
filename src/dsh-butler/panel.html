@@ -13,19 +13,22 @@
      改主题色时这里跟着改（test/panel-html.mjs 有一条断言盯着这对值）。 */
   html, body {
     margin: 0; padding: 0; height: 100%;
-    background: #12161a; color: #e8ecee;
+    background: #1a1f23; color: #f6f9fd;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei', sans-serif;
+    /* 中文排版两条：中英文之间自动留白（text-autospace）、标点不落在行首（line-break）。
+       两条都得显式写，浏览器不给默认值。 */
+    text-autospace: normal; line-break: strict;
   }
   #dsh-butler-fab { height: 100%; }
   /* 加载中和加载失败要说人话：白屏最难受。 */
   #boot-hint {
     position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-    font-size: 12px; color: #77828a; text-align: center; padding: 24px; line-height: 1.8;
+    font-size: 12px; color: #cddcea; text-align: center; padding: 24px; line-height: 1.8;
     letter-spacing: 0.3px;
   }
-  #boot-hint b { color: #e5534b; font-weight: 600; }
+  #boot-hint b { color: #d59c95; font-weight: 600; }
   #boot-hint code {
-    font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 11.5px;
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12px;
     background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 3px;
   }
 </style>

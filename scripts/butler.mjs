@@ -811,13 +811,27 @@ export function boardSummary(board, { archived = 'hide' } = {}) {
   // 撞号可能几十组，全铺出来会把卡片列表淹掉，所以只列前 5 组 + 一句总数。
   const repeated = duplicateNumbers(shown)
   if (repeated.length) {
+    // 撞号分两种，处置完全不同，所以展示时分开：
+    //   同前缀（两个 c5）是真撞号——同一批号被写了两遍，得人决定留哪个；
+    //   跨前缀（c25 + t25）是历史遗留——老发号「只认 c 前缀」时 t 批把号位占了，
+    //   不算错，也不用改号（改号会让卡备注里「见 c25」指错人）。
+    // 真问题排前面：全板几十组历史遗留，别把唯一的真撞号挤到「还有 N 组」里去。
+    // 判重本身仍走 duplicateNumbers（按数字判，不认前缀），这里只做展示层分组。
+    const tagged = repeated.map((item) => ({
+      ...item,
+      samePrefix: new Set(item.ids.map((id) => String(id).replace(/\d+$/, ''))).size === 1,
+    }))
+    const sameGroups = tagged.filter((item) => item.samePrefix)
+    const crossGroups = tagged.filter((item) => !item.samePrefix)
+    const ordered = [...sameGroups, ...crossGroups]
     lines.push('')
-    lines.push('⚠ 有 ' + repeated.length + ' 组卡撞号（老发号不统一留下的，改不改由你定）：')
-    for (const item of repeated.slice(0, 5)) {
-      lines.push('  ' + item.number + ' 号：' + item.ids.join('、'))
+    lines.push('⚠ 有 ' + repeated.length + ' 组卡撞号（' + sameGroups.length + ' 组同前缀、' + crossGroups.length + ' 组跨前缀；老发号不统一留下的，改不改由你定）：')
+    for (const item of ordered.slice(0, 5)) {
+      lines.push('  ' + item.number + ' 号：' + item.ids.join('、') +
+        (item.samePrefix ? '   ← 同前缀（真撞号，得处理）' : '   ← 跨前缀（历史遗留，不算错）'))
     }
     if (repeated.length > 5) lines.push('  ……还有 ' + (repeated.length - 5) + ' 组')
-    lines.push('  （新卡的号不会再撞：发号走后端，认号不认前缀）')
+    lines.push('  （同前缀才是真撞号；跨前缀是早期手工批或工区自定前缀留下的。新卡的号不会再撞：发号走后端，认号不认前缀）')
   }
   const pending = (board.proposals ?? []).filter((p) => p.status === 'pending')
   if (pending.length) {
