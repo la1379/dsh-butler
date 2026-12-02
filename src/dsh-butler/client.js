@@ -785,6 +785,11 @@ const settleText = (card) => {
       const [preview, setPreview] = react.useState(null)
       const [previewLoading, setPreviewLoading] = react.useState('')
 
+      // 空板填主线：edit 是那一行有没有摊成输入框，draft 是输入框里的草稿。
+      // 只在「板读到了、主线是空」时用得上，草稿不落 localStorage——它是动作，不是设置。
+      const [mainlineEdit, setMainlineEdit] = react.useState(false)
+      const [mainlineDraft, setMainlineDraft] = react.useState('')
+
       // 外观（c76）：浮层开关、宽度、透明度。三者都只进 localStorage，
       // 不进 board.json——这是「我这块屏上怎么摆」，不是板子的数据。
       const [appearanceOpen, setAppearanceOpen] = react.useState(false)
@@ -1511,6 +1516,35 @@ const settleText = (card) => {
           setToast(String(error))
         } finally {
           setBusy('')
+        }
+      }
+
+      // 存主线：宿主**没有**单独的 mainline 路由（action 表里只有 state / board / preview /
+      // dispatch / …），所以走 board 那条整表 patch。mergeBoard 的可写字段白名单里有
+      // mainline，而且它只写 patch 里出现过的 key——只发 { mainline } 不会碰 cards。
+      const saveMainline = async () => {
+        const text = String(mainlineDraft ?? '').trim()
+        if (!text) {
+          setToast('主线不能空')
+          return
+        }
+        setToast('')
+        try {
+          const res = await call('board', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ mainline: text }),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '没改成')
+            return
+          }
+          setToast('主线已更新')
+          setMainlineEdit(false)
+          setMainlineDraft('')
+          setData(await call('state'))
+        } catch (error) {
+          setToast(String(error))
         }
       }
 
@@ -2338,10 +2372,58 @@ const settleText = (card) => {
         ) : null,
 
         h('div', { style: { overflow: 'auto', flex: '1 1 auto' } },
-          section('主线',
-            h('div', { style: { lineHeight: 1.55 } },
-              board?.mainline || (data?.error ?? '读不到 board.json')),
-          ),
+          section('主线', (() => {
+            // 三档分开说：真读不到板（data.error 有值）/ 板读到了但主线是空 / 有主线。
+            // 老写法是 `board?.mainline || (data?.error ?? '读不到 board.json')`——空主线会掉进
+            // 兜底那句，可 state 正常返回时根本没有 error 字段，于是新板一打开就报「读不到
+            // board.json」。文件好好的，板也是空的，那是假报警。
+            const errText = String(data?.error ?? '')
+            if (errText) {
+              return h('div', { style: { lineHeight: 1.55, color: theme.blocked } }, errText)
+            }
+            const mainlineText = String(board?.mainline ?? '')
+            if (mainlineText) {
+              return h('div', { style: { lineHeight: 1.55 } }, mainlineText)
+            }
+            if (mainlineEdit) {
+              return h('div', { style: { display: 'flex', gap: 5, alignItems: 'center' } },
+                h('input', {
+                  value: mainlineDraft,
+                  autoFocus: true,
+                  placeholder: '一句话说清这条线要往哪走',
+                  style: editInputStyle(theme),
+                  onChange: (event) => setMainlineDraft(event.target.value),
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      saveMainline()
+                    } else if (event.key === 'Escape') {
+                      // Esc 就回到只读态，一个字节都不发——跟加卡那行一个口径。
+                      event.preventDefault()
+                      setMainlineEdit(false)
+                      setMainlineDraft('')
+                    }
+                  },
+                }),
+                h('button', {
+                  title: '存下这句主线',
+                  onClick: saveMainline,
+                  style: editBtnStyle(theme, theme.accent, false),
+                }, '保存'),
+              )
+            }
+            // 空主线：说清「是空，不是坏了」，右边给一颗入口，别让人猜去哪写。
+            return h('div', { style: { display: 'flex', gap: 6, alignItems: 'flex-start' } },
+              h('div', {
+                style: { flex: '1 1 auto', lineHeight: 1.55, color: theme.muted, fontSize: 12 },
+              }, '还没写主线。点下面的“改主线”或者用 butler mainline <一句话> 填一句'),
+              h('button', {
+                title: '在这填一句主线',
+                onClick: () => { setMainlineDraft(''); setMainlineEdit(true) },
+                style: plainBtnStyle(theme, theme.accent),
+              }, '填主线'),
+            )
+          })()),
 
           section('卡片 ' + liveCards.length + ' 张', [
             // 状态筛选（t39）：一排 chip，每颗带张数。点一颗只看那类，再点同一颗回全部。

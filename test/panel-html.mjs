@@ -228,6 +228,9 @@ const previewPayload = (cardId) => {
 }
 
 const requests = []
+// state 的返回体默认就是上面那块假板。某些断言要造「真读不到板」的样子（data.error 有值），
+// 用 stateStub 临时换一次返回体——设在里面的东西只影响 state，preview 的桩不受影响。
+let stateStub = null
 globalThis.fetch = async (url, init) => {
   const target = String(url)
   const method = init?.method ?? 'GET'
@@ -235,6 +238,9 @@ globalThis.fetch = async (url, init) => {
   requests.push({ url: target, method, body })
   if (method === 'POST' && target.includes('butler/api/preview')) {
     return { json: async () => previewPayload(String(body?.cardId ?? '')) }
+  }
+  if (stateStub && target.includes('butler/api/state')) {
+    return { json: async () => stateStub }
   }
   return { json: async () => ({ ok: true, board, sessions: [] }) }
 }
@@ -1594,6 +1600,134 @@ effectsRun.clear()
 await paint()
 check('撤掉临时卡：角标一个都不剩（恢复原板）',
   cardRows().every((row) => watchTagOf(row) === undefined), String(cardRows().length))
+
+// ————————————————————————————————————————————————
+// 二十点七、主线空的时候说实话（别把「还没填」报成「读不到 board.json」）
+// ————————————————————————————————————————————————
+// 老写法是 `board?.mainline || (data?.error ?? '读不到 board.json')`。新建的板 mainline 是
+// 空串（blankBoard 给的就是 ''），可 state 正常返回时根本没有 error 字段，于是必然落到兜底
+// 那句——新用户第一次开面板就看见「读不到 board.json」，实际文件好好的、板就是空的。
+//
+// 三档必须分得开：真读不到（data.error 有值）照旧报错；板读到了但主线是空，说「还没写主线」
+// 并给一颗「填主线」；有主线就原样显示。这里把三档都喂一遍。
+const MAINLINE_SECTION = '还没写主线。点下面的“改主线”或者用 butler mainline <一句话> 填一句'
+const savedMainline = board.mainline
+// 主线那两档的样式断言要拿 onyx 的色值当分母。取法跟上面的 ONYX_BLOCKED / ONYX_DOING 一致。
+const ONYX_MUTED = (clientSource.match(/id: 'onyx'[\s\S]*?muted: '(#[0-9a-fA-F]{6})'/) ?? [])[1]
+check('取得 onyx 的 muted 色值（主线提示行样式断言的分母）', /^#[0-9a-f]{6}$/i.test(String(ONYX_MUTED)),
+  String(ONYX_MUTED))
+
+// —— 1) 空主线、没有 error：说「还没写主线」，不许出现「读不到 board.json」 ——
+board.mainline = ''
+stateStub = null
+states.length = 0
+effectsRun.clear()
+await paint()
+check('空主线 + 无 error：显示「还没写主线」', text(tree).includes('还没写主线'), text(tree).slice(0, 160))
+check('空主线 + 无 error：整段提示文案一字不差', text(tree).includes(MAINLINE_SECTION), MAINLINE_SECTION)
+check('空主线 + 无 error：不出现「读不到 board.json」', !text(tree).includes('读不到 board.json'),
+  text(tree).slice(0, 160))
+check('空主线 + 无 error：这一行用 theme.muted（不当错误色）', (() => {
+  const hint = nodes().find((n) => n.type === 'div' && text(n) === MAINLINE_SECTION)
+  return String(hint?.props?.style?.color ?? '').toLowerCase() === String(ONYX_MUTED).toLowerCase()
+})(), String(nodes().find((n) => n.type === 'div' && text(n) === MAINLINE_SECTION)?.props?.style?.color))
+check('空主线 + 无 error：这一行是正文字号（12px，不压小）', (() => {
+  const hint = nodes().find((n) => n.type === 'div' && text(n) === MAINLINE_SECTION)
+  return Number(hint?.props?.style?.fontSize ?? 0) >= 12
+})(), String(nodes().find((n) => n.type === 'div' && text(n) === MAINLINE_SECTION)?.props?.style?.fontSize))
+
+// —— 2) 空主线、但真读不到板：原样报 data.error，不许吞成「还没写主线」 ——
+const REAL_ERROR = '读不到 board.json：ENOENT: no such file or directory'
+stateStub = { ok: false, error: REAL_ERROR, board: null, sessions: [] }
+states.length = 0
+effectsRun.clear()
+await paint()
+check('空主线 + 有 error：error 原文照旧上屏', text(tree).includes(REAL_ERROR), text(tree).slice(0, 160))
+check('空主线 + 有 error：不显示「还没写主线」', !text(tree).includes('还没写主线'), text(tree).slice(0, 160))
+check('空主线 + 有 error：用 theme.blocked 错误色', (() => {
+  const row = nodes().find((n) => n.type === 'div' && text(n) === REAL_ERROR)
+  return String(row?.props?.style?.color ?? '').toLowerCase() === String(ONYX_BLOCKED).toLowerCase()
+})(), String(nodes().find((n) => n.type === 'div' && text(n) === REAL_ERROR)?.props?.style?.color))
+check('空主线 + 有 error：不出现「填主线」入口（板都没读到，别给个写不进去的按钮）',
+  buttonCount('填主线') === 0, 'got=' + buttonCount('填主线'))
+
+// —— 3) 有主线：原样显示，两个提示都不出现 ——
+stateStub = null
+board.mainline = '把缺口补上'
+states.length = 0
+effectsRun.clear()
+await paint()
+check('有主线：主线原样显示', text(tree).includes('把缺口补上'), text(tree).slice(0, 160))
+check('有主线：不出现「还没写主线」', !text(tree).includes('还没写主线'))
+check('有主线：不出现「读不到 board.json」', !text(tree).includes('读不到 board.json'))
+check('有主线：没有「填主线」按钮', buttonCount('填主线') === 0, 'got=' + buttonCount('填主线'))
+
+// —— 4) 空主线时那颗「填主线」在，点了摊成输入框，保存走 board 那条整表 patch ——
+board.mainline = ''
+states.length = 0
+effectsRun.clear()
+await paint()
+check('空主线：「填主线」按钮在（就一颗）', buttonCount('填主线') === 1, 'got=' + buttonCount('填主线'))
+// 颗位：跟那句提示同一个 flex 行，排在提示右边
+check('「填主线」紧挨在提示右边（同一个 flex 行的第 2 颗子节点）', (() => {
+  const btn = buttonOf('填主线')
+  const row = btn ? parentOf(btn) : undefined
+  const kids = Array.isArray(row?.props?.children) ? row.props.children : []
+  return kids.length === 2 && text(kids[0]) === MAINLINE_SECTION && kids[1] === btn
+})(), JSON.stringify(((() => {
+  const btn = buttonOf('填主线')
+  const row = btn ? parentOf(btn) : undefined
+  return (Array.isArray(row?.props?.children) ? row.props.children : []).map((n) => text(n))
+})())))
+
+await act(() => buttonOf('填主线').props.onClick())
+const mainlineInput = () => nodes().find((n) => n.type === 'input' && n.props?.placeholder === '一句话说清这条线要往哪走')
+check('点「填主线」摊出输入框', mainlineInput() !== undefined)
+check('摊成输入框后提示句收起（只读态让位）', !text(tree).includes(MAINLINE_SECTION))
+check('输入框旁边有「保存」', buttonCount('保存') === 1, 'got=' + buttonCount('保存'))
+
+await act(() => mainlineInput().props.onChange({ target: { value: '把主线补上' } }))
+check('输入框的值跟上了', mainlineInput()?.props?.value === '把主线补上',
+  JSON.stringify(mainlineInput()?.props?.value))
+
+requests.length = 0
+// 保存后宿主回的 state 是空主线（假板不会自己变），所以先让假板跟上，验的是「存完就刷新」。
+await act(async () => { board.mainline = '把主线补上'; await buttonOf('保存').props.onClick() })
+const mainlinePost = lastPost('board')
+check('保存走 board 那条整表 patch（不发 mainline 路由）',
+  mainlinePost !== undefined && postTo('mainline').length === 0,
+  JSON.stringify(requests.map((r) => r.url)))
+check('POST 体里只有 mainline（不碰 cards）',
+  mainlinePost?.body?.mainline === '把主线补上' && mainlinePost?.body?.cards === undefined,
+  JSON.stringify(mainlinePost?.body))
+check('保存成功后 toast 说「主线已更新」',
+  nodes().some((n) => text(n) === '主线已更新'), JSON.stringify(nodes().map(text).filter((t) => t.includes('主线'))))
+check('保存成功后刷新了一次 state',
+  requests.some((r) => r.method === 'GET' && String(r.url).includes('butler/api/state')),
+  JSON.stringify(requests.map((r) => r.method + ' ' + r.url)))
+check('保存成功后回到只读态，显示刚存的主线',
+  mainlineInput() === undefined && text(tree).includes('把主线补上'))
+
+// —— 5) Esc 取消：回到只读态，一个字节都不发 ——
+board.mainline = ''
+states.length = 0
+effectsRun.clear()
+await paint()
+await act(() => buttonOf('填主线').props.onClick())
+check('再点「填主线」又摊出输入框', mainlineInput() !== undefined)
+requests.length = 0
+await act(() => mainlineInput().props.onKeyDown({ key: 'Escape', preventDefault() {} }))
+check('Esc 取消：不发任何请求', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+check('Esc 取消：回到只读态（输入框收起、提示句回来）',
+  mainlineInput() === undefined && text(tree).includes(MAINLINE_SECTION))
+check('Esc 取消：「填主线」按钮还在', buttonCount('填主线') === 1, 'got=' + buttonCount('填主线'))
+
+board.mainline = savedMainline
+stateStub = null
+states.length = 0
+effectsRun.clear()
+await paint()
+check('恢复原板：主线回到「把缺口补上」', text(tree).includes('把缺口补上'))
 
 // ————————————————————————————————————————————————
 // 二十一、收尾：真实 board.json 一个字节没动
