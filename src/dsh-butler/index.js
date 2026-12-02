@@ -1450,6 +1450,48 @@ export async function findWorkspaceIdByPath(targetPath) {
   return ''
 }
 
+/**
+ * Host 头白名单：只认本机这四种写法（可带端口）。
+ *
+ * 为什么需要：`isLoopback` 看的是 `req.socket.remoteAddress`，浏览器发来的请求永远
+ * 是 `127.0.0.1`。所以任意网页把 `evil.com` 解析到 127.0.0.1（DNS rebinding）之后，
+ * 同源策略失效、回环判断也失效——只有 Host 头能区分「用户自己开的面板」和「陌生域名
+ * 借道打进来的请求」。空 Host 一律拒：宁可让人手开一次，也不静默放行。
+ *
+ * @param {unknown} hostHeader `req.headers.host` 原值
+ * @returns {boolean}
+ */
+export function isLocalHostHeader(hostHeader) {
+  const raw = String(hostHeader ?? '').trim().toLowerCase()
+  if (!raw) return false
+  // 裸 IPv6 loopback：Host 头里没有端口可拆。
+  if (raw === '::1') return true
+  let hostname = raw
+  let port = ''
+  let portBoth = false
+  if (raw.startsWith('[')) {
+    const close = raw.indexOf(']')
+    if (close < 0) return false
+    hostname = raw.slice(0, close + 1)
+    const rest = raw.slice(close + 1)
+    if (rest) {
+      if (!rest.startsWith(':')) return false
+      port = rest.slice(1)
+      portBoth = true
+    }
+  } else if (raw.includes(':')) {
+    const at = raw.indexOf(':')
+    // 多个冒号 = 裸 IPv6 想带端口，不是我们认的写法。
+    if (raw.indexOf(':', at + 1) >= 0) return false
+    hostname = raw.slice(0, at)
+    port = raw.slice(at + 1)
+    portBoth = true
+  }
+  // 有冒号就必须有端口：`127.0.0.1:` / `[::1]:` 都不是合法 Host，不猜。
+  if (portBoth && !/^\d+$/.test(port)) return false
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]'
+}
+
 export function apply(ctx, rawConfig = {}) {
   const config = {
     boardPath: '',
@@ -1636,6 +1678,10 @@ export function apply(ctx, rawConfig = {}) {
     return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
   }
 
+  // Host 头也必须是本机写法。浏览器发来的请求 remoteAddress 恒为 127.0.0.1，
+  // 光看 socket 挡不住 DNS rebinding（evil.com → 127.0.0.1），见 isLocalHostHeader。
+  const localHostOk = (req) => isLocalHostHeader(req.headers?.host)
+
   // .butler-token 属于「插件的运行数据」，按数据目录（dataDirOf）算。
   // 但**老工作区的 token 还在 board.json 旁边**（c49 之前生成的，没人会去重新生成），
   // 所以每个工作区按「数据目录 → 板目录」两个位置都认一次：老 token 照旧能用，
@@ -1688,6 +1734,9 @@ export function apply(ctx, rawConfig = {}) {
       return true
     }
     if (!isLoopback(req)) return false
+    // 窄路再收一道 Host：这条路上 remoteAddress 永远是 127.0.0.1，
+    // 靠它挡不住 DNS rebinding，必须看 Host 头（反 DNS rebinding）。
+    if (!localHostOk(req)) return false
     return await tokenMatches(req)
   }
 
@@ -4272,10 +4321,15 @@ export function apply(ctx, rawConfig = {}) {
           const html = await readFile(join(HERE, 'panel.html'), 'utf8')
           // token 只注入给本机浏览器页。拿不到（没初始化）就注入空串，
           // 壳那边照常能读、写操作会 403 并把原因说出来，不是白屏。
+          //
+          // 这是独立窗口用的窄路，所以 Host 白名单就是反 DNS rebinding 那道闸：
+          // 页面本身谁都能取，带着真 token 的只有 Host 是本机那几种写法时才给。
           let token = ''
-          try {
-            token = await expectedButlerToken(req)
-          } catch { /* 没板/没权限就当没有 token */ }
+          if (localHostOk(req)) {
+            try {
+              token = await expectedButlerToken(req)
+            } catch { /* 没板/没权限就当没有 token */ }
+          }
           const injected = html.replace(
             '<!--butler-token-->',
             '<script>window.__BUTLER_TOKEN__=' + JSON.stringify(token).replace(/</g, '\\u003c') + '</script>',

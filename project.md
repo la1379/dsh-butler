@@ -464,6 +464,10 @@ t30 派出去干活，我在它跑的时候改了 `scripts/butler.mjs` 加 `--ws
 
 这一条已写进 `AGENTS.md` 的「派卡」一节和开机词，但故事放在这里。
 
+### ⑫ 回环 IP 不是身份，Host 头才是 —— 2026-12-03
+
+`isLoopback` 读的是 `req.socket.remoteAddress`，浏览器发来的请求它**恒为 127.0.0.1**，所以它只证明「包是从本机某进程发的」，证明不了「请求是本机自己发起的」。DNS rebinding 把 `evil.com` 重解析到 127.0.0.1 之后，同源策略和回环判断一起失效。补法：`isLocalHostHeader()` 白名单（`127.0.0.1` / `localhost` / `::1` / `[::1]`，可带端口，空 Host 一律拒），`/butler/panel` 的 token 注入和 `fenced` 的 loopback 窄路都过这道闸；`ctx.connection.requestRejection` 那条主路不动（DSH 登录态本来就该放行）。
+
 ### ⑥ 做得对的地方（别丢）
 
 - **判定「是不是回归」用副本对照**：robocopy 复制一份、`git checkout` 还原到 HEAD、两边各跑一遍。本项目每次改 `board.json` 前都先备份（`board.json.bak-*`），测完还原。
