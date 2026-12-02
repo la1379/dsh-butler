@@ -50,8 +50,8 @@
 
 ```
 ~/.dsh/butler/workspaces/
-  2f2cfed8-bro问我dsh管家插件/     ← 8 位 sha256 前缀 + 项目目录名
-  1269baa2-聊天/
+  2f2cfed8-my-project/     ← 8 位 sha256 前缀 + 项目目录名
+  1269baa2-chat/
   009bd1cc-20261029_dsh-butler/
 ```
 
@@ -405,7 +405,7 @@ node scripts/butler.mjs say <卡id> --file 补充材料.txt
 
 1. 交接档里**每一个数字**，自己算一遍或找个独立来源对一遍（文件行数、文件字节数、步数÷轮数）
 2. 交接档里**每一个成品描述**，问一句「它的输入是什么」——输入范围决定了成品范围
-3. 工具能证明的和不能证明的，分开写进结论。这次工具的结论是「这是一段有效人声唱段、有人声、非静音、曲式完整」，它证明不了「像不像达妮娅在唱歌」——后者只能人耳判断。**用户就是这么分开写的，值得照抄这个写法。**
+3. 工具能证明的和不能证明的，分开写进结论。这次工具的结论是「这是一段有效人声唱段、有人声、非静音、曲式完整」，它证明不了「像不像那个角色在唱歌」——后者只能人耳判断。**用户就是这么分开写的，值得照抄这个写法。**
 
 **这次验收做得对的地方（本项目也该学）**：
 
@@ -510,9 +510,9 @@ STATUS  5 个：todo doing done blocked review
 - 2026-11-01：**项目从默认工作区复刻到独立工作区（提交 2c7a16a / 83deec3）**。从默认工作区的旧子目录搬到独立工作区。robocopy 搬 415 文件 / 4.9MB，逐个 SHA256 比对 0 差异，77 条 git 历史完整。
   - **不搬四个文件**：`.butler-token`（本地派卡凭据，两边各是各的）、`titles.json` / `session-titles.json` / `session-compaction.json`（按 cwd 编码的会话缓存，搬过来会跨工作区串）。原测试板备份为 `board.json.bak-20261101`。
   - **搬运暴露假阳性**：`test/smoke.mjs` 写死 `default-workspace` 下的绝对路径，搬走后七套测试报全绿但读的还是旧板。改成 `dirname(fileURLToPath(import.meta.url))` 推 ROOT，`encodeCwd` 断言改为只验编码规则（首尾 `--`、无冒号），不再钉死机器路径。
-  - **插件改指向**：profile 的 `node_modules/dsh-butler` 是实体目录不是 junction，光改代码不生效。改 profile `package.json` 依赖为 `file:D:/.../bro问我dsh管家插件/src/dsh-butler`（Node 写回，首字节 `7b` 确认无 BOM），跑 `dsh plugin --profile desktop add` 重装，验证 profile 内 `cordis.patch.yml` 的 `boardPath`/`workspaceCwd` 都指向新目录。备份 `package.json.bak-migrate-20261101`。
+  - **插件改指向**：profile 的 `node_modules/dsh-butler` 是实体目录不是 junction，光改代码不生效。改 profile `package.json` 依赖为 `file:D:/.../my-project/src/dsh-butler`（Node 写回，首字节 `7b` 确认无 BOM），跑 `dsh plugin --profile desktop add` 重装，验证 profile 内 `cordis.patch.yml` 的 `boardPath`/`workspaceCwd` 都指向新目录。备份 `package.json.bak-migrate-20261101`。
   - **注意**：pnpm 装的是拷贝不是链接，以后改 `src/dsh-butler/` 要跑 `scripts/sync-plugin.ps1` 同步（脚本里用的是 `pwsh`，PATH 里没有时要直接用 Copy-Item）。
-- 2026-11-01：**管家支持全部工作区（t6，提交 cd63f2e）**。用户反馈「只能在两个工作区使用」。根因：`resolveBoardForReq` 第 342-345 行只有工作区目录下**已存在 board.json** 才切过去，否则回落 config 静态默认板；实测 11 个工作区只有 2 个有板（`聊天`、`bro问我dsh管家插件`），其余 9 个全被挡。
+- 2026-11-01：**管家支持全部工作区（t6，提交 cd63f2e）**。用户反馈「只能在两个工作区使用」。根因：`resolveBoardForReq` 第 342-345 行只有工作区目录下**已存在 board.json** 才切过去，否则回落 config 静态默认板；实测 11 个工作区只有 2 个有板（`聊天`、`my-project`），其余 9 个全被挡。
   - 改法：判定从「ws 是绝对路径 + 目录里有 board.json」改成「ws 是绝对路径 + 目录真存在（`statSync().isDirectory()`）」。有板没板都认这个工作区，`boardPath` 指向那个可能还不存在的路径。
   - 新增 `blankBoard()`（导出，`{project,mainline,phases,cards,proposals}` 五字段）+ `readBoardOrBlank()`：**只有 ENOENT 当无板**，JSON 坏了照旧抛（坏板不能伪装成空板，否则用户以为卡丢了）。
   - 下游逐个处理：`state` 无板返回 `ok:true` + `missing:true`，会话列表照常扫；`mergeBoard` 是写侧所以无板可落盘（用户真建卡才生成 board.json）；`dispatch` 无板直接报「这个工作区还没有板，先在面板上建一张卡」（不走到「没有这张卡」那句看不懂的话）；`reviewCard` 自然落到「没有这张卡」。
@@ -698,7 +698,7 @@ STATUS  5 个：todo doing done blocked review
   1. 壳读错模块出口——`client.js` 的 factory 内部自己声明了 `module`/`exports`，外面那个永远是空对象，报 `window.__butlerPanelApi.apply is not a function`。改成接 factory 的**返回值**。
   2. `apiUrl()` 拿 `document.baseURI` 当基准——内嵌小窗在站点根拼对了，独立窗口地址是 `/butler/panel`，拼出 `/butler/butler/api/state` → 404 → 整页空壳（0 卡，按钮全在但没数据）。改成 `new URL(path, location.origin + '/')`。
 
-  **四、数据目录（c48/c49）**：插件数据（会话标题 / 压缩次数 / audit / token）搬去 `$DSH_HOME/butler/workspaces/<编码>/`，`board.json` 和开机词 / 工人守则 / project.md 留在工作区根——理由见上文「现状 vs 目标」的边界表。顺带发现四套测试没隔离 `DSH_HOME`，往真实 `~/.dsh` 写了 **79 个垃圾目录**，已清（保留真数据目录 `2f2cfed8-bro问我dsh管家插件`），四套测试补上假 `DSH_HOME`。`migrate-to-dsh-home.mjs`（c50）写好但**没对真工作区跑过**——板顶层还没有 `wsPath`。
+  **四、数据目录（c48/c49）**：插件数据（会话标题 / 压缩次数 / audit / token）搬去 `$DSH_HOME/butler/workspaces/<编码>/`，`board.json` 和开机词 / 工人守则 / project.md 留在工作区根——理由见上文「现状 vs 目标」的边界表。顺带发现四套测试没隔离 `DSH_HOME`，往真实 `~/.dsh` 写了 **79 个垃圾目录**，已清（保留真数据目录 `2f2cfed8-my-project`），四套测试补上假 `DSH_HOME`。`migrate-to-dsh-home.mjs`（c50）写好但**没对真工作区跑过**——板顶层还没有 `wsPath`。
 
   **五、盯卡：两处误报都堵了**。
   - c62：`buildCardWatch` 的 `stalled` 判据只有「连续 8 步没写文件」，没有「派出多久」这一维。工人开局必然连读卡 / scope / 待改文件（实测普遍先读 30~50 步才落第一笔写），第 2 分钟就满足条件。加 `WATCH_STALL_MIN_AGE_MS = 15 * 60_000`，**越界不加上限**（碰 scope 外是硬信号，第一分钟也算）。`buildCardWatch` 保持纯函数，时间由调用方传。

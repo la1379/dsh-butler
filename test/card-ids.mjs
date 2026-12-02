@@ -46,7 +46,7 @@ check('手写成数字的 id 也算号（"id": 5 → c6）',
 // c1-改 是「c1 的改名版」，不是 1 号占位；c1a 同理。只有纯数字算号。
 check('带后缀的不算号（c1,c1-改 → c2）',
   nextId(ids('c1', 'c1-改')) === 'c2', nextId(ids('c1', 'c1-改')))
-// 描述型 id 是另一套命名法（这次在「微机原理大作业」那板上见到 26 个
+// 描述型 id 是另一套命名法（这次在一张老板上见到 26 个
 // s1-bridge / s3-pinmap 这种），不该参与数字号分配，也不该被当成 1 号。
 check('描述型 id 不参与（s1-bridge,s5-doc → c1）',
   nextId(ids('s1-bridge', 's5-doc')) === 'c1', nextId(ids('s1-bridge', 's5-doc')))
