@@ -40,6 +40,14 @@ function hasSessions(ws) {
 
 const WORKSPACE = hasSessions(ROOT) ? ROOT : hasSessions(dirname(ROOT)) ? dirname(ROOT) : ROOT
 
+// 会话段和 titles 段都需要「这台机器上真有东西可读」。
+// 从远端 clone 下来跑测试时没有 —— 那些断言验的是本机宿主行为，不属于仓库。
+// 分成两个开关：有会话才验会话，工作区跟板同源才验 titles 落盘。
+const SESSIONS_OK = hasSessions(WORKSPACE)
+// titles.json 落在 boardDir(BOARD) 里，不是仓库根。板是示例板（没真 board.json）时
+// 那个目录就是仓库根，写进去会弄脏别人的工作区，所以只有真板才验。
+const TITLES_OK = REAL_BOARD.source === 'real'
+
 check('导出 name', name === 'dsh-butler')
 check('导出 inject', Array.isArray(inject) && inject.includes('webServer'))
 
@@ -51,7 +59,11 @@ check(
   encoded.startsWith('--') && encoded.endsWith('--') && !encoded.includes(':'),
   encoded,
 )
-check('会话目录存在', existsSync(join(sessionsRoot, encoded)), join(sessionsRoot, encoded))
+if (SESSIONS_OK) {
+  check('会话目录存在', existsSync(join(sessionsRoot, encoded)), join(sessionsRoot, encoded))
+} else {
+  skip('会话目录存在', '这台机器没有 ' + encoded + ' 的会话目录（clone 下来就是这样）')
+}
 
 const routes = []
 const ctx = {
@@ -126,8 +138,13 @@ if (REAL_BOARD.source === 'none') {
 } else {
   check('读到 board', (state.data?.board?.cards?.length ?? 0) >= 3, 'cards=' + (state.data?.board?.cards?.length ?? 0))
 }
-check('扫到会话', Array.isArray(state.data?.sessions) && state.data.sessions.length > 0, 'sessions=' + (state.data?.sessions?.length ?? 0))
-check('会话带体量', (state.data?.sessions?.[0]?.bytes ?? 0) > 0, (state.data?.sessions?.[0]?.bytes ?? 0) + 'B')
+if (SESSIONS_OK) {
+  check('扫到会话', Array.isArray(state.data?.sessions) && state.data.sessions.length > 0, 'sessions=' + (state.data?.sessions?.length ?? 0))
+  check('会话带体量', (state.data?.sessions?.[0]?.bytes ?? 0) > 0, (state.data?.sessions?.[0]?.bytes ?? 0) + 'B')
+} else {
+  skip('扫到会话', '这台机器没有 ' + encoded + ' 的会话目录，扫不到是正常的')
+  skip('会话带体量', '同上，没有会话就没有体量可比')
+}
 
 const panel = await hit('/butler/panel')
 check('面板页是 HTML', panel.status === 200 && panel.text.includes('<!doctype html>'), String(panel.status))
@@ -135,13 +152,18 @@ check('面板页是 HTML', panel.status === 200 && panel.text.includes('<!doctyp
 const panelData = await hit('/butler/panel-data')
 check('面板数据可读', panelData.data?.ok === true, String(panelData.status))
 
-const titles = await hit('/butler/api/titles', {
-  method: 'POST',
-  body: { titles: { 'test-session': '冒烟用的假标题' } },
-})
-check('titles 可写', titles.data?.ok === true, JSON.stringify(titles.data))
-const after = await hit('/butler/api/state')
-check('titles 落盘', existsSync(join(ROOT, 'titles.json')))
+if (TITLES_OK) {
+  const titles = await hit('/butler/api/titles', {
+    method: 'POST',
+    body: { titles: { 'test-session': '冒烟用的假标题' } },
+  })
+  check('titles 可写', titles.data?.ok === true, JSON.stringify(titles.data))
+  check('titles 落盘', existsSync(join(ROOT, 'titles.json')))
+} else {
+  // 示例板时 boardDir 就是仓库根，写进去等于往别人的工作区里丢文件，所以连写都不发。
+  skip('titles 可写', '用的是示例板，写 titles.json 会弄脏仓库根')
+  skip('titles 落盘', '同上')
+}
 
 const missing = await hit('/butler/api/nope')
 check('未知动作 404', missing.status === 404, String(missing.status))

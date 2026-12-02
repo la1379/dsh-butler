@@ -1,0 +1,21 @@
+# 换行统一用 LF。
+#
+# 为什么需要这个文件：Windows 版 Git 装完默认 core.autocrlf=true，checkout 时
+# 把仓库里的 LF 全转成 CRLF。而测试里有几处按行切源码、再用 `/\/\/.*$/` 去注释
+# （test/card-edit.mjs、test/panel-html.mjs、test/watch.mjs），JS 里 `.` 不匹配
+# `\r`，行尾多一个 \r 就整条正则不命中，注释没被剥掉，四条回归断言集体假红。
+# 2026-12-02 从一个干净 clone 里实测出这个：本机 35 套全绿，clone 下来 4 套红。
+#
+# 写死 eol=lf 之后，不管对方 core.autocrlf 设成什么，工作区拿到的都是 LF。
+
+* text=auto eol=lf
+
+# 二进制，别碰
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.zip binary
+*.tgz binary
+*.zst binary
