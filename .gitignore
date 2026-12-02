@@ -6,6 +6,11 @@ _tmp/
 titles.json
 session-titles.json
 session-compaction.json
+# 本机补充（AGENTS.md 的叠加层，DSH 会在 AGENTS.md 之后加载它）。
+# 里面是本机路径、端口、PowerShell 版本这类换台机器就不成立的东西。
+AGENTS.local.md
+AGENTS.local.*.md
+CLAUDE.local.md
 # 本地派卡凭据，绝不能提交
 .butler-token
 # board.json 的跨进程写锁 + 写请求幂等账本（运行时产物，见 src/dsh-butler/board-lock.js）
