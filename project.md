@@ -182,18 +182,35 @@ cron 卡、SSE、Host 权威账本、主线分列都是给「多人多标签页�
 
 ## 目录结构
 
+git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `audit/` / `state_tmp/` 是本机私有数据，已经被 `.gitignore` 挡住。
+
 ```
-20261029_dsh-butler/
-├── project.md          # 本文件，记忆中枢
-├── README.md           # 交付时写（怎么装、怎么用）
-├── board.json          # 卡片账本（插件读写，唯一真相）
-├── handoff/            # 交接档 NN.md
-├── src/dsh-butler/     # 插件源码（按目录整同步，别数文件个数）
-│   ├── package.json    # dsh.bundle.patch + dsh.client
-│   ├── cordis.patch.yml# 挂载行 + 两个绝对路径
-│   ├── index.js        # 宿主：state / board / dispatch 三条路由
-│   └── client.js       # 客户端：可隐藏小窗
-└── test/smoke.mjs      # 离线冒烟（假 ctx，不启动 DSH）
+├── README.md            # 怎么装、怎么用
+├── AGENTS.md            # 给编码 agent 的操作手册（跑测试 / 改代码 / 硬约束）
+├── project.md           # 本文件，记忆中枢：设计取舍、阶段、踩坑
+├── CHANGELOG.md
+├── LICENSE              # MIT
+├── board.example.json   # 空板模板（干净 clone 下测试拿它当输入）
+├── scripts/
+│   ├── butler.mjs           # CLI，开发时用这份
+│   ├── sync-plugin.ps1      # 同步到 DSH profile（带 BOM，别用编辑器改）
+│   ├── migrate-to-dsh-home.mjs
+│   └── verify-workspace-id.mjs
+├── src/dsh-butler/      # 插件本体，也是 npm 包
+│   ├── package.json     # files 白名单 12 项，published 时只带这些
+│   ├── cordis.patch.yml # config: {}，路径全推导
+│   ├── index.js         # 服务端：路由、结算、盯卡、发号
+│   ├── client.js        # 面板（React，内嵌小窗和独立窗口共用这一套）
+│   ├── panel.html       # 独立窗口的启动壳
+│   ├── butler-cli.mjs   # CLI 发布版，与 scripts/butler.mjs 逐字相同
+│   ├── card-ids.js      # 发号
+│   ├── board-lock.js    # 跨进程文件锁
+│   ├── data-dir.js      # 工作区目录编码 + 数据目录推导
+│   ├── audit-log.js
+│   └── vendor/          # 打包进去的 React UMD（不让用户再装）
+└── test/                # 35 套
+    ├── all.mjs          # 一条命令跑完，最后一行是总数
+    └── _lib/            # assert.mjs（断言计数）、real-board.mjs（读板兜底）
 ```
 
 ## 锁定口径（2026-10-29，用户确认，执行期不再问）
@@ -214,12 +231,13 @@ cron 卡、SSE、Host 权威账本、主线分列都是给「多人多标签页�
 | 阶段 | 内容 | 状态 | 产出 |
 |---|---|---|---|
 | 0 | 侦察 DSH web 插件能力边界 | ✅ 完成 | 见下「能力边界」 |
-| 1 | 状态文件格式定型 | ✅ 完成 | `board.json`：project / mainline / phases / cards / proposals |
-| 2 | 小窗插件最小可跑 | 🟡 代码写完，等装 | `src/dsh-butler/*`，冒烟 11/11 绿 |
-| 3 | 卡片生命周期：提议 → 确认 → 执行 → 验收 | 待办 | |
-| 4 | 交接档生成：卡完成 / 上下文撞顶时写 `handoff/NN.md` | 待办 | |
-| 5 | 贪吃蛇试点（3～4 会话，预算 5 元） | 待办 | |
-| 6 | 收尾：README、验收单、踩坑归档 | 待办 | |
+| 1 | 状态文件格式定型 | ✅ 完成 | `board.json`：project / mainline / cards / proposals（phases 已删） |
+| 2 | 小窗插件最小可跑 | ✅ 完成 | `src/dsh-butler/*`，v0.1.0 已装进 desktop profile |
+| 3 | 卡片生命周期：提议 → 确认 → 执行 → 验收 | ✅ 完成 | `review` 状态 + 验收闸：带 sessionId 的卡不能自己标 done |
+| 4 | 交接档生成：卡完成 / 上下文撞顶时写 `handoff/NN.md` | ✅ 完成 | `handoff` 命令 + 判活 + 大卡提醒 |
+| 5 | 贪吃蛇试点（3～4 会话，预算 5 元） | ⛔ 主动撤回 | 方向错了，c12/c13/c14 留在板上作记录 |
+| 6 | 收尾：README、验收单、踩坑归档 | ✅ 完成 | README 394 行、本文件（设计取舍与踩坑）、35 套测试 2429 条 |
+| 7 | 可分享：零路径推导、CLI 收进包、发布 | ✅ 完成 | 已推 `github.com/la1379/dsh-butler`，MIT，`npm pack` 14 个文件 |
 
 ## 能力边界（阶段 0 结论，来自本机已装插件源码，非官方 d.ts）
 
@@ -242,10 +260,12 @@ cron 卡、SSE、Host 权威账本、主线分列都是给「多人多标签页�
 
 | 验证项 | 结果 | 日期 |
 |---|---|---|
-| `node --check` 两个 js | 通过 | 2026-10-29 |
-| `test/smoke.mjs` 离线冒烟 | 11/11 绿（encodeCwd 对得上真实目录、state 读到 5 张卡、扫到 24 个会话） | 2026-10-29 |
-| 装进 profile 后 UI 出窗 | 出窗了（用户反馈「有点丑」，说明渲染正常） | 2026-10-29 |
-| 三套深色配色 + 标题栏拖动 | 代码已换，等刷新验收 | 2026-10-29 |
+| `node test/all.mjs` | 35 套全绿，2429 条断言 | 2026-12-02 |
+| 干净 clone 后跑全量 | 35 套全绿，2404 条（跳过 6 条，都是本机才有的东西） | 2026-12-02 |
+| `npm pack` 后解包真跑 | 14 个文件、198.9KB，`import` 出 25 个导出，`--self-check` 正常 | 2026-12-02 |
+| 真浏览器验收独立窗口 | 铺满 420×900、101 张卡、带 token 请求 200 / 不带 403 | 2026-12-02 |
+| 面板可读性 | 低于 4.5:1 的文字从 14 种降到 0，`measure-cjk` 51 error → 0 | 2026-12-02 |
+| 三套深色配色 + 标题栏拖动 | 早期版本，现已是五套 | 2026-10-29 |
 
 ## 风险
 
