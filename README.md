@@ -1,5 +1,7 @@
 # dsh-butler（管家）
 
+npm 包名是 `dsh-butler-board`（npm 上的 `dsh-butler` 已被无关项目占用），仓库仍叫 `dsh-butler`。
+
 DSH web 插件，v0.1.0。在 DSH 界面右下角挂一个小窗，告诉你这个项目做到哪、哪张卡在谁手里、哪些会话该交接了。配套一个命令行工具，用来写卡、改状态、生成交接档。
 
 ## 它是什么 / 不是什么
@@ -56,11 +58,17 @@ dsh plugin --profile desktop add file:<项目目录>/src/dsh-butler
 <DSH 安装目录>/resources/runtime/cli/bin/dsh.cmd plugin --profile desktop add file:<项目目录>/src/dsh-butler
 ```
 
+还没发 npm，所以上面都是本地 `file:` 路径装法（profile 里的包键名就是目录名 `dsh-butler`）。将来发布后可以直接按包名装：
+
+```
+dsh plugin --profile desktop add dsh-butler-board
+```
+
 **重启 DSH。** 装完不重启不生效。
 
 装之前备份 `~/.dsh/profiles/desktop/package.json`。这个文件被写出 UTF-8 BOM 会让 DSH 启动直接崩；要改就用 Node 或 Python 写，别用 PowerShell 的 `ConvertTo-Json` / `Out-File`。
 
-重启后右下角没有小窗，先查 profile 的 `package.json` 里 `dsh.profile.bundles` 有没有 `dsh-butler`，没有就补一行再重启。
+重启后右下角没有小窗，先查 profile 的 `package.json` 里 `dsh.profile.bundles` 有没有这个插件包名——本地 `file:` 装法下键名就是目录名 `dsh-butler`（npm 包名 `dsh-butler-board` 是另一回事），没有就补一行再重启。
 
 **改源码之后。** 跑同步脚本，然后重启 DSH：
 

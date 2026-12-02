@@ -31,6 +31,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
 const PKG_DIR = join(ROOT, 'src', 'dsh-butler')
 const PKG_FILE = join(PKG_DIR, 'package.json')
+const PATCH_FILE = join(PKG_DIR, 'cordis.patch.yml')
 const LICENSE_FILE = join(ROOT, 'LICENSE')
 const EXAMPLE_FILE = join(ROOT, 'board.example.json')
 const REAL_BOARD = join(ROOT, 'board.json')
@@ -55,7 +56,10 @@ if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
   finish()
 } else {
   check('package.json 能被 JSON.parse', true, '')
-  check('name 是 dsh-butler', pkg.name === 'dsh-butler', String(pkg.name))
+  // 包名改过：2026-12-03 从 dsh-butler 改成 dsh-butler-board——npm 上的 dsh-butler
+  // 已被 fegnze/dsh-butler 0.10.4 占着，是两个完全不同的东西，不硬蹭。
+  // 注意 cordis.patch.yml 里 insert 的 name 也是包名，两处必须逐字一致。
+  check('name 是 dsh-butler-board', pkg.name === 'dsh-butler-board', String(pkg.name))
   check('version 是 x.y.z', /^\d+\.\d+\.\d+$/.test(String(pkg.version ?? '')), String(pkg.version))
   check('license 声明为 MIT', pkg.license === 'MIT', String(pkg.license))
 
@@ -204,6 +208,35 @@ if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
     'files 里每个目录项都是真目录（不是拼错的文件名）',
     list.filter((entry) => /\/$/.test(entry)).every(isDirEntry),
     list.filter((entry) => /\/$/.test(entry) && !isDirEntry(entry)).join(', ') || '',
+  )
+
+  // ————————————————————————————————————————————————
+  // 5c. 不变量：cordis.patch.yml 里 insert 的 `name:` 是**包名**，宿主按它去
+  //     node_modules 里解析模块，必须和 package.json 的 name 逐字一致。不一致的
+  //     后果是重启后整个插件被跳过——宿主把跳过的组合包列进 skippedBundles，
+  //     只打印一次，界面上不报错（白屏）。这条守的是「明天谁改了包名忘了改 patch」。
+  //     用行判定，不引 yaml 依赖（插件零依赖，测试也不加）。
+  //     `id:` 只是补丁里的标签，不该跟着包名变；导出名见下方第 11 段。
+  let patchText = ''
+  try {
+    patchText = readText(PATCH_FILE)
+  } catch (error) {
+    patchText = ''
+    check('cordis.patch.yml 读得到', false, String(error?.message ?? error))
+  }
+  const patchLines = patchText.split('\n')
+  const patchName = patchLines
+    .map((line) => line.match(/^\s*name:\s*(\S+)\s*$/))
+    .find(Boolean)?.[1] ?? ''
+  check(
+    'cordis.patch.yml 的 insert.name 与 package.json 的 name 逐字一致',
+    Boolean(patchName) && patchName === pkg.name,
+    `patch: ${patchName || '（没抠到 name 行）'} / package.json: ${String(pkg.name)}`,
+  )
+  check(
+    'cordis.patch.yml 的 id 还是 dsh-butler（id 只是标签，不跟包名变）',
+    patchLines.some((line) => /^\s*- id: dsh-butler\s*$/.test(line)),
+    'id 行形状不对或不见了',
   )
 
   // ————————————————————————————————————————————————

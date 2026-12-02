@@ -2,7 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式写，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.1.0] - 2026-12-02
+## [0.1.0] - 2026-12-03
+
+首发版本。npm 包名 `dsh-butler-board`，仓库名 `dsh-butler`。
+
+### 变更
+
+- 包名从 `dsh-butler` 改为 `dsh-butler-board`：npm 上的 `dsh-butler` 已被 `fegnze/dsh-butler@0.10.4` 占用，是完全无关的另一套东西。仓库名不改；`cordis.patch.yml` 的 `insert.name` 与包名一致，`insert.id` 与导出的 `name` 保持 `dsh-butler`（三者本来就可以不同，同机 `dsh-see-screen` 也是这样）。
 
 ### 新增
 

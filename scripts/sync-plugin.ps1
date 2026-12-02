@@ -34,6 +34,10 @@ function Get-SyncItems {
 }
 
 foreach ($name in $Profile) {
+  # 这里硬编码的 dsh-butler 是**本地 profile 的目录名**，与 npm 包名 dsh-butler-board 不是一回事。
+  # 本地 file: 装法下 profile 目录名就是 dsh-butler（pnpm-lock.yaml / .modules.yaml /
+  # dsh.profile.bundles 全是这个键），所以不改。改这里要连 profile 的 package.json /
+  # pnpm-lock / .modules.yaml 一起改并重装，否则同步会拷到不存在的目录。
   $dst = Join-Path $env:USERPROFILE ".dsh\profiles\$name\node_modules\dsh-butler"
   if (-not (Test-Path $dst)) {
     Write-Host "[skip] $name 没装 dsh-butler"

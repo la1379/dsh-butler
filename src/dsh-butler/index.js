@@ -10,6 +10,10 @@ import { withFileLock } from './board-lock.js'
 import { isGeneratedId, nextId, usedNumbers } from './card-ids.js'
 import { resolveDataDir } from './data-dir.js'
 
+// 三者本来就可以不同：cordis.patch.yml 里 insert.name 是包名（宿主拿去解析模块），
+// insert.id 是补丁里的标签，这里导出的 name 是插件运行期身份。同机 dsh-see-screen
+// 就是包名 dsh-see-screen / patch id: see-screen / 导出 name = 'see-screen'。
+// 2026-12-03 只改包名（→ dsh-butler-board），另外两个保持不动。
 export const name = 'dsh-butler'
 // sessionController 故意不写进这里：inject 是强依赖，宿主没这个服务的话整个插件都起不来，
 // 而面板（state/board/titles/panel）根本不需要它。改成 apply 里用 ctx.inject 软订阅，

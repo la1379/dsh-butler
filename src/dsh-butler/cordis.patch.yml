@@ -1,4 +1,7 @@
-# dsh-butler bundle patch
+# dsh-butler-board bundle patch
+#
+# 下面 insert 里的 name 是**包名**（宿主按它去 profile 的 node_modules 里解析模块），
+# 必须和 package.json 的 name 逐字一致。id 只是个标签，可以跟包名不同。
 #
 # 把管家插进 profile。config 留空即可——插件自己推导要读哪块板：
 #   workspaceCwd：没配就按 DSH_WORKSPACE → 进程工作目录 → $DSH_HOME 的顺序，
@@ -13,5 +16,5 @@
 #     boardPath: '/path/to/your/project/board.json'
 - insert:
     - id: dsh-butler
-      name: dsh-butler
+      name: dsh-butler-board
       config: {}

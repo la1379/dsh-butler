@@ -1,5 +1,5 @@
 {
-  "name": "dsh-butler",
+  "name": "dsh-butler-board",
   "version": "0.1.0",
   "description": "DSH 管家小窗：读 board.json，显示项目主线 / 卡片 / 会话体量，可隐藏",
   "type": "module",
