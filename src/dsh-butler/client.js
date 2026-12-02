@@ -25,6 +25,18 @@ window.__ModuleLoader__.load({
     // 想看一张卡到底要工人干什么只能去终端跑 butler.mjs。这里记「哪些卡是摊开的」，
     // 存的是卡 id 的 JSON 数组（跟 dsh-butler:pos 一个路子），刷新后还在。
     const EXPANDED_KEY = 'dsh-butler:expanded'
+    // 外观（c76）：大小 / 透明度 / 配色。三条各自存一个键，跟着人走。
+    // 大小存 {"embedded":{"w":330},"standalone":{"w":420}}，透明度存百分比整数。
+    const SIZE_KEY = 'dsh-butler:size'
+    const OPACITY_KEY = 'dsh-butler:opacity'
+    // 保底：宽 280、高 420。再窄按钮挤成一排、正文截成三行，等于把面板弄坏；
+    // 透明度再低字就糊在底上了。所以下限写死在这里，读写两头都夹一遍。
+    const MIN_W = 280
+    const MIN_H = 420
+    const MIN_OPACITY = 60
+    const DEFAULT_SIZE = { embedded: { w: 330 }, standalone: { w: 420 } }
+    const EMBEDDED_SIZES = [280, 330, 400]
+    const STANDALONE_SIZES = [360, 420, 520]
     // 卡片排序：在动的排最前（一眼看到现在在干嘛），收了的沉底（历史记录，不常看）。
     // 只比状态、不比时间，组内顺序靠 sort 的稳定性保住 board.json 里的原顺序。
     const STATUS_ORDER = ['doing', 'review', 'blocked', 'todo', 'done']
@@ -50,34 +62,37 @@ window.__ModuleLoader__.load({
         // 三层亮度，别再一片黑：bg（页面）< surface（卡片面）< alt（顶栏/输入框）。
         // 原来卡片是 transparent 压在 bg 上，整屏只有一种黑，102 张卡看不出「面」，
         // 只剩一圈边框在动——那就是「太黑没层次」的来源。
+        // c76 把三层一起抬起来：页面不再是纯黑，卡片面明显比页面亮一档，顶栏再亮一档。
+        // 相邻两层的相对亮度差（0.2126R+0.7152G+0.0722B，0-255 刻度）都在 28 以上，
+        // 原来只有 18 / 13，差值太小才看着一坨黑。四套一个口径，谁也别再压回去。
         id: 'onyx', name: '曜石',
-        bg: '#0a0c0d', surface: '#1a1f22', alt: '#262c31', border: '#333c41',
-        text: '#e8ecee', muted: '#7f8b92', accent: '#76b900', btn: '#1a2410',
+        bg: '#12161a', surface: '#2b343c', alt: '#45525d', border: '#4f5d69',
+        text: '#e8ecee', muted: '#7f8b92', accent: '#76b900', btn: '#1f2a14',
         done: '#82988a', doing: '#d9a441', todo: '#5d6b72', blocked: '#e5534b',
         review: '#38bdf8',
       },
       {
         id: 'indigo', name: '靛蓝',
-        bg: '#0b0e13', surface: '#1b222c',
-        alt: '#272f3b', border: '#37414f', text: '#e7ebf2',
-        muted: '#8592a4', accent: '#6f9dfb', btn: '#172136',
+        bg: '#101620', surface: '#2c3746',
+        alt: '#47556a', border: '#515f75', text: '#e7ebf2',
+        muted: '#8592a4', accent: '#6f9dfb', btn: '#1b2540',
         done: '#7a9a8e', doing: '#d9a441', todo: '#5c6779', blocked: '#e05a63',
         review: '#4ec9d8',
       },
       {
         id: 'ember', name: '朱砂',
-        bg: '#100d0b', surface: '#221c18',
-        alt: '#2e2621', border: '#40342d', text: '#f0e9e2',
-        muted: '#9c8d82', accent: '#e2894a', btn: '#2a1d15',
+        bg: '#17120f', surface: '#3a2f27',
+        alt: '#5b4c3f', border: '#665648', text: '#f0e9e2',
+        muted: '#9c8d82', accent: '#e2894a', btn: '#33251b',
         done: '#8a9a76', doing: '#e0b055', todo: '#7a6c62', blocked: '#e06a5a',
         review: '#4fc0b8',
       },
       // 监控那套保留原来的语义色（绿=好、橙=跑、红=坏），只把底压黑、边框压细
       {
         id: 'rtm', name: '监控',
-        bg: '#080d15', surface: '#141c2a',
-        alt: '#1d2735', border: '#2f3b4b', text: '#e8eef7',
-        muted: '#7f8fa6', accent: '#38bdf8', btn: '#132033',
+        bg: '#0d1420', surface: '#26313f',
+        alt: '#404e5f', border: '#4a596b', text: '#e8eef7',
+        muted: '#7f8fa6', accent: '#38bdf8', btn: '#17243a',
         done: '#22C55E', doing: '#F59E0B', todo: '#64748b', blocked: '#EF4444',
         review: '#22d3ee',
       },
@@ -263,6 +278,44 @@ const settleText = (card) => {
         if (typeof pos?.x === 'number' && typeof pos?.y === 'number') return pos
       } catch { /* ignore */ }
       return null
+    }
+
+    // 宽度一律过这道闸：网上下下来的旧值、手改过的 localStorage、将来别处传进来的数
+    // 都可能低于保底，渲染端不相信任何来源，只信夹过的结果。
+    function clampWidth(value, fallback) {
+      const num = Number(value)
+      const base = Number.isFinite(num) && num > 0 ? num : fallback
+      return Math.max(MIN_W, Math.min(Math.round(base), 960))
+    }
+
+    function clampOpacity(value) {
+      const num = Number(value)
+      const base = Number.isFinite(num) ? num : 100
+      return Math.max(MIN_OPACITY, Math.min(Math.round(base), 100))
+    }
+
+    function readSize() {
+      try {
+        const raw = localStorage.getItem(SIZE_KEY)
+        if (!raw) return DEFAULT_SIZE
+        const saved = JSON.parse(raw)
+        if (saved && typeof saved === 'object') {
+          return {
+            embedded: { w: clampWidth(saved?.embedded?.w, DEFAULT_SIZE.embedded.w) },
+            standalone: { w: clampWidth(saved?.standalone?.w, DEFAULT_SIZE.standalone.w) },
+          }
+        }
+      } catch { /* ignore */ }
+      return DEFAULT_SIZE
+    }
+
+    function readOpacity() {
+      try {
+        const raw = localStorage.getItem(OPACITY_KEY)
+        if (!raw) return 100
+        return clampOpacity(JSON.parse(raw))
+      } catch { /* ignore */ }
+      return 100
     }
 
     // 卡片编辑条用的几个样式。小、圆角、选中反色。
@@ -672,6 +725,12 @@ const settleText = (card) => {
       const [preview, setPreview] = react.useState(null)
       const [previewLoading, setPreviewLoading] = react.useState('')
 
+      // 外观（c76）：浮层开关、宽度、透明度。三者都只进 localStorage，
+      // 不进 board.json——这是「我这块屏上怎么摆」，不是板子的数据。
+      const [appearanceOpen, setAppearanceOpen] = react.useState(false)
+      const [size, setSize] = react.useState(readSize)
+      const [opacity, setOpacity] = react.useState(readOpacity)
+
       const boxRef = react.useRef(null)
       const headerRef = react.useRef(null)
       const posRef = react.useRef(pos)
@@ -774,6 +833,18 @@ const settleText = (card) => {
         }
       }, [])
 
+      // Esc 收外观浮层（c76）。挡板自己那份 onKeyDown 只在焦点落进挡板时才接得到，
+      // 真浏览器里打开浮层后焦点还在「外观」按钮上，所以再在 document 上挂一层，
+      // 只在浮层开着的时候挂，关掉就摘掉。
+      react.useEffect(() => {
+        if (!appearanceOpen) return undefined
+        const onKey = (event) => {
+          if (event?.key === 'Escape') setAppearanceOpen(false)
+        }
+        document.addEventListener('keydown', onKey)
+        return () => document.removeEventListener('keydown', onKey)
+      }, [appearanceOpen])
+
       const toggle = () => {
         setOpen((prev) => {
           const next = !prev
@@ -782,10 +853,33 @@ const settleText = (card) => {
         })
       }
 
+      // 换配色只有这一条路：顶栏那颗按钮和外观浮层里的色块都走它。
+      // 两条路各写一份 setThemeIndex，早晚会出现「浮层选了靛蓝、顶栏还显示朱砂」。
+      const applyTheme = (index) => {
+        if (!Number.isInteger(index) || index < 0 || index >= THEMES.length) return
+        setThemeIndex(index)
+        try { localStorage.setItem(THEME_KEY, THEMES[index].id) } catch { /* ignore */ }
+      }
+
       const cycleTheme = () => {
-        const next = (themeIndex + 1) % THEMES.length
-        setThemeIndex(next)
-        try { localStorage.setItem(THEME_KEY, THEMES[next].id) } catch { /* ignore */ }
+        applyTheme((themeIndex + 1) % THEMES.length)
+      }
+
+      // 选宽度：内嵌和独立窗口各记各的档位，互不覆盖（独立窗口拉宽不该把内嵌也拉宽）。
+      const pickSize = (mode, width) => {
+        const next = {
+          embedded: size?.embedded ?? DEFAULT_SIZE.embedded,
+          standalone: size?.standalone ?? DEFAULT_SIZE.standalone,
+        }
+        next[mode] = { w: clampWidth(width, DEFAULT_SIZE[mode]?.w ?? DEFAULT_SIZE.embedded.w) }
+        setSize(next)
+        try { localStorage.setItem(SIZE_KEY, JSON.stringify(next)) } catch { /* ignore */ }
+      }
+
+      const pickOpacity = (value) => {
+        const next = clampOpacity(value)
+        setOpacity(next)
+        try { localStorage.setItem(OPACITY_KEY, String(next)) } catch { /* ignore */ }
       }
 
       // 点一颗 chip：切到那一档；再点同一颗 = 取消筛选，回全部。
@@ -1368,7 +1462,12 @@ const settleText = (card) => {
       // 完全是两个东西。用户反馈「比例得一样」。现在独立窗口按最大 420px
       // 居中——比内嵌 330 稍宽（整页看卡片描述别太憋），但保持竖条比例。
       const standalone = isStandalone()
-      const STANDALONE_MAX_W = 420
+      // 宽度不再写死：内嵌默认 330、独立默认 420，各自有自己存的档位（c76）。
+      // 保底一律夹到 MIN_W——存进去的旧值、手改的 localStorage 都可能低于保底。
+      const STANDALONE_MAX_W = clampWidth(size?.standalone?.w, DEFAULT_SIZE.standalone.w)
+      const embeddedW = clampWidth(size?.embedded?.w, DEFAULT_SIZE.embedded.w)
+      // 透明度同理：60 以下不要（再低就看不清字了），100 以上没意义。
+      const shellOpacity = (clampOpacity(opacity) / 100).toFixed(1)
       const placement = standalone
         ? { width: '100%', maxWidth: STANDALONE_MAX_W, height: '100vh', margin: '0 auto' }
         : pos
@@ -1890,12 +1989,16 @@ const settleText = (card) => {
         ref: boxRef,
         style: {
           ...shell, ...placement,
-          ...(standalone ? {} : { width: 330, maxHeight: '62vh' }),
+          ...(standalone ? {} : { width: embeddedW, maxHeight: '62vh' }),
+          // 保底高：再窄的档位也不许把面板压成一条缝（三条都显示不全就没法用）。
+          minHeight: MIN_H,
           display: 'flex',
           flexDirection: 'column',
           ...(standalone ? { overflow: 'hidden' } : { borderRadius: 6, overflow: 'hidden' }),
           background: theme.bg, color: theme.text, fontSize: 12,
           userSelect: dragging ? 'none' : 'auto',
+          // 透明度放最后，别被上面的 spread 覆盖掉。
+          opacity: shellOpacity,
         },
       },
         h('div', {
@@ -1952,6 +2055,19 @@ const settleText = (card) => {
             onPointerDown: (ev) => ev.stopPropagation(),
             onClick: cycleTheme,
           }, theme.name),
+          // 外观（c76）：大小 / 透明度 / 配色全收进这颗按钮。顶栏只留一个入口，
+          // 不再往顶栏上一路加开关——那排已经够挤了。
+          h('button', {
+            style: {
+              padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
+              background: appearanceOpen ? theme.accent + '22' : 'transparent',
+              color: appearanceOpen ? theme.accent : theme.muted, fontSize: 10.5,
+              border: '1px solid ' + (appearanceOpen ? theme.accent + '88' : theme.border), fontFamily: SANS,
+            },
+            title: '外观：大小 / 透明度 / 配色',
+            onPointerDown: (ev) => ev.stopPropagation(),
+            onClick: () => setAppearanceOpen((prev) => !prev),
+          }, '外观'),
           // 说人话：整板在「原文 / 大白话」之间切。开关状态记在 localStorage。
           h('button', {
             style: {
@@ -1974,6 +2090,133 @@ const settleText = (card) => {
             onClick: toggle,
           }, '收起'),
         ),
+
+        // 外观浮层（c76）：外面铺一层透明挡板，点它 = 关。铺满整个面板而不是只盖内容区，
+        // 这样「点哪都算外面」，不用逐个地方挂关闭。
+        // Esc 也关：挡板同时带 onKeyDown，焦点在浮层里（拖滑杆时）按 Esc 也能收掉。
+        appearanceOpen ? h('div', {
+          key: '__appearanceBackdrop',
+          onClick: () => setAppearanceOpen(false),
+          onKeyDown: (ev) => {
+            if (ev?.key === 'Escape') {
+              ev.stopPropagation?.()
+              setAppearanceOpen(false)
+            }
+          },
+          style: { position: 'absolute', inset: 0, zIndex: 1, cursor: 'default' },
+        }) : null,
+
+        appearanceOpen ? h('div', {
+          key: '__appearancePop',
+          // 浮层自己吃掉点击，别让它冒到挡板上又把自己关了。
+          onClick: (ev) => ev.stopPropagation(),
+          style: {
+            position: 'absolute', left: 8, right: 8, top: 42, zIndex: 2,
+            background: theme.alt, border: '1px solid ' + theme.border,
+            borderRadius: 6, padding: '9px 10px', boxShadow: '0 10px 26px rgba(0,0,0,0.45)',
+            display: 'flex', flexDirection: 'column', gap: 9,
+          },
+        },
+          // —— 大小 ——
+          h('div', null,
+            h('div', {
+              style: { color: theme.muted, fontSize: 10, letterSpacing: 1.2, marginBottom: 5, fontWeight: 600 },
+            }, '大小'),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 5, marginBottom: 4 } },
+              h('span', { style: { color: theme.muted, fontSize: 10, width: 30 } }, '内嵌'),
+              EMBEDDED_SIZES.map((width) => {
+                const on = embeddedW === clampWidth(width, DEFAULT_SIZE.embedded.w)
+                return h('button', {
+                  key: 'emb' + width,
+                  title: '内嵌宽度 ' + width,
+                  onClick: () => pickSize('embedded', width),
+                  style: {
+                    padding: '1px 7px', borderRadius: 3, fontSize: 10.5, cursor: 'pointer',
+                    fontFamily: MONO, WebkitAppRegion: 'no-drag',
+                    color: on ? theme.bg : theme.muted,
+                    background: on ? theme.accent : 'transparent',
+                    border: '1px solid ' + (on ? theme.accent : theme.border),
+                  },
+                }, String(width))
+              }),
+            ),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 5 } },
+              h('span', { style: { color: theme.muted, fontSize: 10, width: 30 } }, '独立'),
+              STANDALONE_SIZES.map((width) => {
+                const on = STANDALONE_MAX_W === clampWidth(width, DEFAULT_SIZE.standalone.w)
+                return h('button', {
+                  key: 'solo' + width,
+                  title: '独立窗口宽度 ' + width,
+                  onClick: () => pickSize('standalone', width),
+                  style: {
+                    padding: '1px 7px', borderRadius: 3, fontSize: 10.5, cursor: 'pointer',
+                    fontFamily: MONO, WebkitAppRegion: 'no-drag',
+                    color: on ? theme.bg : theme.muted,
+                    background: on ? theme.accent : 'transparent',
+                    border: '1px solid ' + (on ? theme.accent : theme.border),
+                  },
+                }, String(width))
+              }),
+            ),
+            h('div', { style: { color: theme.muted, fontSize: 9.5, marginTop: 4, opacity: 0.85 } },
+              '最小 ' + MIN_W + ' × ' + MIN_H),
+          ),
+
+          // —— 透明度 ——
+          h('div', null,
+            h('div', {
+              style: { color: theme.muted, fontSize: 10, letterSpacing: 1.2, marginBottom: 5, fontWeight: 600 },
+            }, '透明度'),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
+              h('input', {
+                type: 'range', min: MIN_OPACITY, max: 100, step: 1,
+                value: clampOpacity(opacity),
+                title: '拖动调透明度，最低 ' + MIN_OPACITY + '%',
+                onChange: (ev) => pickOpacity(ev.target.value),
+                style: { flex: '1 1 auto', WebkitAppRegion: 'no-drag', accentColor: theme.accent },
+              }),
+              h('span', { style: { color: theme.text, fontSize: 10.5, fontFamily: MONO, width: 34, textAlign: 'right' } },
+                clampOpacity(opacity) + '%'),
+            ),
+            h('div', { style: { color: theme.muted, fontSize: 9.5, marginTop: 3, opacity: 0.85 } },
+              '最低 ' + MIN_OPACITY + '%，再低字就看不清了'),
+          ),
+
+          // —— 配色 ——
+          h('div', null,
+            h('div', {
+              style: { color: theme.muted, fontSize: 10, letterSpacing: 1.2, marginBottom: 5, fontWeight: 600 },
+            }, '配色'),
+            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 5 } },
+              THEMES.map((item, index) => {
+                const on = index === themeIndex
+                return h('button', {
+                  key: 'theme' + item.id,
+                  title: '配色：' + item.name,
+                  onClick: () => applyTheme(index),
+                  style: {
+                    display: 'flex', alignItems: 'center', gap: 4,
+                    padding: '2px 7px 2px 3px', borderRadius: 3, fontSize: 10.5, cursor: 'pointer',
+                    fontFamily: SANS, WebkitAppRegion: 'no-drag',
+                    color: on ? theme.bg : theme.muted,
+                    background: on ? theme.accent : 'transparent',
+                    border: '1px solid ' + (on ? theme.accent : theme.border),
+                  },
+                },
+                  // 色块预览：三层底色叠一条，比只写名字好认。
+                  h('span', {
+                    style: {
+                      width: 10, height: 10, borderRadius: 2, flex: '0 0 auto',
+                      background: item.surface, border: '1px solid ' + item.alt,
+                      boxShadow: 'inset 0 0 0 3px ' + item.bg,
+                    },
+                  }),
+                  item.name,
+                )
+              }),
+            ),
+          ),
+        ) : null,
 
         h('div', { style: { overflow: 'auto', flex: '1 1 auto' } },
           section('主线',

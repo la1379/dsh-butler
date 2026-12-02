@@ -961,14 +961,19 @@ const relLum = (hexColor) => {
 check('每套都是 bg < surface < alt（页面底 < 卡片面 < 顶栏）',
   parsedThemes.every((t) => relLum(t.bg) < relLum(t.surface) && relLum(t.surface) < relLum(t.alt)),
   parsedThemes.map((t) => t.id + ':' + [t.bg, t.surface, t.alt].map((v) => relLum(v).toFixed(3)).join('<')).join(' '))
-// 真实面板上量到的是 18.5 / 31.4 / 12.9（0-255 刻度）。这里只卡下限 8，留出换色的余地，
-// 但低于 8 就属于「肉眼分不出两层」，正是这张卡要防的那个毛病。
-check('每套相邻两层的亮度差都 > 8（0-255 刻度）',
-  parsedThemes.every((t) => (relLum(t.surface) - relLum(t.bg)) * 255 > 8
-    && (relLum(t.alt) - relLum(t.surface)) * 255 > 8),
+// 真实面板上量到的是 18.5 / 12.9（0-255 刻度）。只剩 18 和 13 的差，肉眼分不出两层，
+// 整屏糊成一片黑——这就是 c76 要治的病。所以下限不再是「>8 就算分得开」，
+// 而是 bg→surface 至少 22、surface→alt 至少 26：卡片面和顶栏都得明显亮出一档。
+check('每套相邻两层的亮度差都够（bg→surface ≥ 22、surface→alt ≥ 26，0-255 刻度）',
+  parsedThemes.every((t) => (relLum(t.surface) - relLum(t.bg)) * 255 >= 22
+    && (relLum(t.alt) - relLum(t.surface)) * 255 >= 26),
   parsedThemes.map((t) => t.id + ':'
     + ((relLum(t.surface) - relLum(t.bg)) * 255).toFixed(1) + '/'
     + ((relLum(t.alt) - relLum(t.surface)) * 255).toFixed(1)).join(' '))
+// 页面底也不能再是「纯黑一片」：原来的 #0a0c0d 只有 11.6，抬完应该到 18 以上。
+check('每套的页面底不再压到纯黑（bg 相对亮度 > 15，0-255 刻度）',
+  parsedThemes.every((t) => relLum(t.bg) * 255 > 15),
+  parsedThemes.map((t) => t.id + ':' + (relLum(t.bg) * 255).toFixed(1)).join(' '))
 
 // 卡片面：不是 transparent，且就是当前这套配色的 surface / alt。
 // done 卡用 alt（比普通卡再亮一档，表示「翻过去了」），归档卡用 surface。
@@ -1023,6 +1028,128 @@ check('非独立窗口：退回 fixed 定位', tree.props?.style?.position === '
 globalThis.window.__BUTLER_STANDALONE__ = true
 await paint()
 check('标记恢复：又限宽 420', tree.props?.style?.maxWidth === 420, String(tree.props?.style?.maxWidth))
+
+// ————————————————————————————————————————————————
+// 十七点五、外观浮层（c76）：大小 / 透明度 / 配色
+// ————————————————————————————————————————————————
+// 顶栏已经挤了五颗按钮，外观不再往顶栏上摊一排开关，收进一颗「外观」按钮点开浮层。
+// 保底尺寸是硬要求：宽度存进来 100 也渲染成 280，高度一律不低 420——再窄就三条都看不全。
+const appearanceBtn = () => nodes().find((n) => n.type === 'button' && text(n) === '外观')
+const popupNode = () => nodes().find((n) => n.props?.style?.position === 'absolute' && n.props?.style?.inset === 0 && typeof n.props?.onClick === 'function' && n.props?.style?.zIndex === 1)
+const sizeBtn = (label) => nodes().find((n) => n.type === 'button' && n.props?.title === label)
+const themePick = (name) => nodes().find((n) => n.type === 'button' && n.props?.title === '配色：' + name)
+
+check('顶栏有「外观」按钮', buttonCount('外观') === 1, 'got=' + buttonCount('外观'))
+check('外观浮层默认不展开（不给启动就糊一层）', !nodes().some((n) => text(n) === '透明度'))
+
+// 保底尺寸：把手改过的、低于保底的宽度塞进 localStorage，重新初始化状态再看渲染。
+// 渲染端不相信任何来源，只认夹过的数——这条走的就是「网上下下来的旧值」那条路。
+globalThis.window.__BUTLER_STANDALONE__ = false
+storage.set('dsh-butler:size', JSON.stringify({ embedded: { w: 100 }, standalone: { w: 100 } }))
+states.length = 0
+effectsRun.clear()
+await paint()
+check('宽度低于保底（100）→ 渲染夹到 280', tree.props?.style?.width === 280, String(tree.props?.style?.width))
+check('高度保底常驻（minHeight 420）', tree.props?.style?.minHeight === 420, String(tree.props?.style?.minHeight))
+globalThis.window.__BUTLER_STANDALONE__ = true
+await paint()
+check('独立窗口宽度低于保底（100）→ maxWidth 也夹到 280', tree.props?.style?.maxWidth === 280, String(tree.props?.style?.maxWidth))
+globalThis.window.__BUTLER_STANDALONE__ = false
+storage.delete('dsh-butler:size')
+states.length = 0
+effectsRun.clear()
+await paint()
+
+await act(() => appearanceBtn().props.onClick())
+check('点「外观」后浮层出现', nodes().some((n) => text(n) === '透明度'))
+check('浮层有「大小」一组', nodes().some((n) => text(n) === '大小'))
+check('浮层有「透明度」一组', nodes().some((n) => text(n) === '透明度'))
+check('浮层有「配色」一组', nodes().some((n) => text(n) === '配色'))
+check('浮层四套配色都在（色块 + 名字）',
+  ['曜石', '靛蓝', '朱砂', '监控'].every((name) => themePick(name) !== undefined),
+  ['曜石', '靛蓝', '朱砂', '监控'].filter((name) => themePick(name) === undefined).join(','))
+check('浮层写明保底尺寸', text(tree).includes('最小 280 × 420'))
+
+// 内嵌档位：330 → 400 → 280
+await act(() => sizeBtn('内嵌宽度 400').props.onClick())
+check('内嵌选 400：主盒 width 跟到 400', tree.props?.style?.width === 400, String(tree.props?.style?.width))
+check('内嵌宽度写进 localStorage（dsh-butler:size.embedded.w = 400）',
+  JSON.parse(storage.get('dsh-butler:size') ?? '{}')?.embedded?.w === 400,
+  storage.get('dsh-butler:size'))
+await act(() => sizeBtn('内嵌宽度 280').props.onClick())
+check('内嵌选 280：主盒 width 收成 280', tree.props?.style?.width === 280, String(tree.props?.style?.width))
+
+// 独立窗口档位：420 → 520，且不覆盖内嵌那档
+globalThis.window.__BUTLER_STANDALONE__ = true
+await paint()
+await act(() => sizeBtn('独立窗口宽度 520').props.onClick())
+check('独立窗口选 520：maxWidth 跟到 520', tree.props?.style?.maxWidth === 520, String(tree.props?.style?.maxWidth))
+check('独立宽度单独存，不覆盖内嵌那档',
+  JSON.parse(storage.get('dsh-butler:size') ?? '{}')?.standalone?.w === 520
+  && JSON.parse(storage.get('dsh-butler:size') ?? '{}')?.embedded?.w === 280,
+  storage.get('dsh-butler:size'))
+globalThis.window.__BUTLER_STANDALONE__ = false
+await paint()
+
+// 透明度：滑到 60 → '0.6'；给低于保底的 30 也变 '0.6'
+const opacityInput = () => nodes().find((n) => n.type === 'input' && n.props?.type === 'range')
+check('透明度滑杆在浮层里（min 60 / max 100）',
+  opacityInput()?.props?.min === 60 && opacityInput()?.props?.max === 100,
+  String(opacityInput()?.props?.min) + '/' + String(opacityInput()?.props?.max))
+await act(() => opacityInput().props.onChange({ target: { value: '60' } }))
+check('透明度设 60：外壳 opacity 变 0.6', tree.props?.style?.opacity === '0.6', String(tree.props?.style?.opacity))
+check('透明度写进 localStorage（dsh-butler:opacity = 60）', storage.get('dsh-butler:opacity') === '60', storage.get('dsh-butler:opacity'))
+await act(() => opacityInput().props.onChange({ target: { value: '30' } }))
+check('透明度低于保底（30）仍是 0.6，不许糊成看不见',
+  tree.props?.style?.opacity === '0.6' && storage.get('dsh-butler:opacity') === '60',
+  String(tree.props?.style?.opacity) + '/' + storage.get('dsh-butler:opacity'))
+await act(() => opacityInput().props.onChange({ target: { value: '100' } }))
+check('透明度拉回 100：外壳恢复不透明', tree.props?.style?.opacity === '1.0', String(tree.props?.style?.opacity))
+
+// 配色：浮层里选靛蓝，卡片边框与顶栏按钮文字都得跟着走（两条路同一个状态）
+await act(() => themePick('靛蓝').props.onClick())
+check('浮层选靛蓝：卡片左边框变靛蓝 review 色',
+  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid #4ec9d8',
+  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')))
+check('浮层选靛蓝：顶栏那颗轮换按钮文字也变靛蓝',
+  nodes().some((n) => n.type === 'button' && n.props?.title === '换配色' && text(n) === '靛蓝'))
+check('浮层选靛蓝：写进 localStorage', storage.get('dsh-butler:theme') === 'indigo', storage.get('dsh-butler:theme'))
+
+// 关浮层：点浮层内部不该关、点外面（挡板）该关、按 Esc 该关、再点按钮该关
+const popLayer = () => nodes().find((n) => n.props?.style?.zIndex === 2 && typeof n.props?.onClick === 'function')
+const backdropLayer = () => nodes().find((n) => n.props?.style?.zIndex === 1 && typeof n.props?.onClick === 'function')
+await act(() => popLayer().props.onClick({ stopPropagation() {} }))
+check('点浮层内部不会把自己关掉', nodes().some((n) => text(n) === '透明度'))
+await act(() => backdropLayer().props.onClick())
+check('点浮层外面（挡板）：浮层收起', !nodes().some((n) => text(n) === '透明度'))
+await act(() => appearanceBtn().props.onClick())
+check('再点「外观」又展开', nodes().some((n) => text(n) === '透明度'))
+await act(() => backdropLayer().props.onKeyDown({ key: 'Escape', stopPropagation() {} }))
+check('按 Esc：浮层收起', !nodes().some((n) => text(n) === '透明度'))
+await act(() => appearanceBtn().props.onClick())
+await act(() => appearanceBtn().props.onClick())
+check('再点一次「外观」也能收起（同一个按钮开与关）', !nodes().some((n) => text(n) === '透明度'))
+
+// 收尾：把外观改回默认，别把状态漏给后面的段
+await act(() => appearanceBtn().props.onClick())
+await act(() => sizeBtn('内嵌宽度 330').props.onClick())
+await act(() => themePick('曜石').props.onClick())
+await act(() => appearanceBtn().props.onClick())
+globalThis.window.__BUTLER_STANDALONE__ = true
+await paint()
+await act(() => appearanceBtn().props.onClick())
+await act(() => sizeBtn('独立窗口宽度 420').props.onClick())
+await act(() => appearanceBtn().props.onClick())
+globalThis.window.__BUTLER_STANDALONE__ = false
+await paint()
+storage.delete('dsh-butler:size')
+storage.delete('dsh-butler:opacity')
+check('收尾：内嵌回到 330 默认档', tree.props?.style?.width === 330, String(tree.props?.style?.width))
+globalThis.window.__BUTLER_STANDALONE__ = true
+await paint()
+check('收尾：独立回到 420 默认档', tree.props?.style?.maxWidth === 420, String(tree.props?.style?.maxWidth))
+check('收尾：配色回到曜石', storage.get('dsh-butler:theme') === 'onyx', storage.get('dsh-butler:theme'))
+
 
 // ————————————————————————————————————————————————
 // 十八、阶段（phases）真没了：旧板残留的字段一个都不认

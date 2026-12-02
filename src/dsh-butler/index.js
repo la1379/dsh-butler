@@ -114,6 +114,116 @@ const WATCH_RECENT_TOOLS = 5
 // 提醒次数跟人该看的次数一致，多了就是刷屏，少了就漏。
 const WATCH_ALERT_GAP_MS = 30 * 60_000
 
+// —— 板上提醒（2026-12-02）：卡在等的东西，不能等人想起来去看板 ——
+//
+// 盯卡提醒只管「做着做着不对劲」。活正常干完、或者板上有卡在等人点，
+// 以前一句话都没有——今天已经因此漏过一次（c75 派出后 1 小时 22 分没人看）。
+// 所以三类各按自己的周期主动说话：
+//
+//   review 24 小时：待验收放满一天 = 过了一个工作日，再放就是被忘了。
+//   blocked 72 小时：卡住经常是等外部条件，三天还没动静才值得喊；
+//                    比这更短，会把「今天卡住明天就解决」的正常情况也算进去。
+//   handoff 24 小时：板上没有在做的卡、距上次交接又过了一天，说明这轮已经收工
+//                    却没留交接档，下一轮开局得从零猜。
+//
+// 三类合成一条消息发（一个类别一条会刷屏），节流记在板上 board.reminders。
+const REMIND_REVIEW_MS = 24 * 60 * 60_000
+const REMIND_BLOCKED_MS = 72 * 60 * 60_000
+const REMIND_HANDOFF_MS = 24 * 60 * 60_000
+
+// 时间戳解析：判不出来的当「不知道」，一律不让它命中（宁可漏报也不误报）。
+const parseIsoMs = (value) => {
+  const ms = Date.parse(String(value ?? ''))
+  return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * 算这一轮板上有哪几类事在等人（第 1/2/3 类）。
+ *
+ * 三类各自按 `board.reminders.<key>` 节流：上次说过这个类别是什么时候。
+ * 用「现在 − 上次」跟自己那档阈值比，过了才再说一次。存时间戳而不是布尔，
+ * 是因为三类周期不同：review 一天一提醒，blocked 三天一提醒。
+ *
+ * 「距上次交接」没有可靠的板上字段：交接由 CLI 写 `relayPending.seenAt`，
+ * 而 processRelayAuto 兑现后就把 relayPending 删了。所以这里退一步：
+ * 只要 relayPending 还在（说明交接过、还没被下一轮接手），且 seenAt 距今
+ * 不满一天，就不催交接档；提醒频率本身由 `reminders.handoff` 节流兜住。
+ */
+const collectBoardReminders = (board, cards, nowMs, prevReminders) => {
+  const prev = prevReminders && typeof prevReminders === 'object' && !Array.isArray(prevReminders)
+    ? prevReminders
+    : {}
+  const list = (Array.isArray(cards) ? cards : []).filter((card) => card && typeof card === 'object')
+  const out = { review: [], blocked: [], handoff: false, handoffCards: 0, changed: false, next: null }
+
+  const cooledDown = (key, spanMs) => {
+    const at = parseIsoMs(prev[key])
+    return at === null || nowMs - at >= spanMs
+  }
+  const olderThan = (card, spanMs) => {
+    const at = parseIsoMs(card.updatedAt)
+    return at !== null && nowMs - at >= spanMs
+  }
+
+  // 先算「条件成不成立」，再算「这一轮要不要说」。两件事必须分开：
+  // 条件成立、但还在节流里——这时的候选集是空的，如果拿它去判断节流戳，
+  // 戳会被当成「这一类已经清空了」删掉，下一轮立刻又能说，节流等于没有。
+  const rawReview = list
+    .filter((card) => card.status === 'review' && olderThan(card, REMIND_REVIEW_MS))
+    .map((card) => ({ id: card.id, title: clean(card.title ?? '') }))
+  const rawBlocked = list
+    .filter((card) => card.status === 'blocked' && olderThan(card, REMIND_BLOCKED_MS))
+    .map((card) => ({ id: card.id, title: clean(card.title ?? '') }))
+  // 「没有在做的卡」= 没有一张卡在 doing 或 todo（归档的不算，它等于不在了）。
+  // review / blocked / done 都放行：review 是「等人点」、blocked 是「等人救」、
+  // done 是「收工」——三种都没有人在干活，正是该考虑出一份交接档的时候。
+  // （这一条必须跟「review 超期」「blocked 太久」能同时成立，否则一块板
+  //   只剩几张等人点的卡时，反而永远催不出交接档。）
+  const alive = list.filter(
+    (card) => !card.archivedAt && (card.status === 'doing' || card.status === 'todo'),
+  )
+  // 「上次交接」：交接档写完 CLI 会写 relayPending.seenAt，下一轮接手时
+  // processRelayAuto 把它删掉。于是「有 relayPending 且不满一天」= 刚交接过，
+  // 先别催第二份。没有这个字段就当没交接过。
+  const pendingSeenAt = parseIsoMs(board?.relayPending?.seenAt)
+  const handoffHolds = list.length > 0
+    && alive.length === 0
+    && (pendingSeenAt === null || nowMs - pendingSeenAt >= REMIND_HANDOFF_MS)
+
+  if (cooledDown('review', REMIND_REVIEW_MS)) out.review = rawReview
+  if (cooledDown('blocked', REMIND_BLOCKED_MS)) out.blocked = rawBlocked
+  if (cooledDown('handoff', REMIND_HANDOFF_MS) && handoffHolds) {
+    out.handoff = true
+    out.handoffCards = list.length
+  }
+
+  // 节流戳的三种结局，一次算清：
+  //   这一轮真说了     → 戳改成现在（从这一刻起重新计时）
+  //   条件没了         → 删掉（这一类已经清空，别让旧戳压住下一次）
+  //   条件还在但没说   → 原样不动（重要：动了就等于每轮把倒计时清零，永远不再说）
+  // 第二条是「状态变了要能重新提醒」的实现：review 卡全被点通过之后，
+  // 如果留着旧戳，明天新来一张过期的 review 卡会被 24 小时节流压住，
+  // 那张卡就等于没人管。清空比分状态机简单，也不会多说话。
+  const now = new Date(nowMs).toISOString()
+  const next = { ...prev }
+  let touched = false
+  const settleKey = (key, holds, said) => {
+    if (said) {
+      next[key] = now
+      touched = true
+    } else if (!holds && Object.prototype.hasOwnProperty.call(next, key)) {
+      delete next[key]
+      touched = true
+    }
+  }
+  settleKey('review', rawReview.length > 0, out.review.length > 0)
+  settleKey('blocked', rawBlocked.length > 0, out.blocked.length > 0)
+  settleKey('handoff', handoffHolds, out.handoff)
+  out.next = touched ? next : null
+  out.changed = touched
+  return out
+}
+
 // 会写文件的工具：只有这些算「这一步写了东西」。
 // 为什么只认写：守则明说「读到就够了」，读别处的文件是允许的；
 // 把读也算进越界，每张卡都会因为读 board.json / AGENTS.md 立刻报 out-of-scope，
@@ -2365,6 +2475,9 @@ export function apply(ctx, rawConfig = {}) {
       // 「会话跑完 · 自动结算」而卡其实正在做——那比不显示更误导人。
       delete card.settledAt
       delete card.settleReason
+      // 通知戳同理会过期：重派之后这张卡再结算就是一次新的「干完了」，
+      // 不清掉的话第二次结算会被当成「已经通知过」，管家永远收不到那条。
+      delete card.settledNotifiedAt
       await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
       return { ok: true, sessionId, title: renamed?.ok ? renamed.title : null, renameError: renamed?.ok ? null : renamed?.error ?? null, workspaceCwd: dispatchCwd || null, permissionSkipped: fallbackPermissionSkipped || null }
     })
@@ -2683,7 +2796,18 @@ export function apply(ctx, rawConfig = {}) {
   const settleDispatchedCards = async (boardPath, options = {}) => {
     const nowMs = options.nowMs ?? Date.now()
     const maxCards = options.maxCards ?? SETTLE_MAX_CARDS
-    const result = { settled: [], skipped: [], failed: [], corrected: [], alerts: [], changed: false }
+    // notices：这一轮要主动推给管家会话的「平安报」和「板上提醒」。
+    // 跟 alerts（盯卡异常）分开：alerts 是「在做的卡出问题了」，notices 是
+    // 「活干完了」和「板子静悄悄没人管」——前者要处置，后者只是告知。
+    const result = {
+      settled: [],
+      skipped: [],
+      failed: [],
+      corrected: [],
+      alerts: [],
+      notices: { settled: [], review: [], blocked: [], handoff: false, handoffCards: 0 },
+      changed: false,
+    }
     if (!boardPath) return result
 
     // t-lock：结算也是「读板 → 改卡 → 写回」。整段在锁里，且锁内重新读：
@@ -2894,8 +3018,18 @@ export function apply(ctx, rawConfig = {}) {
             break
           }
         }
-        result.settled.push({ id: card.id, status, reason })
+        const title = clean(card.title ?? '')
+        result.settled.push({ id: card.id, status, reason, title })
         result.changed = true
+        // —— 第 0 类：「活干完了」要主动说一声 ——
+        // 盯卡提醒只发异常，活正常干完时没有任何东西会告诉管家，它只能人肉轮询 board
+        // 或者等人来问（2026-12-02 因此漏看 c75 一小时二十二分）。
+        // settledNotifiedAt 不是节流而是「这条已经通知过」的记号：写在同一次写盘里，
+        // 所以发送失败也不会回滚、下一轮也不会重发。
+        if (!card.settledNotifiedAt) {
+          card.settledNotifiedAt = now
+          result.notices.settled.push({ id: card.id, title, status, reason })
+        }
       }
 
       // —— 结算自纠：settleReason 和 status 对不上的卡 ——
@@ -2924,10 +3058,32 @@ export function apply(ctx, rawConfig = {}) {
         result.changed = true
       }
 
+      // —— 第 1/2/3 类：板上在等人的事（review 超期 / blocked 挂太久 / 该写交接档） ——
+      // 放在 changed 判断之前：板上全是 review 卡时主循环一张都不碰、changed 恒为 false，
+      // 要是放到 return 之后，这种「最该提醒的板」反而永远不会提醒。
+      // 打标记也要算进 changed，否则这次算出来的节流时间戳写不进盘，下一轮又发一遍。
+      const reminders = collectBoardReminders(board, cards, nowMs, board.reminders)
+      if (reminders.changed) {
+        // next 为 null = 三类都没命中、旧戳该清掉。写 null 会在板上留个
+        // 「reminders: null」的疤，索性别留着（board.reminders 本来就可以不存在）。
+        if (reminders.next) board.reminders = reminders.next
+        else delete board.reminders
+        result.notices.review = reminders.review
+        result.notices.blocked = reminders.blocked
+        result.notices.handoff = reminders.handoff
+        result.notices.handoffCards = reminders.handoffCards
+        result.changed = true
+      }
+
       if (!result.changed) return result
       await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
       // 管家会话 id 带出去：提醒要在锁外发（见 settleRound 里的注释）。
-      if (result.alerts.length) result.butlerSessionId = String(board?.butler?.sessionId ?? '')
+      // 先把状态写进盘、再发消息：发失败不能让状态回滚（notices 也一样）。
+      const hasNotices = result.notices.settled.length || result.notices.review.length
+        || result.notices.blocked.length || result.notices.handoff
+      if (result.alerts.length || hasNotices) {
+        result.butlerSessionId = String(board?.butler?.sessionId ?? '')
+      }
       return result
     })
   }
@@ -2998,6 +3154,82 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
+   * 把「活干完了」和「板上在等人的事」推给管家会话（2026-12-02）。
+   *
+   * 跟 sendWatchAlerts 分开：那条报的是异常（越界/空转/可能已死），要人处置；
+   * 这条报的是正常进度和该点的事，只是告知。两条各自一次 prompt，一班最多两条。
+   *
+   * 四类合成一条消息：先报结算（最有用的、带卡号和结论），再报三类待办。
+   * 一个类别一条会刷屏——而提醒一旦刷屏，人就会把整条通道静音，等于没做。
+   *
+   * 发不出去不抛：这条消息是为了少漏事，不能因为它让整轮结算失败。
+   */
+  const sendBoardNotices = async (notices, butlerSessionId) => {
+    const settled = Array.isArray(notices?.settled) ? notices.settled : []
+    const review = Array.isArray(notices?.review) ? notices.review : []
+    const blocked = Array.isArray(notices?.blocked) ? notices.blocked : []
+    const handoff = Boolean(notices?.handoff)
+    if (!settled.length && !review.length && !blocked.length && !handoff) {
+      return { sent: false, why: '没有要提醒的' }
+    }
+    if (!butlerSessionId) return { sent: false, why: '这个工作区还没有管家' }
+    const controller = getSessionController()
+    if (!controller) return { sent: false, why: 'sessionController 不可用' }
+
+    // 结算的结论要说人话：只给 status 值（review/todo）人是看不懂的，
+    // 得说「待验收 / 未开 / 卡住」，再补一句人接下来该干什么。
+    const whyOf = (reason) => {
+      if (reason === 'completed') return '干完了'
+      if (reason === 'error') return '报错了'
+      if (reason === 'aborted') return '被叫停了'
+      if (reason === 'interrupted') return '被中断了'
+      if (reason === 'blocked') return '自己说卡住了'
+      return '结束了'
+    }
+    const lines = []
+    if (settled.length) {
+      lines.push('【结算】有 ' + settled.length + ' 张卡干完了：')
+      for (const item of settled) {
+        const label = CARD_STATUS_LABEL[item.status] ?? item.status
+        lines.push(
+          '- ' + item.id + '「' + item.title + '」' + whyOf(item.reason)
+            + '，结算成 ' + label + '（' + item.status + '）'
+            + (item.status === 'review' ? '，等你点通过' : ''),
+        )
+      }
+    }
+    const pending = []
+    if (review.length) {
+      pending.push('【待验收】' + review.length + ' 张卡在等你点通过：'
+        + review.map((c) => c.id).join('、'))
+    }
+    if (blocked.length) {
+      pending.push('【卡住】' + blocked.length + ' 张卡挂了 3 天以上，要不要归档或重开：'
+        + blocked.map((c) => c.id).join('、'))
+    }
+    if (handoff) {
+      pending.push('【交接】这张板没有在做的卡了（' + (notices.handoffCards ?? 0)
+        + ' 张里没有一张在 doing 或 todo），要不要出一份交接档')
+    }
+    const text = [...lines, ...(lines.length && pending.length ? [''] : []), ...pending].join('\n')
+
+    try {
+      await controller.prompt(
+        {
+          requestId: randomUUID(),
+          sessionId: butlerSessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        },
+        new AbortController().signal,
+      )
+      return { sent: true }
+    } catch (error) {
+      return { sent: false, why: '发消息失败：' + (error?.message ?? error) }
+    }
+  }
+
+  /**
    * 一轮扫描：把「默认板 + 各个有 doing 卡的工作区板」都结算一遍。
    * 上限 SETTLE_MAX_BOARDS 块板，避免工作区多的时候一轮拖太久。
    *
@@ -3005,7 +3237,16 @@ export function apply(ctx, rawConfig = {}) {
    * 读它只是想知道「哪些目录可能有板」。读不到就只结算默认板，不影响主流程。
    */
   const settleRound = async (options = {}) => {
-    const out = { boards: 0, settled: 0, corrected: [], skipped: [], failed: [], details: [], alerts: [] }
+    const out = {
+      boards: 0,
+      settled: 0,
+      corrected: [],
+      skipped: [],
+      failed: [],
+      details: [],
+      alerts: [],
+      notices: [],
+    }
     // staleMs 默认取 config.settleStaleMs（可配置：跑长任务的机器可以放宽），
     // 调用方显式传了就用传的（测试靠这个把兜底路径逼出来）。
     const staleMs = options.staleMs ?? config.settleStaleMs
@@ -3041,6 +3282,24 @@ export function apply(ctx, rawConfig = {}) {
         if (one.alerts?.length) {
           const sent = await sendWatchAlerts(one.alerts, one.butlerSessionId)
           for (const item of one.alerts) out.alerts.push({ ...item, boardPath, sent: sent.sent, why: sent.why })
+        }
+        // 板上提醒：结算/待验收/卡住/该交接，四类合成一条。
+        // 同样在锁外发，理由跟上面一样。一条都没有就不发（不报平安）。
+        const notices = one.notices
+        const hasNotices = notices?.settled?.length || notices?.review?.length
+          || notices?.blocked?.length || notices?.handoff
+        if (hasNotices) {
+          const sent = await sendBoardNotices(notices, one.butlerSessionId)
+          out.notices.push({
+            boardPath,
+            sent: sent.sent,
+            why: sent.why,
+            settled: notices.settled ?? [],
+            review: notices.review ?? [],
+            blocked: notices.blocked ?? [],
+            handoff: Boolean(notices.handoff),
+            handoffCards: notices.handoffCards ?? 0,
+          })
         }
       } catch {
         // 一块板出错不该拖垮整轮，下一块继续。
@@ -3143,6 +3402,10 @@ export function apply(ctx, rawConfig = {}) {
       // 这一轮推给管家的盯卡提醒：{ id, title, level, outOfScope, idleMin, sessionId, sent, why }。
       // 没有异常就是空数组——刻意不返回「平安」项，见 sendWatchAlerts 的注释。
       alerts: round.alerts,
+      // 这一轮推给管家的板上提醒（结算 / 待验收 / 卡住 / 该交接）：
+      // { boardPath, sent, why, settled: [{id,title,status,reason}], review: [{id,title}],
+      //   blocked: [{id,title}], handoff, handoffCards }。一条都没发就是空数组。
+      notices: round.notices,
     }
   }
 
