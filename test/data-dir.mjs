@@ -30,10 +30,10 @@ const ILLEGAL = /[<>:"/\\|?*]/
 // ————————————————————————————————————————————————
 // 1. 四种写法必须落到同一个编码目录
 const variants = [
-  'D:\\20260606-now-app\\bro问我dsh管家插件',
-  'D:/20260606-now-app/bro问我dsh管家插件',
-  'D:/20260606-now-app/bro问我dsh管家插件/',
-  'd:/20260606-now-app/bro问我dsh管家插件',
+  'D:\\work\\demo-project',
+  'D:/work/demo-project',
+  'D:/work/demo-project/',
+  'd:/work/demo-project',
 ]
 const encoded = variants.map((v) => encodeWorkspaceDir(v))
 check(
@@ -42,7 +42,7 @@ check(
   encoded.join(' | '),
 )
 check('编码带 8 位 sha256 前缀', /^[0-9a-f]{8}-/.test(encoded[0]), encoded[0])
-check('后缀是可读目录名', encoded[0].endsWith('bro问我dsh管家插件'), encoded[0])
+check('后缀是可读目录名', encoded[0].endsWith('demo-project'), encoded[0])
 
 // 反斜杠与正斜杠之间只差归一化，散着再验一次，失败时能定位是哪一维
 check('正反斜杠一致', encodeWorkspaceDir('D:\\x\\y') === encodeWorkspaceDir('D:/x/y'))

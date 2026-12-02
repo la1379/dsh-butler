@@ -308,13 +308,20 @@ if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
   const repo = pkg.repository
   const repoUrl = typeof repo === 'string' ? repo : repo?.url
   check('repository 字段存在且是 URL', Boolean(repoUrl) && /^[a-z+]+:\/\//i.test(String(repoUrl)), String(repoUrl))
-  // 占位 URL 只允许用保留域名（example.invalid / example.com / localhost），
+  // 占位 URL 只允许用保留域名（example.invalid / example.com / localhost）；
   // 编一个看起来像真的 github.com/xxx/yyy 会把人引到不存在的仓库，这条拦住它。
-  const repoHost = (String(repoUrl ?? '').match(/^[a-z+]+:\/\/([^/]+)/i)?.[1] ?? '').toLowerCase()
+  // 例外是已发布的那一个仓库：把它写进白名单，除此之外的 github.com 一律按「编的」算。
+  const PUBLISHED_REPO = 'la1379/dsh-butler' // https://github.com/la1379/dsh-butler，2026-12-02 实测 HTTP 200
+  const repoMatch = String(repoUrl ?? '')
+    .replace(/^git\+/i, '')
+    .match(/^[a-z]+:\/\/([^/]+)\/([^/#?]+)\/([^/#?]+?)(?:\.git)?(?:[#?].*)?$/i)
+  const repoHost = (repoMatch?.[1] ?? '').toLowerCase()
+  const repoSlug = repoMatch ? `${repoMatch[2]}/${repoMatch[3]}`.toLowerCase() : ''
+  const RESERVED_HOST = /^(example\.(invalid|com|org|net)|localhost|127\.0\.0\.1)$/
   check(
     'repository 要么是真实仓库，要么是保留域名的占位（不编不存在的仓库）',
-    Boolean(repoHost) && !/^(www\.)?github\.com$/.test(repoHost),
-    repoHost || '（取不到主机名）',
+    RESERVED_HOST.test(repoHost) || (repoHost === 'github.com' && repoSlug === PUBLISHED_REPO),
+    repoSlug ? `${repoHost}/${repoSlug}` : repoHost || '（取不到主机名）',
   )
   check('engines 字段存在', Boolean(pkg.engines) && typeof pkg.engines === 'object', JSON.stringify(pkg.engines))
   const nodeRange = String(pkg.engines?.node ?? '')

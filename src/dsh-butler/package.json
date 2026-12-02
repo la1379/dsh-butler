@@ -38,7 +38,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://example.invalid/dsh-butler.git"
+    "url": "git+https://github.com/la1379/dsh-butler.git"
+  },
+  "homepage": "https://github.com/la1379/dsh-butler#readme",
+  "bugs": {
+    "url": "https://github.com/la1379/dsh-butler/issues"
   },
   "keywords": [
     "dsh",

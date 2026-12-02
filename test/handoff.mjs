@@ -303,7 +303,7 @@ try {
   // ——————— 九、t20：反斜杠路径完整保留，脱敏不放松 ———————
   // 真实形状：Windows 绝对路径里一串反斜杠，一个都不能丢。
   const WIN_PATH = 'C:\\a\\b\\c'
-  const DEEP_PATH = 'C:\\Users\\21952\\Documents\\deepseek-harness\\default-workspace\\20261029_dsh-butler'
+  const DEEP_PATH = 'C:\\Users\\demo\\Documents\\some-workspace\\20261029_demo-project'
   reset()
   const t20Res = await writeHandoff(boardOf({
     mainline: 'M-路径',
@@ -316,7 +316,7 @@ try {
   const t20Text = typeof t20Res.path === 'string' ? readFileSync(t20Res.path, 'utf8') : ''
   check('t20 普通 Windows 路径 C:\\a\\b\\c 完整保留', t20Text.includes(WIN_PATH), t20Text.split('\n').find((l) => l.includes('c60')) ?? '')
   check('t20 深层路径一个反斜杠都不少', t20Text.includes(DEEP_PATH))
-  check('t20 路径没被压成连写（default-workspace61029 那种）', !t20Text.includes('workspace61029'))
+  check('t20 路径没被压成连写（some-workspace20261029 那种）', !t20Text.includes('some-workspace20261029'))
 
   // 脱敏是本职，不能为了保路径把它关了：同一份档里敏感行照样要被遮蔽。
   reset()

@@ -37,6 +37,15 @@ config:
 
 **装。**
 
+从 GitHub 装：
+
+```
+git clone https://github.com/la1379/dsh-butler.git
+dsh plugin --profile desktop add file:<clone 下来的目录>/src/dsh-butler
+```
+
+用本地已有的源码装：
+
 ```
 dsh plugin --profile desktop add file:<项目目录>/src/dsh-butler
 ```

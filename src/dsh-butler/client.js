@@ -21,6 +21,10 @@ window.__ModuleLoader__.load({
     // 两个入口管同一件事只会互相打架（开关开着但筛选是「在做」时到底显示什么？说不清）。
     // 所以 dsh-butler:archived 那个旧键整个删了，一个键管所有档位。
     const STATUS_KEY = 'dsh-butler:status'
+    // 展开看全文：note / prompt / scope 平时都被截成两行摘要（prompt 连摘要都只取前 100 字），
+    // 想看一张卡到底要工人干什么只能去终端跑 butler.mjs。这里记「哪些卡是摊开的」，
+    // 存的是卡 id 的 JSON 数组（跟 dsh-butler:pos 一个路子），刷新后还在。
+    const EXPANDED_KEY = 'dsh-butler:expanded'
     // 卡片排序：在动的排最前（一眼看到现在在干嘛），收了的沉底（历史记录，不常看）。
     // 只比状态、不比时间，组内顺序靠 sort 的稳定性保住 board.json 里的原顺序。
     const STATUS_ORDER = ['doing', 'review', 'blocked', 'todo', 'done']
@@ -362,6 +366,19 @@ const settleText = (card) => {
       return EMPTY_BY_STATUS[filter] ?? '这一档没有卡'
     }
 
+    // 读上次摊开了哪几张卡。认得的值只有字符串卡号；手改坏了 / 旧格式一律当「都没展开」，
+    // 别让一个脏值把整块渲染带崩。返回空数组而不是 null：调用处只做 includes。
+    function readExpanded() {
+      try {
+        const raw = localStorage.getItem(EXPANDED_KEY)
+        if (!raw) return []
+        const list = JSON.parse(raw)
+        if (!Array.isArray(list)) return []
+        return list.map((item) => String(item ?? '')).filter(Boolean)
+      } catch { /* ignore */ }
+      return []
+    }
+
     function editInputStyle(theme) {
       return {
         width: '100%', padding: '3px 6px', borderRadius: 4, fontSize: 12,
@@ -540,6 +557,74 @@ const settleText = (card) => {
       return { fontSize: 10.5, lineHeight: 1.5, color: theme.muted, opacity: 0.9 }
     }
 
+    // —— 展开看全文 ——
+    // 卡面平时只有两行摘要：note 被 clamp 掉，prompt 连摘要都只取前 100 字。
+    // 想知道「这张卡到底要工人干什么」，以前只能去终端跑 butler.mjs。
+    // 现在点一颗小的「展开全文」，在**同一张卡内部**铺开三样东西：
+    // 备注（保留换行）、工人实收正文（等宽 + 限高可滚）、范围（一行一条）。
+    // 只把卡撑开，不新建容器、不换位置——卡壳、左边框、排序一个都不动。
+    function expandToggleStyle(theme, on) {
+      return {
+        flex: '0 0 auto', padding: '0 5px', borderRadius: 3, cursor: 'pointer',
+        fontSize: 10.5, lineHeight: '16px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+        color: on ? theme.accent : theme.muted, background: 'transparent',
+        border: '1px solid transparent', opacity: on ? 1 : 0.72,
+        letterSpacing: 0.2,
+      }
+    }
+
+    // 摊开的那一层：跟派卡审阅区一个做法——一道虚线跟卡面分开，读起来像
+    // 「这张卡临时摊开的一层」，而不是卡上又多了一行。
+    // userSelect 必须显式写 text：内嵌小窗拖拽时整块是 none，这里的全文要能选中复制。
+    function expandWrapStyle(theme) {
+      return {
+        marginTop: 4, paddingTop: 6, borderTop: '1px dashed ' + theme.border,
+        display: 'flex', flexDirection: 'column', gap: 5, userSelect: 'text',
+      }
+    }
+
+    // 三块的小标题：极小字号 + 大字距，跟面板别处的小标题同一套手感。
+    function expandLabelStyle(theme) {
+      return {
+        fontSize: 10, letterSpacing: 1, color: theme.muted, opacity: 0.75,
+        fontFamily: SANS, userSelect: 'text',
+      }
+    }
+
+    // 备注：保留换行。备注通常不长，不额外限高——限了反而截住真正想看的那几句。
+    function expandNoteStyle(theme) {
+      return {
+        fontSize: 11.5, lineHeight: 1.55, color: theme.text,
+        whiteSpace: 'pre-wrap', wordBreak: 'break-word', userSelect: 'text',
+      }
+    }
+
+    // 工人实收正文：动辄几千字，限高 + 可滚，别让一张卡把下面几十张顶出屏幕。
+    // 底色压到 alt（比卡面再深/亮一档）：一眼看出这是「摊出来的原文」，不是卡自己的正文。
+    function expandPromptStyle(theme) {
+      return {
+        maxHeight: 168, overflowY: 'auto', padding: '5px 7px', borderRadius: 4,
+        background: theme.alt, border: '1px solid ' + theme.border,
+        fontSize: 10.5, lineHeight: 1.5, fontFamily: MONO,
+        color: theme.text, opacity: 0.92,
+        whiteSpace: 'pre-wrap', wordBreak: 'break-word', userSelect: 'text',
+      }
+    }
+
+    // 范围：一行一条路径，等宽。不拼成一句——路径里有冒号有反斜杠，拼一起读不出来。
+    function expandScopeStyle(theme) {
+      return {
+        display: 'flex', flexDirection: 'column', gap: 2,
+        fontSize: 10.5, lineHeight: 1.5, fontFamily: MONO, color: theme.text,
+        whiteSpace: 'pre-wrap', wordBreak: 'break-word', userSelect: 'text',
+      }
+    }
+
+    // 三样都空时的一句话：摊开一层空白比不摊开更让人困惑。
+    function expandHintStyle(theme) {
+      return { fontSize: 10.5, lineHeight: 1.5, color: theme.muted, opacity: 0.9, userSelect: 'text' }
+    }
+
     function Panel({ ctx }) {
       const [open, setOpen] = react.useState(() => {
         try { return localStorage.getItem('dsh-butler:open') !== '0' } catch { return true }
@@ -571,6 +656,9 @@ const settleText = (card) => {
       // 状态筛选（t39）：'all' = 全看，其余是 chip 的档位。存 localStorage，
       // 重开面板还是上次筛的那一档（上次筛「在做」，下次打开还在「在做」，符合预期）。
       const [statusFilter, setStatusFilter] = react.useState(readStatusFilter)
+      // 展开看全文：存的是摊开的卡号数组（不是单张）——清板子时常常要连着摊开好几张。
+      // 只进 localStorage，不进卡片本身：这是「我此刻在看什么」，不是卡的数据。
+      const [expanded, setExpanded] = react.useState(readExpanded)
       // 开张：opening 是正在开张的会话 id（按钮转圈用）；
       // bootword 拿到开机词全文后存在这里——「手动复制」那档要把全文摆出来让人选。
       const [opening, setOpening] = react.useState('')
@@ -705,6 +793,18 @@ const settleText = (card) => {
         setStatusFilter((prev) => {
           const next = prev === key && key !== 'all' ? 'all' : key
           try { localStorage.setItem(STATUS_KEY, next) } catch { /* ignore */ }
+          return next
+        })
+      }
+
+      // 点「展开全文」：摊开 / 收起这一张卡。只改这个数组，**不动 data / 不动排序**——
+      // 展开是「看同一张卡的更多字」，不该让它在板上换个位置。
+      const toggleExpanded = (cardId) => {
+        const id = String(cardId ?? '')
+        if (!id) return
+        setExpanded((prev) => {
+          const next = prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+          try { localStorage.setItem(EXPANDED_KEY, JSON.stringify(next)) } catch { /* ignore */ }
           return next
         })
       }
@@ -1384,6 +1484,15 @@ const settleText = (card) => {
         // 展开编辑条时不给——那里面本来就有一份，两处同时出现会让人以为能点两次。
         // 这个标记还决定第 1 层谁挂 marginLeft:auto（谁在右边谁推），保证铅笔始终贴最右。
         const cardAct = !isEditing && (archived || canArchive(card))
+        // 展开看全文：这张卡摊开了没有。scope 是数组，拼成「一行一条」的原文。
+        const isExpanded = expanded.includes(String(card.id ?? ''))
+        const fullNote = String(card.note ?? '')
+        const fullPrompt = String(card.prompt ?? '')
+        const scopeList = Array.isArray(card.scope)
+          ? card.scope.map((item) => String(item ?? '')).filter((item) => item.trim())
+          : []
+        // 有东西可摊才给入口：三样都空的卡拉一颗「展开全文」出来，点开也只有一句「没有」。
+        const expandable = Boolean(fullNote.trim() || fullPrompt.trim() || scopeList.length)
         return h('div', {
           key: card.id,
           style: cardShellStyle(theme, status, hoverCard === card.id, archived),
@@ -1457,6 +1566,16 @@ const settleText = (card) => {
                   onClick: () => archiveOne(card),
                   style: { ...cardActStyle(theme), marginLeft: 'auto' },
                 }, '归档')),
+            // 展开看全文：卡面平时只有两行摘要，要看这张卡到底要工人干什么得去终端的日子结束了。
+            // 编辑条开着时不渲染：那时候卡上已经有一份标题输入框和编辑条，再多一层就啰嗦了。
+            !isEditing && expandable && h('button', {
+              key: 'expand',
+              title: isExpanded
+                ? '收起来，只看摘要'
+                : '摊开这张卡：备注全文 / 工人实收正文 / 范围（能选中复制）',
+              onClick: () => toggleExpanded(card.id),
+              style: expandToggleStyle(theme, isExpanded),
+            }, isExpanded ? '收起全文' : '展开全文'),
             // 铅笔：点开编辑条（改状态 / 删卡）。双击标题也能进来。
             // 卡面上有归档/恢复时它不挂 auto：那个由快捷入口推到最右，铅笔跟在后面。
             h('button', {
@@ -1558,6 +1677,32 @@ const settleText = (card) => {
             }
             return items.length > 0 && h('div', { key: 'meta', style: cardMetaStyle(theme) }, items)
           })(),
+          // 展开区：在同一张卡内部摊开。位置紧贴 meta、编辑条之前——
+          // 先看全文再决定改不改状态，顺序跟读卡一样。
+          // 三块各带一个小标题；哪块是空的就整块不渲染，不留空标题。
+          isExpanded && h('div', { key: 'expanded', style: expandWrapStyle(theme) },
+            fullNote.trim()
+              ? h('div', { key: 'notebox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+                  h('div', { style: expandLabelStyle(theme) }, '备注全文'),
+                  h('div', { key: 'notetext', style: expandNoteStyle(theme) }, fullNote))
+              : null,
+            fullPrompt.trim()
+              ? h('div', { key: 'promptbox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+                  h('div', { style: expandLabelStyle(theme) },
+                    '工人实收正文 ' + fullPrompt.length + ' 字'),
+                  h('div', { key: 'prompttext', style: expandPromptStyle(theme) }, fullPrompt))
+              : null,
+            scopeList.length > 0
+              ? h('div', { key: 'scopebox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+                  h('div', { style: expandLabelStyle(theme) }, '范围 ' + scopeList.length + ' 条'),
+                  h('div', { key: 'scopelist', style: expandScopeStyle(theme) },
+                    scopeList.map((item, index) => h('div', { key: 'scope' + index }, item))))
+              : null,
+            // 三样都空（理论上进不来：没东西就没有入口），留一句话说明为什么是空的。
+            !fullNote.trim() && !fullPrompt.trim() && scopeList.length === 0
+              ? h('div', { key: 'empty', style: expandHintStyle(theme) }, '这张卡没有备注、正文和范围')
+              : null,
+          ),
           // 编辑条：状态按钮 + 删卡（二次确认）。平时不显示，省地方。
           // 带会话的卡少一个「已收」：那一步只能由人在验收条上点「通过」。
           isEditing && h('div', {

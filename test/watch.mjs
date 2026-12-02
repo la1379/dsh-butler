@@ -11,12 +11,17 @@
 //   2c. 刚派出（3 分钟）连读 10 步 → level='ok'（空转有最小观察窗，t60 修误报）
 //   2d. 派出 3 分钟就碰 scope 外文件 → level='out-of-scope'（越界不受时间窗影响）
 //   2e. 老卡没记 dispatchedAt、连续 8 步只读 → level='ok'（宁可漏报也别误报）
+//   2g. 卡死能报 —— 日志 mtime 和 dispatchedAt 都过 2 小时、日志读得到 → level='dead'
+//   2g2. 日志 3 小时前但 20 分钟前才派出 → 不报 dead（宽限里，可能刚接手）
+//   2g3. 日志 10 分钟前刚写过 → 不报 dead（还在活）
+//   2g4. 日志读不到（missing）→ 不报 dead（分不清是死了还是路径不对）
+//   2g5. 最后是 turn/end → 走结算那条路，watch 不给 dead
 //   3. 正常不报 —— 写的就是 scope 里的文件 → level='ok'
 //   4. 没 scope 的卡跳过 —— 老卡不给它编范围，一个 watch 字段都不写
 //   5. 老板没 watch 字段不崩 —— 之前没有这个字段，读不到就是没有
 //   6. 读不到日志不误报 —— 解不出 tool/call 时不许报 stalled
 // 外加一张「检测归检测」的底线：监督只写 card.watch，不动 status / note / abort。
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import zlib from 'node:zlib'
@@ -415,6 +420,150 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
   const host = makeHost(box)
   await host.hit('settle')
   check('dispatchedAt 坏值不报空转', cardOf(box.boardPath, 'c1').watch?.level === 'ok', String(cardOf(box.boardPath, 'c1').watch?.level))
+  done(host, box)
+}
+
+// —— 2g. 卡死（dead）：会话进程没了，卡片永远停在 doing ——
+//
+// 三档判据同时满足才报：能读到工具调用（calls.length > 0）+ 日志 mtime 距今 ≥ 2 小时
+// + 卡上的 dispatchedAt 也超了 2 小时。只报信号，不改状态、不 abort。
+//
+// 造法：日志文件用 utimesSync 把 mtime 拨回去（真日志写完就没人再碰，mtime 就是它
+// 最后一次写盘的时刻，这个量在测试里只能手工拨）。同时必须把 settleStaleMs 放大：
+// 日志静默超过 30 分钟时 readSessionVerdict 会先判 stale（reason='interrupted'），
+// 卡被结算成 todo，根本走不到 watch 那一支——那已经是另一条路（静默超时收摊），
+// 不是这张卡要补的那个「进程没了但日志没超时」的洞。
+{
+  const log = runningLog([
+    toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(181) }),
+    toolCall('read', { file_path: WS + '\\test\\watch.mjs' }, { time: msAgo(180) }),
+  ])
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '进程没了但卡还挂着',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(180),
+  }], { log })
+  const old = new Date(Date.now() - 180 * 60_000)
+  utimesSync(box.logFile, old, old)
+  const host = makeHost(box, { settleStaleMs: 6 * 60 * 60_000 })
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('卡死：level=dead', card.watch?.level === 'dead', String(card.watch?.level))
+  check('卡死：idleMin 是 180 分钟左右', Number.isInteger(card.watch?.idleMin) && card.watch.idleMin >= 178 && card.watch.idleMin <= 182, String(card.watch?.idleMin))
+  check('卡死：卡仍在 doing（只报信号，不自动处置）', card.status === 'doing', card.status)
+  check('卡死：level 不是 stalled（死会话不该只显示成空转）', card.watch?.level !== 'stalled', String(card.watch?.level))
+  done(host, box)
+}
+
+// —— 2g2. 日志老、但卡是 20 分钟前才派的 → 不报 dead（还在宽限里）——
+// 守住「有人刚接手就报死」：日志可能是上一任留下的，派出去才 20 分钟必须放它跑。
+{
+  const log = runningLog([
+    toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(180) }),
+  ])
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '刚接手的老日志',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(20),
+  }], { log })
+  const old = new Date(Date.now() - 180 * 60_000)
+  utimesSync(box.logFile, old, old)
+  const host = makeHost(box, { settleStaleMs: 6 * 60 * 60_000 })
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('日志老但只派出 20 分钟：不报 dead', card.watch?.level !== 'dead', String(card.watch?.level))
+  done(host, box)
+}
+
+// —— 2g3. 日志 10 分钟前刚写过 → 不报 dead（还在活）——
+{
+  const log = runningLog([
+    toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(10) }),
+  ])
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '十分钟前还在写',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(180),
+  }], { log })
+  const recent = new Date(Date.now() - 10 * 60_000)
+  utimesSync(box.logFile, recent, recent)
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('日志 10 分钟前写过：level=ok', card.watch?.level === 'ok', String(card.watch?.level))
+  check('日志 10 分钟前写过：不报 dead', card.watch?.level !== 'dead', String(card.watch?.level))
+  done(host, box)
+}
+
+// —— 2g4. 日志读不到（missing）→ 不报 dead（分不清是死了还是路径不对）——
+{
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '日志没了',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(180),
+  }])
+  const host = makeHost(box, { settleStaleMs: 6 * 60 * 60_000 })
+  const r = await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('日志读不到：路由不崩', r.data?.ok === true, JSON.stringify(r.data))
+  check('日志读不到：不报 dead', card.watch?.level !== 'dead', JSON.stringify(card.watch))
+  check('日志读不到：卡仍 doing', card.status === 'doing', card.status)
+  done(host, box)
+
+  // 第二条情形：文件在、mtime 也老，但内容解不出来（拿得到 idleMs、拿不到 tool/call）。
+  // 判据第 1 条（calls.length > 0）不成立就不许报——分不清是死了还是日志坏了。
+  const box2 = makeSandbox([{
+    id: 'c1',
+    title: '日志是坏的但文件还在',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(180),
+  }], { logBytes: Buffer.from('这不是 zstd，是一堆乱码'.repeat(200), 'utf8') })
+  const old2 = new Date(Date.now() - 180 * 60_000)
+  utimesSync(box2.logFile, old2, old2)
+  const host2 = makeHost(box2, { settleStaleMs: 6 * 60 * 60_000 })
+  const r2 = await host2.hit('settle')
+  const card2 = cardOf(box2.boardPath, 'c1')
+  check('日志坏了但文件在：路由不崩', r2.data?.ok === true, JSON.stringify(r2.data))
+  check('日志坏了但文件在：不报 dead（判据第 1 条不成立）', card2.watch?.level !== 'dead', JSON.stringify(card2.watch))
+  done(host2, box2)
+}
+
+// —— 2g5. 最后是 turn/end（这一轮已经结束了）→ 不归 watch 管 ——
+// 已经能结算的卡走结算那条路，watch 不该再给它一个 dead 角标。
+{
+  const log = [
+    { type: 'session', seq: 0, data: { origin: 'main' } },
+    { type: 'turn/start', seq: nextSeq(), time: msAgo(180), data: { turn: 3 } },
+    toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(179) }),
+    { type: 'turn/end', seq: nextSeq(), time: msAgo(178), data: { turn: 3, reason: { kind: 'completed' } } },
+  ]
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '这一轮已经结束',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(180),
+  }], { log })
+  const host = makeHost(box, { settleStaleMs: 6 * 60 * 60_000 })
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('turn/end 之后：不评成 dead', card.watch?.level !== 'dead', JSON.stringify(card.watch))
+  check('turn/end 之后：按结算走到 review', card.status === 'review', card.status)
   done(host, box)
 }
 

@@ -63,6 +63,13 @@ const SETTLE_KIND_STATUS = {
   blocked: 'blocked',
 }
 
+// 执行历史（t15）：一张卡可能被派不止一次（修完一轮再派一轮），可 card.sessionId
+// 只留最后一次，前面几轮是哪个会话、跑出什么结果全看不见。card.executions 补这条账。
+//
+// 只留最近 20 条：这是给人看的时间线，不是审计日志。老卡没有这个字段时一律当空数组，
+// 但**不**给老卡补写 []——那会让 board.json 无谓地长出一堆空数组。
+const EXECUTION_HISTORY_MAX = 20
+
 // —— 卡监督（t44）——
 // settle 每轮只回答「跑完没有」，running 一律跳过，等于不看它在干什么。
 // 这里补的是「读日志尾部 → 看最近碰了哪些文件 → 跟卡上的 scope 比」。
@@ -79,6 +86,21 @@ const WATCH_STALL_WRITE_IDLE_MS = 15 * 60_000
 // 这段时间本来就不写盘，按「最后一次写」判会把它当成空转。
 // 15 分钟 = 一次正常「摸清+动手」的节奏；真的卡死的卡在 15 分钟后照样报。
 const WATCH_STALL_MIN_AGE_MS = 15 * 60_000
+// 会话「彻底没人管了」的阈值（2026-12-02 加，第三档 level='dead'）。
+//
+// 为什么要它：settle 只会回答「这一轮跑完没有」，会话进程没了、日志再也不写，
+// 卡片可以一直停在「在做」，而 watch 之前只会报越界和空转——「空转」看着像
+// 「在等一个慢工具」，跟「这个会话已经死了」是两件事。
+//
+// 为什么是 2 小时，而不是复用 30 分钟的 SETTLE_STALE_MS：
+//   · 30 分钟是判「这一轮断了」——依据是一轮内最长静默 9 分 19 秒 × 三倍余量；
+//   · 2 小时是判「这个会话彻底没人管了」——比它保守四倍，因为「去救一个
+//     还在正常跑长任务的会话」代价远大于漏报一次。
+//   · 长任务（跑全量测试、下载大模型）中间静默一小时是见过的，2 小时留了余量。
+// 判据是「日志 mtime」和「卡上 dispatchedAt」两个时间戳都过线才报，
+// 刚接手（重派）的卡不会被上一位留下的老日志直接判死。
+// **只报信号，不自动改状态、不自动 abort。**
+const WATCH_DEAD_IDLE_MS = 2 * 60 * 60_000
 // card.watch.recentTools 记几个工具名。5 个够看出「它在干嘛」（读?搜?跑命令?），
 // 又不至于把 watch 撑成一份日志。
 const WATCH_RECENT_TOOLS = 5
@@ -920,15 +942,22 @@ function makeBareDirProbe(workspaceCwd) {
  * 由人（或以后的处置卡）决定要不要拦。这里写错一个字的最坏后果是面板角标难看，
  * 不是把一张正在干活的卡掐掉。
  *
- * level 只有三档：
+ * level 四档（按判定优先级从上到下）：
  *   out-of-scope  碰了 scope 外的文件（写盘才算；读别处是守则允许的）
+ *   dead          会话日志已 WATCH_DEAD_IDLE_MS 没写过，**且**卡上派出也过了同样时长。
+ *                 这是「这个会话彻底没人管了」，不是「在等一个慢工具」——t27 补的那一档。
+ *                 判它需要读得到日志（calls 非空）和拿得到 mtime（idleMs 非 null），
+ *                 任一条拿不到就不报：分不清是死了还是路径不对，宁可漏报。
+ *                 **只报信号。**这里不改状态、不 abort：救一个还在正常跑长任务的会话，
+ *                 代价比晚报一次大得多。
  *   stalled       距最后一次写文件已满 WATCH_STALL_WRITE_IDLE_MS，**且**派出已满 WATCH_STALL_MIN_AGE_MS
  *   ok            都对得上，而且还在写
  *
  * 两张盾：
  *   - 卡上没有 scope（老卡）→ 返回 null，不检查，也不凭空给它编一个范围
  *   - 解析不出任何 tool/call（读不到日志 / 尾部正好没有调用）→ 返回 null，不误报
- *     「空转」：没有证据不等于它没干活。
+ *     「空转」：没有证据不等于它没干活。（dead 也因此自动不报——它是第四档之上的结论，
+ *     连结论都没有的时候不该凭空多出一个。）
  *
  * 「空转」按什么算（2026-11-28 改）：看绝对时间，不看步数。
  *   - 起点 = 最后一个 write === true 的 call 的 time；
@@ -978,8 +1007,30 @@ function buildCardWatch(activity, scope, options = {}) {
   }
   const idleWriteMs = lastWriteAt === null ? null : Math.max(0, nowMs - lastWriteAt)
 
+  // 「日志多久没写了」。null = 拿不到（日志不存在/读不到/没有 mtime），
+  // 这时候**不能**当成 0 秒，也不能当成很久——分不清是死了还是路径不对，一律不判 dead。
+  const idleLogMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs) : null
+
+  // 三档的优先级：越界 > dead > 空转 > ok。
+  //
+  // 为什么 dead 排在 stalled 前面：dead 的判据里日志静默 2 小时，早就越过
+  // 空转的 15 分钟线了，不排前面的话死掉的会话永远显示成「空转」，
+  // 而「空转」读起来像「在等一个慢工具」——这正是要补的那个误读。
+  //
+  // 为什么越界还排最前：越界是硬信号（碰了 scope 外的文件），跟会话活不活
+  // 无关，死了的会话也该把「它碰过什么」说清楚。
+  //
+  // 为什么 dead 要 ageMs（dispatchedAt）也过线：日志 mtime 是这**一个会话**
+  // 的，卡上的 dispatchedAt 是这**一次派活**的。上一任留下的老日志 + 刚重派
+  // 的新会话，只看日志会立刻把新会话判死。宁可漏报。
   let level = 'ok'
   if (outOfScope.length) level = 'out-of-scope'
+  else if (
+    idleLogMs !== null
+    && idleLogMs >= WATCH_DEAD_IDLE_MS
+    && ageMs !== null
+    && ageMs >= WATCH_DEAD_IDLE_MS
+  ) level = 'dead'
   else if (
     idleWriteMs !== null
     && idleWriteMs >= WATCH_STALL_WRITE_IDLE_MS
@@ -987,7 +1038,7 @@ function buildCardWatch(activity, scope, options = {}) {
     && ageMs >= WATCH_STALL_MIN_AGE_MS
   ) level = 'stalled'
 
-  const idleMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs) : 0
+  const idleMs = idleLogMs ?? 0
   return {
     at: new Date(nowMs).toISOString(),
     idleMin: Math.round(idleMs / 60_000),
@@ -2284,6 +2335,14 @@ export function apply(ctx, rawConfig = {}) {
       card.status = 'doing'
       card.sessionId = sessionId
       card.dispatchedAt = new Date().toISOString()
+      // 执行历史：每次派卡追加一条。result/settledAt/settleReason 留空，等结算回填。
+      // 老卡没有 executions → 当空数组起步；但只在真要 append 时才建这个字段（上面那原则）。
+      {
+        const startedAt = card.dispatchedAt
+        const history = Array.isArray(card.executions) ? card.executions : []
+        history.push({ sessionId, startedAt, result: '', settledAt: '', settleReason: '', error: '' })
+        card.executions = history.length > EXECUTION_HISTORY_MAX ? history.slice(-EXECUTION_HISTORY_MAX) : history
+      }
       // 派卡时的工作区绝对路径，写进卡里。
       //
       // 为什么卡要自己记这个：卡上的 scope 写的是相对路径（`src/dsh-butler/index.js`），
@@ -2822,6 +2881,19 @@ export function apply(ctx, rawConfig = {}) {
         card.settledAt = now
         card.settleReason = reason
         card.updatedAt = now
+        // 执行历史回填：按 sessionId 从后往前找最后一条（同一会话被派两次时认最近那条）。
+        // 老卡没有 executions / 找不到对应条目 → 什么都不补，绝不凭空建空数组。
+        if (Array.isArray(card.executions) && card.executions.length) {
+          for (let i = card.executions.length - 1; i >= 0; i -= 1) {
+            const entry = card.executions[i]
+            if (!entry || typeof entry !== 'object') continue
+            if (String(entry.sessionId ?? '') !== sessionId) continue
+            entry.result = status
+            entry.settledAt = now
+            entry.settleReason = reason
+            break
+          }
+        }
         result.settled.push({ id: card.id, status, reason })
         result.changed = true
       }
@@ -2877,18 +2949,36 @@ export function apply(ctx, rawConfig = {}) {
     const controller = getSessionController()
     if (!controller) return { sent: false, why: 'sessionController 不可用' }
 
-    const lines = alerts.map((item) => {
-      const head = item.level === 'out-of-scope' ? '越界' : '空转'
-      const detail = item.level === 'out-of-scope'
-        ? '碰了 scope 之外的文件：' + (item.outOfScope.slice(0, 4).join('、') || '（没记到具体文件）')
-        : '已经 ' + item.idleMin + ' 分钟没写文件了'
-      return '- 卡 ' + item.id + '「' + item.title + '」' + head + '：' + detail
-    })
+    // dead 跟 stalled 必须说得不一样（t27）。两者都是「很久没动静」，但处置完全不同：
+    // 空转是「它还在等，可能只是慢」，去看看就够；dead 是「这个会话可能已经没了」，
+    // 人要做的是确认进程还在不在、要不要重派——文案里点明这一层，别让人当成同一件事。
+    const headOf = (level) => {
+      if (level === 'out-of-scope') return '越界'
+      if (level === 'dead') return '可能已死'
+      return '空转'
+    }
+    const detailOf = (item) => {
+      if (item.level === 'out-of-scope') {
+        return '碰了 scope 之外的文件：' + (item.outOfScope.slice(0, 4).join('、') || '（没记到具体文件）')
+      }
+      if (item.level === 'dead') {
+        return '会话日志已经 ' + item.idleMin + ' 分钟没写过，派出也过了这么久——会话可能已经退出，'
+          + '卡片却还停在「在做」'
+      }
+      return '已经 ' + item.idleMin + ' 分钟没写文件了'
+    }
+    const lines = alerts
+      .map((item) => '- 卡 ' + item.id + '「' + item.title + '」' + headOf(item.level) + '：' + detailOf(item))
+    const hasDead = alerts.some((item) => item.level === 'dead')
     const text = [
       '【盯卡提醒】有 ' + alerts.length + ' 张在做的卡不对劲：',
       ...lines,
       '',
-      '去查一下再决定：跑偏了用 say 纠方向，或者 abort 叫停。同一张卡 30 分钟内不会再提醒。',
+      hasDead
+        ? '去查一下再决定：跑偏了用 say 纠方向，或者 abort 叫停。'
+          + '标「可能已死」的先确认那个会话的进程还在不在（没了就是真没了，卡片不会自己动），'
+          + '再决定 abort 还是重派。同一张卡 30 分钟内不会再提醒。'
+        : '去查一下再决定：跑偏了用 say 纠方向，或者 abort 叫停。同一张卡 30 分钟内不会再提醒。',
     ].join('\n')
 
     try {

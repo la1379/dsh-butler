@@ -1054,7 +1054,113 @@ check('独立窗口：没有拼出 /butler/butler/api',
 globalThis.document.baseURI = 'http://dsh.internal/'
 
 // ————————————————————————————————————————————————
-// 二十、收尾：真实 board.json 一个字节没动
+// 二十、展开看全文（note / prompt / scope 就地摊开，不动排序）
+// ————————————————————————————————————————————————
+// 面板平时一张卡只有两行摘要：note 被 clamp，prompt 连摘要都只取前 100 字，
+// 想知道这张卡到底要工人干什么，以前只能去终端跑 butler.mjs。
+// 这里现造一张长文本的卡（note 带换行、prompt 远超 100 字、scope 两条），
+// 验四件事：默认不收、点开摊全文、存 localStorage、展开前后顺序不变。
+const LONG_NOTE_LINE1 = '第一行备注'
+const LONG_NOTE_LINE2 = '第二行备注：这句在摘要里被 clamp 掉了'
+const LONG_NOTE = LONG_NOTE_LINE1 + '\n' + LONG_NOTE_LINE2
+const LONG_PROMPT = '## 背景\n' + '工人正文字'.repeat(60) + '\n## 验收\n全部跑绿才算完'
+const LONG_SCOPE = ['src/alpha.js', 'test/alpha.mjs']
+const savedForExpand = board.cards.slice()
+board.cards = [...savedForExpand, {
+  id: 'z1', title: '长文本的卡', status: 'todo',
+  note: LONG_NOTE, prompt: LONG_PROMPT, scope: LONG_SCOPE,
+}]
+await paint()
+
+// 卡行里的标题文本拼起来，用来看「展开前后顺序有没有变」。
+const rowTitles = () => cardRows().map((row) => walk(row)
+  .filter((n) => n.type === 'div' && String(n.props?.style?.cursor ?? '') === 'text')
+  .map(text).join(''))
+const expandBtnOf = (row) => faceBtnOf(row, '展开全文')
+const collapseBtnOf = (row) => faceBtnOf(row, '收起全文')
+const expandedKeyOf = () => {
+  const raw = storage.get('dsh-butler:expanded')
+  if (raw === undefined) return []
+  try { return JSON.parse(raw) } catch { return null }
+}
+
+check('长文本卡渲染出来了（' + cardRows().length + ' 行）',
+  cardRows().length === savedForExpand.filter((card) => !card.archivedAt).length + 1,
+  'rows=' + cardRows().length)
+check('默认不收：卡面没有「收起全文」', collapseBtnOf(rowOfTitle('长文本的卡')) === undefined)
+check('默认不收：不渲染 prompt 全文', !text(rowOfTitle('长文本的卡')).includes(LONG_PROMPT),
+  text(rowOfTitle('长文本的卡')).slice(0, 120))
+check('默认不收：localStorage 里没有展开记录', expandedKeyOf() !== null && expandedKeyOf().length === 0,
+  String(storage.get('dsh-butler:expanded')))
+check('有东西可摊的卡才有「展开全文」入口', expandBtnOf(rowOfTitle('长文本的卡')) !== undefined,
+  JSON.stringify(faceBtns(rowOfTitle('长文本的卡'))))
+// 三样全空的卡不给入口：点开只有一句「没有」，不如不点。
+check('三样全空的卡不给「展开全文」（c4 没有 note / prompt / scope）',
+  expandBtnOf(rowOfTitle('卡住的卡')) === undefined, JSON.stringify(faceBtns(rowOfTitle('卡住的卡'))))
+
+const orderBeforeExpand = rowTitles()
+requests.length = 0
+await act(() => expandBtnOf(rowOfTitle('长文本的卡')).props.onClick())
+const z1Expanded = rowOfTitle('长文本的卡')
+check('点展开后 prompt 全文出现在节点树里', text(z1Expanded).includes(LONG_PROMPT),
+  text(z1Expanded).slice(0, 120))
+check('点展开后 note 全文出现（含被 clamp 掉的第二行）',
+  walk(z1Expanded).some((n) => text(n) === LONG_NOTE && n.props?.style?.whiteSpace === 'pre-wrap'),
+  JSON.stringify(walk(z1Expanded).map(text).filter((t) => t.startsWith('第一行'))))
+check('点展开后 scope 逐条列出（两条各自一个节点）',
+  walk(z1Expanded).some((n) => n.type === 'div' && text(n) === LONG_SCOPE[0])
+  && walk(z1Expanded).some((n) => n.type === 'div' && text(n) === LONG_SCOPE[1]))
+// 展开区是卡片内部的最后一层：一道虚线把它跟卡面分开（跟派卡审阅区同一个做法）。
+check('展开区在卡片内部，用一道虚线跟卡面分开', walk(z1Expanded).some(
+  (n) => String(n.props?.style?.borderTop ?? '').includes('1px dashed')
+    && n.props?.style?.userSelect === 'text'))
+check('点展开不发任何请求（纯前端摊开）', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+check('展开态写进 localStorage（dsh-butler:expanded = ["z1"]）',
+  JSON.stringify(expandedKeyOf()) === JSON.stringify(['z1']), String(storage.get('dsh-butler:expanded')))
+check('展开后按钮变成「收起全文」', collapseBtnOf(z1Expanded) !== undefined
+  && expandBtnOf(z1Expanded) === undefined)
+// 长文本要能选中复制：展开区显式写 userSelect: 'text'（内嵌小窗整块是 none）。
+check('展开区可选中（userSelect 是 text，不是 none）', walk(z1Expanded).some(
+  (n) => n.props?.style?.userSelect === 'text' && text(n).includes(LONG_PROMPT)))
+// 工人正文动辄几千字：必须限高 + 可滚，否则一张卡会把下面几十张顶出屏幕。
+const promptBlock = walk(z1Expanded).find((n) => n.type === 'div' && text(n) === LONG_PROMPT)
+check('正文块限高可滚（maxHeight > 0 + overflowY auto）',
+  Number(promptBlock?.props?.style?.maxHeight) > 0 && promptBlock?.props?.style?.overflowY === 'auto',
+  String(promptBlock?.props?.style?.maxHeight) + '/' + String(promptBlock?.props?.style?.overflowY))
+check('正文块走等宽字体（MONO）', String(promptBlock?.props?.style?.fontFamily ?? '').includes('ui-monospace'),
+  String(promptBlock?.props?.style?.fontFamily))
+check('备注块保留换行（whiteSpace: pre-wrap）', walk(z1Expanded).some(
+  (n) => text(n) === LONG_NOTE && n.props?.style?.whiteSpace === 'pre-wrap'))
+check('展开不改变卡片排序（展开前后行序一致）',
+  JSON.stringify(rowTitles()) === JSON.stringify(orderBeforeExpand),
+  JSON.stringify(rowTitles()) + ' vs ' + JSON.stringify(orderBeforeExpand))
+
+// 刷新后还在：把假 react 的状态全清掉重挂一次（useState 的初始化函数会重新读 localStorage）。
+states.length = 0
+effectsRun.clear()
+await paint()
+check('展开态存进 localStorage：重新渲染仍是展开（prompt 全文还在）',
+  text(rowOfTitle('长文本的卡')).includes(LONG_PROMPT), text(rowOfTitle('长文本的卡')).slice(0, 120))
+check('重新渲染后按钮仍是「收起全文」', collapseBtnOf(rowOfTitle('长文本的卡')) !== undefined)
+
+// 再点一次：收起，prompt 全文从节点树消失，localStorage 跟着清空。
+await act(() => collapseBtnOf(rowOfTitle('长文本的卡')).props.onClick())
+check('再点一次收起：prompt 全文不再渲染', !text(rowOfTitle('长文本的卡')).includes(LONG_PROMPT),
+  text(rowOfTitle('长文本的卡')).slice(0, 120))
+check('收起后按钮变回「展开全文」', expandBtnOf(rowOfTitle('长文本的卡')) !== undefined)
+check('收起后 localStorage 里是空数组', JSON.stringify(expandedKeyOf()) === '[]',
+  String(storage.get('dsh-butler:expanded')))
+check('收起不改变排序（跟前面对得上）', JSON.stringify(rowTitles()) === JSON.stringify(orderBeforeExpand),
+  JSON.stringify(rowTitles()))
+
+board.cards = savedForExpand
+storage.delete('dsh-butler:expanded')
+states.length = 0
+effectsRun.clear()
+await paint()
+
+// ————————————————————————————————————————————————
+// 二十一、收尾：真实 board.json 一个字节没动
 // ————————————————————————————————————————————————
 checkRealBoardUnchanged(REAL_BOARD, check)
 

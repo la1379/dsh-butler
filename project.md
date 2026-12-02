@@ -39,9 +39,9 @@
 **一开始想的是「全机一块板」，查完发现不行**——本机就有三块真实存在的板：
 
 ```
-94 KB   D:\20260606-now-app\bro问我dsh管家插件\board.json       ← 本工区
-103 KB  D:\21952\...\bro问我怎么这么喜欢娅娅\聊天\board.json    ← dania（76 张卡）
-25 KB   C:\...\default-workspace\20261029_dsh-butler\board.json
+94 KB   本工区 board.json
+103 KB  另一个工区（人格项目）的 board.json
+25 KB   默认工作区里的旧板 board.json
 ```
 
 合并不现实：三块板的卡 id 会撞（都有 `c41`/`c42`），dania 那块还混着人格项目的内容。所以改成**每工区一块，各放各的目录**，迁移是纯搬运。
@@ -462,8 +462,8 @@ STATUS  5 个：todo doing done blocked review
   ⑤**续接打标几乎不触发**：交接写 `relayPending` → 接手会话必须手动跑 `butler <id>` → 面板轮询才兑现，三道人工依赖，audit 里只有一条 `ok=false/new_session_not_specified`，从没真打上过标。§5 的 `'oppy'` 是预留占位，本体没实现。
 - 2026-10-30：**①②③④ 已修（c31 收 de8539f，65 插入 10 删除）+ 测试补齐（c32 收 7e6ac79，227 行 36 断言）**。修法：`boardSourceSession` 改 doing→review→butler→空串（新增 `LEGACY_SOURCE_SESSION='未填'` 只用于跳过老账本假记录，不参与去重）；空源会话按 `no_source_session` 失败记 audit；被拒设 `process.exitCode=1`；§4 渲染 review 卡（标待验收+带 sessionId）、§5 review 排最前写「等人点通过」；新增 `pickHandoffPath` 遇同名退 `-2.md`/`-3.md`，旧档不删不改。**六套测试全绿**（smoke/archived/panel-phase/panel-review/review-gate/handoff）。验收实测：源会话取到真 id（不再"未填"）、review 卡进 §4 §5、同名三份不覆盖、同源重复交接 exit=1 且非崩溃。**⑤续接自动打标没做，等用户定。**
 - 2026-11-01：c33 落地：dispatch 改走 workspaceId（新增 findWorkspaceIdByPath，realpath+大小写归一，查不到退回 cwd），新增 test/workspace-id.mjs 13 条断言，七套测试全绿，index.js 已拷进 desktop profile。等重启验证（c34）。
-- 2026-11-01：验证通过：dispatch 改走 workspaceId 后，派出的会话进了 sessionIds、面板可见。测试工作区 D:\20260606-now-app\bro问我dsh管家插件。
-- 2026-11-01：**项目从默认工作区复刻到独立工作区（提交 2c7a16a / 83deec3）**。源 `C:\Users\21952\Documents\deepseek-harness\default-workspace\20261029_dsh-butler` → 目标 `D:\20260606-now-app\bro问我dsh管家插件`。robocopy 搬 415 文件 / 4.9MB，逐个 SHA256 比对 0 差异，77 条 git 历史完整。
+- 2026-11-01：验证通过：dispatch 改走 workspaceId 后，派出的会话进了 sessionIds、面板可见。测试工作区（本工区）。
+- 2026-11-01：**项目从默认工作区复刻到独立工作区（提交 2c7a16a / 83deec3）**。从默认工作区的旧子目录搬到独立工作区。robocopy 搬 415 文件 / 4.9MB，逐个 SHA256 比对 0 差异，77 条 git 历史完整。
   - **不搬四个文件**：`.butler-token`（本地派卡凭据，两边各是各的）、`titles.json` / `session-titles.json` / `session-compaction.json`（按 cwd 编码的会话缓存，搬过来会跨工作区串）。原测试板备份为 `board.json.bak-20261101`。
   - **搬运暴露假阳性**：`test/smoke.mjs` 写死 `default-workspace` 下的绝对路径，搬走后七套测试报全绿但读的还是旧板。改成 `dirname(fileURLToPath(import.meta.url))` 推 ROOT，`encodeCwd` 断言改为只验编码规则（首尾 `--`、无冒号），不再钉死机器路径。
   - **插件改指向**：profile 的 `node_modules/dsh-butler` 是实体目录不是 junction，光改代码不生效。改 profile `package.json` 依赖为 `file:D:/.../bro问我dsh管家插件/src/dsh-butler`（Node 写回，首字节 `7b` 确认无 BOM），跑 `dsh plugin --profile desktop add` 重装，验证 profile 内 `cordis.patch.yml` 的 `boardPath`/`workspaceCwd` 都指向新目录。备份 `package.json.bak-migrate-20261101`。
@@ -607,7 +607,7 @@ STATUS  5 个：todo doing done blocked review
 - 2026-11-04：**新管家接手，只做基线与查证，没动代码**。
   - 基线复核（都是真跑的，不是抄交接档）：77 张卡 = 51 done / 10 review / 12 todo / 3 blocked / 1 doing，与交接档一致；14 套测试逐套单跑全绿；`src/dsh-butler/` 六个文件与 desktop profile 逐个比 SHA256 全 SAME（上次「profile 落后于源码」的坑不成立）。
   - 工作区 `git status` 有两处未提交：`board.json`（管家认领换成 `session-272aa4ce…`，11-03 16:13）、`session-titles.json`。**不是我改的，也没动**。
-  - **本机文件权限挡了一次**：进工作区第一次跑命令就报 `SetNamedSecurityInfoW failed (Win32 5): grantWrite`。用 `diagnose-windows-sandbox-acl` 脚本只给缺 `WRITE_OWNER` 的工作区目录补了一条当前账号的完全控制（`writeDac` 本来就有，`WRITE_OWNER` 由 false→true，已验证），文件内容和所有者没动。备份与还原命令在 `D:\20260606-now-app\acl-recovery-20261104\`。
+  - **本机文件权限挡了一次**：进工作区第一次跑命令就报 `SetNamedSecurityInfoW failed (Win32 5): grantWrite`。用 `diagnose-windows-sandbox-acl` 脚本只给缺 `WRITE_OWNER` 的工作区目录补了一条当前账号的完全控制（`writeDac` 本来就有，`WRITE_OWNER` 由 false→true，已验证），文件内容和所有者没动。备份与还原命令在当时的 `acl-recovery-20261104\` 目录里（已归档，不随仓库发布）。
   - **查清了「一个工作区多个管家」到底成不成立**：`board.butler` 是单值 `{sessionId, claimedAt}`，面板任命和 CLI `butler <id>` 都是直接覆盖，没有第二个槽位，也没有通知——被顶掉的会话不会收到任何东西，要等它下次跑 `propose/note/handoff` 才撞 `非管家会话，禁止统筹`，且它不知道自己是被撤了。面板上每个会话都有「任命为管家」按钮，当前管家那颗只是禁用态，任何会话都能一键接管，不需要谁同意。
   - **查清了派出去的会话是什么身份**：`dispatch` 发给目标会话的正文就是卡的 `prompt` 或一句默认模板（`index.js:1122`），**不含开机词、不含身份说明**。所以它不知道自己是工人。而 `requireButler` 只挂在 5 个命令上（`note/propose/accept/drop/handoff`），`move/add/claim/dispatch/say/abort/archive` 全都没闸——派出去的会话改板不需要任何许可，改别的卡也没人拦。现有的验收闸只拦「带 sessionId 的卡自己标 done」，拦不到邻居卡。
   - **结论**：多管家不做。要补的是「工人边界」——①派卡 prompt 末尾带一句身份（你只管这一张卡，拆卡派活归管家）；②`move`/`add` 在传了 `--as` 且不等于当前管家时，只许动自己认领的卡；③被换管家时留痕（audit 加 `butler_replaced`）。这三条比先做 t29 加锁更要紧：加锁管的是毫秒级并发，而这里的问题是分钟级的语义冲突。**待用户拍板，未建卡。**

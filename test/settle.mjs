@@ -657,6 +657,128 @@ const spliced = (target, seq = 10) => ({
   check('纯函数：没有轮次事件时全算排队', parseQueuedInputAfterTurnEnd(JSON.stringify({ type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted: [{}] } })).queued === true)
 }
 
+// —— 14e. 执行历史 card.executions（t15）——
+//
+// 一张卡会被派不止一次，card.sessionId 只留最后一次。executions 记每一轮的
+// 会话 id / 开始时刻 / 结算结果，只留最近 20 条。
+//
+// 起宿主的写法照 14b/14c：给个假 sessionController，create 按顺序返回会话 id。
+function dispatchHost(sandbox, ids) {
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = sandbox.home
+  const routes = []
+  let seq = 0
+  const ctx = {
+    connection: { requestRejection: () => undefined },
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    webServer: { register: (route) => { routes.push(route); return { dispose() {} } } },
+    sessionController: {
+      create: async () => ({ sessionId: ids[Math.min(seq, ids.length - 1)] ?? 'session-settle1' }),
+      prompt: async () => { seq += 1 },
+      rename: async (sessionId, label) => ({ title: label }),
+    },
+  }
+  apply(ctx, { boardPath: sandbox.boardPath, workspaceCwd: WS, sessionsRoot: sandbox.sessionsRoot, settleIntervalMs: 0 })
+  const route = routes.find((item) => item.kind === 'prefix' && item.path === '/butler/api')
+  const hitDispatch = async (cardId) => {
+    let raw = ''
+    const res = { statusCode: 0, setHeader() {}, end(text) { raw = String(text) } }
+    const req = {
+      method: 'POST',
+      url: '/butler/api/dispatch',
+      on(event, fn) {
+        if (event === 'data') fn(Buffer.from(JSON.stringify({ cardId })))
+        if (event === 'end') fn()
+      },
+    }
+    await route.handler(req, res)
+    return JSON.parse(raw)
+  }
+  const restore = () => {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+  }
+  return { hitDispatch, restore }
+}
+
+// a. 派一次：追加一条，startedAt 跟 dispatchedAt 同一个时间串，result 还是空串
+{
+  const box = makeSandbox([{ id: 'c1', title: '第一次派', status: 'todo' }])
+  const host = dispatchHost(box, ['session-settle1'])
+  const r = await host.hitDispatch('c1')
+  check('执行历史：派卡成功', r?.ok === true, JSON.stringify(r))
+  const card = cardOf(box.boardPath, 'c1')
+  check('执行历史：派一次只有 1 条', card.executions?.length === 1, JSON.stringify(card.executions))
+  check('执行历史：startedAt 等于 dispatchedAt', card.executions?.[0]?.startedAt === card.dispatchedAt, card.executions?.[0]?.startedAt + ' vs ' + card.dispatchedAt)
+  check('执行历史：记了新会话 id', card.executions?.[0]?.sessionId === 'session-settle1', String(card.executions?.[0]?.sessionId))
+  check('执行历史：result 还没回填（空串）', card.executions?.[0]?.result === '', JSON.stringify(card.executions?.[0]?.result))
+  check('执行历史：settledAt 还是空串', card.executions?.[0]?.settledAt === '', JSON.stringify(card.executions?.[0]?.settledAt))
+  host.restore()
+  box.cleanup()
+}
+
+// b. 结算完成：那条被回填 result='review' / settleReason='completed' / settledAt 有值
+{
+  const box = makeSandbox([{ id: 'c1', title: '跑完的活', status: 'todo' }], { log: turnRecords('completed') })
+  const dispatch = dispatchHost(box, ['session-settle1'])
+  await dispatch.hitDispatch('c1')
+  dispatch.restore()
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('执行历史：结算后卡落 review', card.status === 'review', card.status)
+  check('执行历史：回填 result=review', card.executions?.[0]?.result === 'review', JSON.stringify(card.executions?.[0]?.result))
+  check('执行历史：回填 settleReason=completed', card.executions?.[0]?.settleReason === 'completed', JSON.stringify(card.executions?.[0]?.settleReason))
+  check('执行历史：回填 settledAt 有值', typeof card.executions?.[0]?.settledAt === 'string' && !Number.isNaN(Date.parse(card.executions[0].settledAt)), String(card.executions?.[0]?.settledAt))
+  check('执行历史：executions 还是一条', card.executions?.length === 1, String(card.executions?.length))
+  done(host, box)
+}
+
+// c. 同一张卡派第二次：长度 2，第一条内容没被第二次覆盖
+{
+  const box = makeSandbox([{ id: 'c1', title: '修两轮', status: 'todo' }])
+  const host = dispatchHost(box, ['session-first', 'session-second'])
+  await host.hitDispatch('c1')
+  const first = cardOf(box.boardPath, 'c1').executions?.[0]
+  await host.hitDispatch('c1')
+  const card = cardOf(box.boardPath, 'c1')
+  check('执行历史：派两次有 2 条', card.executions?.length === 2, JSON.stringify(card.executions))
+  check('执行历史：第一条还是第一轮的会话', card.executions?.[0]?.sessionId === 'session-first', String(card.executions?.[0]?.sessionId))
+  check('执行历史：第一条内容没被覆盖', JSON.stringify(card.executions?.[0]) === JSON.stringify(first), JSON.stringify(card.executions?.[0]))
+  check('执行历史：第二条记第二轮会话', card.executions?.[1]?.sessionId === 'session-second', String(card.executions?.[1]?.sessionId))
+  check('执行历史：card.sessionId 仍是最后一次', card.sessionId === 'session-second', String(card.sessionId))
+  host.restore()
+  box.cleanup()
+}
+
+// d. 派 22 次：只留最近 20 条，最旧两条没了
+{
+  const ids = Array.from({ length: 22 }, (_, i) => 'session-n' + (i + 1))
+  const box = makeSandbox([{ id: 'c1', title: '派了 22 次', status: 'todo' }])
+  const host = dispatchHost(box, ids)
+  for (let i = 0; i < 22; i += 1) await host.hitDispatch('c1')
+  const card = cardOf(box.boardPath, 'c1')
+  check('执行历史：22 次只留 20 条', card.executions?.length === 20, String(card.executions?.length))
+  check('执行历史：最旧两条被丢掉', card.executions?.[0]?.sessionId === 'session-n3', String(card.executions?.[0]?.sessionId))
+  check('执行历史：最新一条还在', card.executions?.[19]?.sessionId === 'session-n22', String(card.executions?.[19]?.sessionId))
+  host.restore()
+  box.cleanup()
+}
+
+// e. 老卡（不带 executions）结算：不崩、不凭空生成空数组
+{
+  const box = makeSandbox([{ id: 'c1', title: '老卡', status: 'doing', sessionId: 'session-settle1' }], {
+    log: turnRecords('completed'),
+  })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c1')
+  check('执行历史：老卡结算不崩', r.data?.ok === true, JSON.stringify(r.data))
+  check('执行历史：老卡照常落 review', card.status === 'review', card.status)
+  check('执行历史：老卡没长出 executions 字段', card.executions === undefined, JSON.stringify(card.executions))
+  done(host, box)
+}
+
 // —— 14. 结算后的板能被 state 正常读出来（不破坏已有结构）——
 {
   const box = makeSandbox([

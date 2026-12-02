@@ -12,7 +12,7 @@
 //   6. 已经派满 3 张 → 第 4 张被拒，错误里点出是哪几张
 //   7. 重新派一张正在做的卡不算自己占名额
 //   8. maxConcurrentDoing = 0 → 不限
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import zlib from 'node:zlib'
@@ -316,6 +316,82 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
   done(host, box)
 }
 
+
+// —— 4e. 卡死（dead）也要推，而且措辞跟「空转」分得开 ——
+// 空转读起来像「在等一个慢工具」，真死掉的会话必须说成「可能已死」，
+// 并且要点出「先确认进程还在不在」——因为它不会自己动。
+{
+  const log = runningLog([
+    toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(181) }),
+  ])
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '进程没了但卡还挂着',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(180),
+  }], { log })
+  const old = new Date(Date.now() - 180 * 60_000)
+  utimesSync(box.logFile, old, old)
+  const host = makeHost(box, { extraConfig: { settleStaleMs: 6 * 60 * 60_000 } })
+  const r = await host.hit('settle')
+  check('卡死：level=dead', cardOf(box.boardPath, 'c1').watch?.level === 'dead',
+    String(cardOf(box.boardPath, 'c1').watch?.level))
+  check('卡死：推了一条 alert', (r.data?.alerts ?? []).length === 1, JSON.stringify(r.data?.alerts))
+  check('卡死：alert 的 level 是 dead', r.data?.alerts?.[0]?.level === 'dead', String(r.data?.alerts?.[0]?.level))
+  check('卡死：真的推了消息', host.prompts.length === 1, 'got=' + host.prompts.length)
+  const text = String(host.prompts[0]?.request?.content?.[0]?.text ?? '')
+  check('卡死：文案里点了卡号', text.includes('c1'), text.slice(0, 60))
+  check('卡死：文案里说「可能已死」', text.includes('可能已死'), text.slice(0, 120))
+  check('卡死：文案不说「空转」（两档措辞必须分开）', !text.includes('空转'), text.slice(0, 160))
+  check('卡死：文案点出会话日志多久没写', /没写过|分钟/.test(text), text.slice(0, 160))
+  done(host, box)
+}
+
+// —— 4f. 同一轮里 dead 和 stalled 混着来：两档措辞都在，且各说各的 ——
+{
+  const deadLog = runningLog([
+    toolCall('read', { file_path: WS + '\\src\\dsh-butler\\index.js' }, { time: msAgo(181) }),
+  ])
+  const stallLog = runningLog([
+    toolCall('read', { file_path: WS + '\\test\\watch.mjs' }, { time: msAgo(16) }),
+  ])
+  const box = makeSandbox([{
+    id: 'c1',
+    title: '进程没了',
+    status: 'doing',
+    sessionId: 'session-watch1',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(180),
+  }], { log: deadLog })
+  // 第二张卡要用另一个会话目录：直接在同一套 home 里再建一个会话。
+  const dir2 = join(box.sessionsRoot, encodeCwd(WS), 'session-watch2')
+  mkdirSync(dir2, { recursive: true })
+  writeFileSync(join(dir2, 'session.v4.jsonl.zstd'), makeLog(stallLog))
+  const board = readBoard(box.boardPath)
+  board.cards.push({
+    id: 'c2',
+    title: '只是空转',
+    status: 'doing',
+    sessionId: 'session-watch2',
+    scope: IN_SCOPE,
+    dispatchedAt: dispatchedAgo(16),
+  })
+  writeFileSync(box.boardPath, JSON.stringify(board, null, 2) + '\n', 'utf8')
+  const old = new Date(Date.now() - 180 * 60_000)
+  utimesSync(box.logFile, old, old)
+  const host = makeHost(box, { extraConfig: { settleStaleMs: 6 * 60 * 60_000 } })
+  const r = await host.hit('settle')
+  const levels = (r.data?.alerts ?? []).map((item) => item.level)
+  check('混报：两条 alert', (r.data?.alerts ?? []).length === 2, JSON.stringify(levels))
+  check('混报：dead 和 stalled 各一条', levels.includes('dead') && levels.includes('stalled'), JSON.stringify(levels))
+  check('混报：只推了一条汇总消息', host.prompts.length === 1, 'got=' + host.prompts.length)
+  const text = String(host.prompts[0]?.request?.content?.[0]?.text ?? '')
+  check('混报：文案同时点了两张卡', text.includes('c1') && text.includes('c2'), text.slice(0, 120))
+  check('混报：两种措辞都在', text.includes('可能已死') && text.includes('空转'), text.slice(0, 300))
+  done(host, box)
+}
 
 // —— 5. 没有管家：不推，但说清为什么 ——
 {
