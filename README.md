@@ -287,10 +287,10 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 
 1. **面板不是只读了。** 加卡、改标题、改状态、删卡、归档、派卡、补话、叫停都能直接在小窗里做，写的是同一份 `board.json`。还留在命令行那边的只有两件：写交接档（`handoff`）和改主线（`mainline`）。
 2. **宿主路由对非浏览器请求返回 403。** 用 curl 之类直接打 `/butler/api/*` 会被挡。CLI 走的是另一条路（`/butler/local/*`，只收 loopback + token），不受这条影响。
-3. **改完必须重启 DSH。** 前端（`client.js` / `panel.html`）和后端（`index.js`）都一样：宿主热重载实测不生效（新增的路由会一直 404），页面刷新也不够——桌面壳把 `Ctrl+R` 吞了。同步脚本只负责把文件拷进 profile，它不会重启进程。
+3. **改完要重启 DSH 才生效——但分前后端。** 后端（`index.js`，路由和结算逻辑）必须整进程重启：宿主热重载实测不生效，新增的路由会一直 404。前端不一样：`/butler/client.js` 和 `/butler/panel` 是**每次请求现读磁盘**（`src/dsh-butler/index.js:4248`、`:4268`），同步完文件、浏览器刷新一下就见效，不用重启。桌面壳把 `Ctrl+R` 吞了，所以要在面板里另开一个窗口，或直接开 `/butler/panel`。
 4. **独立窗口是主路线之一。** `/butler/panel` 本身就是一个能单独打开的完整页面：自带 React 和 `client.js`，页内限宽 420、铺满高度，浏览器直接开 `http://127.0.0.1:<宿主端口>/butler/panel` 就能用，不再需要拿浏览器 `--app` 参数另开一个窗口。小窗标题栏的「弹出」按钮走的就是这条路，带 `?ws=<工作区绝对路径>` 时可以指定看哪块板。
 5. **自动写交接档仍然没做，** 做的是「提示 + 工具化」（面板灰字「建议交接」、`audit` 流水、三闸门）。「到点自动写档」需要能判断「源会话该交班了」的宿主侧触发器，还没接。
-6. **派出去的卡有人盯，但只看两类信号。** 结算每 60 秒扫一次，看两件事：① 它碰的文件在不在卡的 `scope` 里（越界）；② 连续多步只读不写（空转，且只在派出满 15 分钟后才判，免得刚开工就误报）。结果写进卡的 `watch` 字段，`butler board` 会在卡号后面显示 `[越界] 文件名` 或 `[空转] 静默 N 分钟` 角标；异常还会主动推一条提醒给管家会话（同一张卡 30 分钟内只提醒一次）。**它不判断活干得对不对，只看得见「没在动」和「动错地方」。**
+6. **派出去的卡有人盯，但只看两类信号。** 结算每 60 秒扫一次，看两件事：① 它碰的文件在不在卡的 `scope` 里（越界）；② 最近一次写文件到现在超过 15 分钟（空转，且只在派出满 15 分钟后才判，免得刚开工就误报）。结果写进卡的 `watch` 字段，`butler board` 会在卡号后面显示 `[越界] 文件名` 或 `[空转] 静默 N 分钟` 角标；异常还会主动推一条提醒给管家会话（同一张卡 30 分钟内只提醒一次）。卡结算完也会推一条「平安报」，不用一直刷新看。**它不判断活干得对不对，只看得见「没在写」和「写错地方」。**
 
 
 ## 宿主能力边界（调研实证，2026-10-29）
@@ -349,10 +349,11 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 ├── scripts/
 │   ├── butler.mjs          与插件包那份内容相同（老工区按相对路径调它，改要两边一起改）
 │   └── sync-plugin.ps1     整目录同步进已装 profile + 哈希校验
-├── test/                   33 套测试
+├── test/                   35 套测试
 └── 参考/
     ├── design-tokens.md    面板设计令牌
-    └── 上下文阈值.md        压缩次数/体积阈值的实证
+    ├── 上下文阈值.md        压缩次数/体积阈值的实证
+    └── 踩坑池.md            跨项目踩坑记录（本插件自己的坑在 project.md）
 ```
 
 `titles.json`、`session-titles.json`、`session-compaction.json` 是运行缓存，自动生成，别手改。
@@ -363,7 +364,7 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 node test/<名字>.mjs
 ```
 
-33 套，每套自己打印 `PASS/FAIL` 和断言数（`node test/all.mjs` 一次跑完并汇总）：
+35 套，每套自己打印 `PASS/FAIL` 和断言数（`node test/all.mjs` 一次跑完并汇总）：
 
 | 套 | 管什么 |
 |---|---|
@@ -371,14 +372,23 @@ node test/<名字>.mjs
 | `board-lock` | 跨进程写锁、并发不丢卡、幂等账本 |
 | `settle` | 执行结算闭环（读 turn/end 判活） |
 | `card-edit` | 面板改卡/加卡/删卡 |
+| `card-ids` | 发号规则、撞号检测、前缀沿革 |
 | `panel-html` | 独立页渲染 |
 | `panel-review` | 内嵌小窗的验收按钮 |
+| `watch` / `watch-alert` | 越界与空转判定、提醒节流 |
+| `dispatch-preview` | 派卡前预览不写盘 |
+| `static-routes` | 三条静态路由 + token 注入 + 403 窄路 |
 | `review-gate` | 验收闸（带 sessionId 的卡不能自标 done） |
 | `handoff` | 交接档七段 + 三闸门 |
 | `doc-cli` | 文档要求的命令/状态，CLI 是否真支持 |
 | `cli-portable` | 裸工作区里 CLI 能定位到板、守则不再指向 `scripts/butler.mjs`、`bin` 指向真文件、老副本还能跑 |
-| `say` / `archive-cli` / `archived` / `butler-appoint` / `workspace-id` / `no-board` / `plain` | 各自对应功能 |
+| `config-derive` | 零路径推导（`DSH_WORKSPACE` → cwd → `DSH_HOME`） |
+| `data-dir` / `path-wiring` | 数据目录编码与三处常量接线 |
+| `package-meta` | 发布白名单覆盖所有源码 import、按 pack 清单装起来能 import |
+| `say` / `archive-cli` / `archived` / `butler-appoint` / `workspace-id` / `no-board` / `plain` / `liveness` / `worker-note` / `note-file` / `panel-*` / `auto-approve` / `card-permission` / `cli-permission` / `workspace-cwd` / `board-watch` / `butler-claim-gate` | 各自对应功能 |
 
 `doc-cli` 是 2026-11-04 新增的：那天发现某个工区的旧 CLI 里 `STATUS` 没有 `review`，而开机词和工人守则都写「干完推 review」，工人推不动、卡停在 `blocked`。现在这条不一致会让测试直接红。
 
-冒烟测试：`node test/smoke.mjs`。用假 ctx 跑宿主路由，不需要启动 DSH；需要本机存在这个工作区的会话目录。跑完会往 `titles.json` 写一条 `test-session` 的假标题，介意就先备份。
+**从远端 clone 下来跑，行为和本机不一样是正常的。** 没有 `board.json` 时板走 `board.example.json`；没有这个工作区的会话目录时，`smoke` 会跳过会话相关几条并打印跳过原因，`panel-review` 的渲染那半也整段跳过。都不算失败。仓库带 `.gitattributes` 写死 `eol=lf`——Windows 版 Git 默认 `core.autocrlf=true`，不写死的话 checkout 出来是 CRLF，测试里有几处按行切源码再用 `//` 去注释的写法会整条不命中，四条回归断言集体假红。
+
+冒烟测试：`node test/smoke.mjs`。用假 ctx 跑宿主路由，不需要启动 DSH；需要本机存在这个工作区的会话目录。有真板时跑完会往 `titles.json` 写一条 `test-session` 的假标题（用示例板时这一步跳过），介意就先备份。

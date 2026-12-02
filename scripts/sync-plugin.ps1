@@ -69,5 +69,8 @@ foreach ($name in $Profile) {
 }
 
 Write-Host ''
-Write-Host '同步完了，但还没生效：必须重启 DSH 才看得到改动（服务端 index.js 和前端 client.js / panel.html 都一样）。'
-Write-Host '宿主热重载实测不生效，新增的路由会一直 404；页面刷新也不够，桌面壳把 Ctrl+R 吞了。'
+Write-Host '同步完了。生效方式分两半：'
+Write-Host '  - 前端（client.js / panel.html）：不用重启。宿主每次请求现读磁盘，刷新页面就见效'
+Write-Host '    （桌面壳吞了 Ctrl+R，直接开 /butler/panel，或在面板里弹独立窗口）。'
+Write-Host '  - 后端（index.js：路由、结算、watch 判定）：必须整进程重启 DSH。热重载实测不生效，'
+Write-Host '    新增的路由会一直 404。'
