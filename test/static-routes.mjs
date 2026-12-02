@@ -179,6 +179,32 @@ if (apiRoute) {
   check('本机 + token 对 → 过 fence', allowed.code !== 403, 'code=' + allowed.code)
 }
 
+// ── panel-data 的 Host 白名单（只读 ≠ 免校验） ──
+// 这份 JSON 带 boardPath 绝对路径、每张卡的 prompt 原文和会话 ID。c88 只封了写侧，
+// 读侧一直敞着：任意网页借 DNS rebinding 打进来就能整份拿走。判定跟 fenced() 窄路同一道。
+const panelDataRoute = findRoute('/butler/panel-data', 'prefix')
+check('注册了 /butler/panel-data', Boolean(panelDataRoute))
+if (panelDataRoute) {
+  for (const host of LOCAL_HOSTS) {
+    const ok = await call(panelDataRoute, { headers: { host } })
+    check('panel-data Host ' + host + ' → 200', ok.code === 200, 'code=' + ok.code)
+    let parsed = null
+    try { parsed = JSON.parse(String(ok.body)) } catch { /* 非 JSON 就是坏了 */ }
+    check('panel-data Host ' + host + ' → 带 board', Array.isArray(parsed?.board?.cards), 'body=' + String(ok.body).slice(0, 80))
+  }
+
+  for (const host of ['evil.com', 'evil.com:52648', 'attacker.example:52648', '']) {
+    const forged = await call(panelDataRoute, { headers: { host } })
+    check('panel-data 伪造 Host ' + JSON.stringify(host) + ' 被挡 403', forged.code === 403, 'code=' + forged.code)
+    check('panel-data 伪造 Host ' + JSON.stringify(host) + ' 不吐板', !String(forged.body).includes('boardPath'))
+  }
+
+  // 根本没有 Host 头也得拒（不是空串那种）。
+  const noHost = await call(panelDataRoute, { headers: {} })
+  check('panel-data 没有 Host 头被挡 403', noHost.code === 403, 'code=' + noHost.code)
+  check('panel-data 403 体是 forbidden', String(noHost.body).includes('"error":"forbidden"'), String(noHost.body))
+}
+
 // ── 四、没有 connection 的宿主（纯 CLI 场景）照旧全放行，别把老行为弄坏 ──
 const bareRoutes = []
 apply(

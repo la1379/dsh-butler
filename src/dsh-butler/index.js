@@ -4351,6 +4351,13 @@ export function apply(ctx, rawConfig = {}) {
       kind: 'prefix',
       path: '/butler/panel-data',
       handler: async (req, res) => {
+        // 只读不等于免校验：这份 JSON 里有 boardPath 绝对路径、每张卡的 prompt 原文、
+        // 会话 ID，谁都能读等于把板子和会话清单送给任意网页（DNS rebinding 打进来）。
+        // 跟 c88 的 fenced() 窄路同一道判定，只认本机 Host 写法。
+        if (!localHostOk(req)) {
+          json(res, 403, { ok: false, error: 'forbidden' })
+          return
+        }
         try {
           json(res, 200, await state(req))
         } catch (error) {

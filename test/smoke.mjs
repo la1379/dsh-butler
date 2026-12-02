@@ -114,6 +114,9 @@ async function hit(pathname, init = {}) {
   const req = {
     method: init.method ?? 'GET',
     url: pathname,
+    // panel-data 现在也认 Host（只读不等于免校验）：假 req 得跟真浏览器一样带本机 Host，
+    // 否则这条正例会被 403 挡成假红。要造伪造 Host 的负例传 init.headers 覆盖。
+    headers: { host: '127.0.0.1:52648', ...(init.headers ?? {}) },
     on(event, fn) {
       if (init.body && event === 'data') fn(Buffer.from(JSON.stringify(init.body)))
       if (event === 'end') fn()
@@ -151,6 +154,11 @@ check('面板页是 HTML', panel.status === 200 && panel.text.includes('<!doctyp
 
 const panelData = await hit('/butler/panel-data')
 check('面板数据可读', panelData.data?.ok === true, String(panelData.status))
+// 只读接口也校验 Host：evil.com 打进来必须 403，别把板子和会话清单送出去。
+const panelDataForged = await hit('/butler/panel-data', { headers: { host: 'evil.com' } })
+check('面板数据伪造 Host 被挡', panelDataForged.status === 403, String(panelDataForged.status))
+const panelDataNoHost = await hit('/butler/panel-data', { headers: { host: '' } })
+check('面板数据没有 Host 被挡', panelDataNoHost.status === 403, String(panelDataNoHost.status))
 
 if (TITLES_OK) {
   const titles = await hit('/butler/api/titles', {

@@ -468,6 +468,12 @@ t30 派出去干活，我在它跑的时候改了 `scripts/butler.mjs` 加 `--ws
 
 `isLoopback` 读的是 `req.socket.remoteAddress`，浏览器发来的请求它**恒为 127.0.0.1**，所以它只证明「包是从本机某进程发的」，证明不了「请求是本机自己发起的」。DNS rebinding 把 `evil.com` 重解析到 127.0.0.1 之后，同源策略和回环判断一起失效。补法：`isLocalHostHeader()` 白名单（`127.0.0.1` / `localhost` / `::1` / `[::1]`，可带端口，空 Host 一律拒），`/butler/panel` 的 token 注入和 `fenced` 的 loopback 窄路都过这道闸；`ctx.connection.requestRejection` 那条主路不动（DSH 登录态本来就该放行）。
 
+### ⑬ 只读不等于免校验 —— 2026-12-03
+
+c88 把 Host 白名单加进了 `fenced()`，只封了写侧；`/butler/panel-data` 压根没调 `fenced()`，一直敞着。实测本机 58396 端口无 token 直接 `200`、`228505` 字节——板上每张卡的 prompt 原文、`boardPath` 绝对路径、会话 ID 一次全给。理由是「浏览器里直接打开能看」这个设计初衷，但**读的代价和写差不多**：泄漏板子等于泄漏整个项目状态和会话清单。
+
+规则：**「这不是写操作」不能当作免校验的理由，判定标准是「拿到的数据有多敏感」**。同一份 Host 白名单，写路由和读路由都该过；新增只读路由时照抄旁边写路由的闸，别因为「反正只是读」就省掉。改完记得同步改测试里的假 req——`hit()` 造的 req 没带 Host，正例会假红。
+
 ### ⑥ 做得对的地方（别丢）
 
 - **判定「是不是回归」用副本对照**：robocopy 复制一份、`git checkout` 还原到 HEAD、两边各跑一遍。本项目每次改 `board.json` 前都先备份（`board.json.bak-*`），测完还原。
