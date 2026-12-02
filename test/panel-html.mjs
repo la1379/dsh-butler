@@ -1449,6 +1449,153 @@ if (REAL_BOARD.source === 'none' || !Array.isArray(REAL_BOARD.board?.cards)) {
 }
 
 // ————————————————————————————————————————————————
+// 二十点六、盯卡角标（watch）：越界 / 可能已死 / 空转，跟状态胶囊同一层
+// ————————————————————————————————————————————————
+// 后端每轮 settle 会把结论写进 card.watch（buildCardWatch），CLI 的 board 早就显示了，
+// 面板以前一档都不认——等于算了没人看见。这里只读卡上现成的 watch，面板自己不做判定。
+//
+// 口径跟 watchBadge 完全一致，两条硬规矩：
+//   ① 只有 doing 的卡才挂：watch 是「这一次跑」的读数，卡结算之后它就过期了，
+//      挂在 review/done 上会变成假警报；
+//   ② ok 不显示：不报平安，正常干活不该刷版面。
+const WATCH_LABEL = { 'out-of-scope': '越界', dead: '可能已死', stalled: '空转' }
+const topRowOf = (row) => row?.props?.children?.[0]
+// 角标就是第 1 层里文字等于那三个词之一的那颗 span（状态胶囊的文字不在这张表里，不会误认）。
+const watchTagOf = (row) => walk(topRowOf(row)).find((n) => n.type === 'span'
+  && Object.values(WATCH_LABEL).includes(text(n)))
+const ONYX_DOING = (clientSource.match(/id: 'onyx'[\s\S]*?doing: '(#[0-9a-fA-F]{6})'/) ?? [])[1]
+
+const WATCH_TITLES = {
+  scope: '跑偏的在做卡',
+  dead: '可能已经没了的在做卡',
+  deadNoMin: '拿不到静默分钟的在做卡',
+  stalled: '空转的在做卡',
+  ok: '老实干活的在做卡',
+  review: '待验收但 watch 过期了的卡',
+  junk: 'watch 是旧格式乱值的卡',
+  tooMany: '越界文件超八个的卡',
+}
+const savedForWatch = board.cards.slice()
+board.cards = [...savedForWatch,
+  {
+    id: 'w1', title: WATCH_TITLES.scope, status: 'doing', sessionId: 'session-w1000001',
+    watch: { at: '2026-12-02T00:00:00.000Z', idleMin: 4, idleWriteMin: 2, level: 'out-of-scope', outOfScope: ['src/alpha.js', 'board.json'] },
+  },
+  {
+    id: 'w2', title: WATCH_TITLES.dead, status: 'doing', sessionId: 'session-w2000002',
+    watch: { at: '2026-12-02T00:00:00.000Z', idleMin: 137, idleWriteMin: 140, level: 'dead', outOfScope: [] },
+  },
+  {
+    id: 'w3', title: WATCH_TITLES.deadNoMin, status: 'doing', sessionId: 'session-w3000003',
+    watch: { at: '2026-12-02T00:00:00.000Z', level: 'dead', outOfScope: [] },
+  },
+  {
+    id: 'w4', title: WATCH_TITLES.stalled, status: 'doing', sessionId: 'session-w4000004',
+    watch: { at: '2026-12-02T00:00:00.000Z', idleMin: 42, idleWriteMin: 44, level: 'stalled', outOfScope: [] },
+  },
+  {
+    id: 'w5', title: WATCH_TITLES.ok, status: 'doing', sessionId: 'session-w5000005',
+    watch: { at: '2026-12-02T00:00:00.000Z', idleMin: 0, idleWriteMin: 0, level: 'ok', outOfScope: [] },
+  },
+  {
+    id: 'w6', title: WATCH_TITLES.review, status: 'review', sessionId: 'session-w6000006',
+    watch: { at: '2026-12-02T00:00:00.000Z', idleMin: 137, level: 'dead', outOfScope: [] },
+  },
+  { id: 'w7', title: WATCH_TITLES.junk, status: 'doing', watch: 'old-junk' },
+  {
+    id: 'w8', title: WATCH_TITLES.tooMany, status: 'doing',
+    watch: { level: 'out-of-scope', idleMin: 1, outOfScope: ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'a10'] },
+  },
+]
+states.length = 0
+effectsRun.clear()
+await paint()
+
+// —— 越界：说清它碰了哪个不在 scope 里的文件 ——
+const scopeRow = rowOfTitle(WATCH_TITLES.scope)
+check('in-scope 之外：doing 卡上出「越界」角标', text(watchTagOf(scopeRow)) === '越界',
+  JSON.stringify(text(watchTagOf(scopeRow))))
+check('越界角标的 title 列出文件名', String(watchTagOf(scopeRow)?.props?.title ?? '').includes('src/alpha.js')
+  && String(watchTagOf(scopeRow)?.props?.title ?? '').includes('board.json'),
+  String(watchTagOf(scopeRow)?.props?.title))
+check('越界角标不把 level 字面量（out-of-scope）打上屏',
+  !walk(scopeRow).some((n) => text(n).includes('out-of-scope')),
+  JSON.stringify(walk(scopeRow).map(text).filter((t) => t.includes('scope'))))
+check('越界角标用 theme.blocked 色', String(watchTagOf(scopeRow)?.props?.style?.color ?? '').toLowerCase() === String(ONYX_BLOCKED).toLowerCase(),
+  String(watchTagOf(scopeRow)?.props?.style?.color))
+
+// —— 可能已死：跟空转必须长得不一样（处置相反） ——
+const deadRow = rowOfTitle(WATCH_TITLES.dead)
+check('dead：doing 卡上出「可能已死」角标', text(watchTagOf(deadRow)) === '可能已死',
+  JSON.stringify(text(watchTagOf(deadRow))))
+check('dead 角标的 title 带静默分钟', String(watchTagOf(deadRow)?.props?.title ?? '').includes('137'),
+  String(watchTagOf(deadRow)?.props?.title))
+check('dead 角标的 title 说清会话可能已经退出',
+  /会话可能已经退出/.test(String(watchTagOf(deadRow)?.props?.title ?? '')),
+  String(watchTagOf(deadRow)?.props?.title))
+check('dead 角标不把 level 字面量（dead）打上屏', !walk(deadRow).some((n) => text(n) === 'dead'),
+  JSON.stringify(walk(deadRow).map(text).filter((t) => t === 'dead')))
+check('dead 角标用 theme.blocked 色', String(watchTagOf(deadRow)?.props?.style?.color ?? '').toLowerCase() === String(ONYX_BLOCKED).toLowerCase(),
+  String(watchTagOf(deadRow)?.props?.style?.color))
+check('dead 与 stalled 文案不同（可能已死 ≠ 空转）', text(watchTagOf(deadRow)) !== text(watchTagOf(rowOfTitle(WATCH_TITLES.stalled))),
+  text(watchTagOf(deadRow)) + ' vs ' + text(watchTagOf(rowOfTitle(WATCH_TITLES.stalled))))
+// 拿不到静默分钟：只说结论，title 里不许冒出一个假的 0
+const deadNoMinTitle = String(watchTagOf(rowOfTitle(WATCH_TITLES.deadNoMin))?.props?.title ?? '')
+check('dead 缺 idleMin：角标照出，title 不带分钟数字', text(watchTagOf(rowOfTitle(WATCH_TITLES.deadNoMin))) === '可能已死'
+  && !/\d+\s*分钟/.test(deadNoMinTitle), JSON.stringify(deadNoMinTitle))
+
+// —— 空转：还在等，可能只是慢 ——
+const stalledRow = rowOfTitle(WATCH_TITLES.stalled)
+check('stalled：doing 卡上出「空转」角标', text(watchTagOf(stalledRow)) === '空转',
+  JSON.stringify(text(watchTagOf(stalledRow))))
+check('空转角标的 title 带最后一次写文件的分钟', String(watchTagOf(stalledRow)?.props?.title ?? '').includes('42'),
+  String(watchTagOf(stalledRow)?.props?.title))
+check('空转角标用 theme.doing 色（跟 dead 的警告色分开）',
+  String(watchTagOf(stalledRow)?.props?.style?.color ?? '').toLowerCase() === String(ONYX_DOING).toLowerCase(),
+  String(watchTagOf(stalledRow)?.props?.style?.color))
+
+// —— 不该出现的三种：ok / 非 doing / 旧格式乱值 ——
+check('ok 不出角标（不报平安）', watchTagOf(rowOfTitle(WATCH_TITLES.ok)) === undefined,
+  JSON.stringify(walk(topRowOf(rowOfTitle(WATCH_TITLES.ok))).map(text)))
+check('review 卡带 watch 也不出角标（结算后就过期了）', watchTagOf(rowOfTitle(WATCH_TITLES.review)) === undefined,
+  JSON.stringify(walk(topRowOf(rowOfTitle(WATCH_TITLES.review))).map(text)))
+check('watch 是旧格式乱值：不出角标、也不崩（卡照常渲染）',
+  watchTagOf(rowOfTitle(WATCH_TITLES.junk)) === undefined && rowOfTitle(WATCH_TITLES.junk) !== undefined,
+  JSON.stringify(walk(topRowOf(rowOfTitle(WATCH_TITLES.junk))).map(text)))
+// 越界文件名最多列 8 个：卡面这一行本来就挤，列全了会把状态挤掉
+const tooManyTitle = String(watchTagOf(rowOfTitle(WATCH_TITLES.tooMany))?.props?.title ?? '')
+check('越界文件名最多列 8 个（第 9 个不上屏）',
+  tooManyTitle.includes('a8') && !tooManyTitle.includes('a9') && !tooManyTitle.includes('a10'), tooManyTitle)
+
+// —— 位置：跟状态胶囊同一层、紧挨在它右边 ——
+const scopeTop = topRowOf(scopeRow)
+check('角标跟状态胶囊同一层（同一个 flex 行的直接子节点）',
+  Array.isArray(scopeTop?.props?.children)
+  && scopeTop.props.children.includes(watchTagOf(scopeRow)),
+  JSON.stringify(scopeTop?.props?.children?.length))
+check('角标紧挨在状态胶囊右边（第 1 颗是状态、第 2 颗是角标）',
+  text(scopeTop?.props?.children?.[0]) === '在做'
+  && watchTagOf(scopeRow) === scopeTop?.props?.children?.[1],
+  JSON.stringify(scopeTop?.props?.children?.slice(0, 2).map(text)))
+check('挂角标没把状态胶囊挤掉（doing 卡照常显示「在做」）', badgeText(scopeRow) === '在做', badgeText(scopeRow))
+// 整块板：只有 w1 / w2 / w3 / w4 / w8 五张该有角标，别的卡片一行都不许多
+const allWatchTags = cardRows().filter((row) => watchTagOf(row) !== undefined)
+  .map((row) => text(watchTagOf(row))).sort()
+check('全板角标数 = 该挂的卡数（5 张），ok / review / 乱值一张都没有',
+  allWatchTags.length === 5
+  && allWatchTags.filter((label) => label === '越界').length === 2
+  && allWatchTags.filter((label) => label === '可能已死').length === 2
+  && allWatchTags.filter((label) => label === '空转').length === 1,
+  JSON.stringify(allWatchTags))
+
+board.cards = savedForWatch
+states.length = 0
+effectsRun.clear()
+await paint()
+check('撤掉临时卡：角标一个都不剩（恢复原板）',
+  cardRows().every((row) => watchTagOf(row) === undefined), String(cardRows().length))
+
+// ————————————————————————————————————————————————
 // 二十一、收尾：真实 board.json 一个字节没动
 // ————————————————————————————————————————————————
 checkRealBoardUnchanged(REAL_BOARD, check)

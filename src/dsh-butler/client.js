@@ -1625,6 +1625,48 @@ const settleText = (card) => {
         const status = card.status ?? 'todo'
         const archived = isArchived(card)
         const color = theme[status] ?? theme.todo
+        // 盯卡角标：跟 CLI 的 watchBadge 一个口径——只给 doing 的卡、只读卡上现成的 watch，
+        // 面板自己不做任何判定。watch 是「这一次跑」的读数，卡结算之后它就过期了，
+        // 挂到 review/done 上会变成假警报，所以别的状态一律不渲染；ok 也不渲染（不报平安）。
+        const watchTag = (() => {
+          if (status !== 'doing') return null
+          const watch = card.watch
+          if (!watch || typeof watch !== 'object' || Array.isArray(watch)) return null
+          const level = String(watch.level ?? '')
+          if (level === 'out-of-scope') {
+            const files = Array.isArray(watch.outOfScope)
+              ? watch.outOfScope.filter((item) => typeof item === 'string' && item.trim()).slice(0, 8)
+              : []
+            return {
+              label: '越界',
+              color: theme.blocked,
+              title: files.length ? '碰了 scope 外的文件：' + files.join(' ') : '碰了 scope 外的文件',
+            }
+          }
+          if (level === 'dead') {
+            const minutes = watch.idleMin === null || watch.idleMin === undefined
+              ? NaN
+              : Number(watch.idleMin)
+            const mins = Number.isFinite(minutes) && minutes >= 0 ? Math.round(minutes) : null
+            return {
+              label: '可能已死',
+              color: theme.blocked,
+              title: mins === null
+                ? '日志已经很久没写过，派出也过了这么久，会话可能已经退出'
+                : '日志已经 ' + mins + ' 分钟没写过，派出也过了这么久，会话可能已经退出',
+            }
+          }
+          if (level === 'stalled') {
+            const minutes = Number(watch.idleMin)
+            const mins = Number.isFinite(minutes) && minutes >= 0 ? Math.round(minutes) : null
+            return {
+              label: '空转',
+              color: theme.doing,
+              title: mins === null ? '连续多步没写过文件' : '最后一次写文件是 ' + mins + ' 分钟前',
+            }
+          }
+          return null
+        })()
         const session = card.session
         const compactions = session?.compactions || 0
         const compactWarn = compactions >= COMPACTION_WARN
@@ -1664,6 +1706,10 @@ const settleText = (card) => {
             style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' },
           },
             h('span', { key: 'status', style: badgeStyle(color) }, STATUS_LABEL[status] ?? '未开'),
+            // 盯卡角标（跟状态胶囊同层）：越界 / 可能已死 用警告色，空转用做中色。
+            watchTag && h('span', {
+              key: 'watchtag', title: watchTag.title, style: badgeStyle(watchTag.color),
+            }, watchTag.label),
             // 归档标记：虚线中性胶囊，跟「人话」一个路子。归档卡的视觉本来就压到 0.45，
             // 有个字面标记就不用只靠淡来认。
             archived && h('span', {

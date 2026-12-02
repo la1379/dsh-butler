@@ -741,10 +741,14 @@ export function setCardArchived(board, id, archived) {
  * 谁写 watch：插件每轮 settle 顺手看一眼在跑的卡（检测和处置分开，那里只写 watch）。
  * 这里只读、只显示，一个字段都不改——board 跑一百遍，板子一个字节都不该被写。
  *
- * 只有三档，跟 buildCardWatch 一个口径：
+ * 四档，跟 buildCardWatch 一个口径：
  *   out-of-scope → 「[越界] + 文件名」（碰了 scope 外的文件，人得知道是哪个）
- *   stalled      → 「[空转] + 静默分钟」（连续多步没写过盘）
+ *   dead         → 「[可能已死] + 静默分钟」（日志和派出都静了 2 小时以上，会话多半没了）
+ *   stalled      → 「[空转] + 静默分钟」（连续多步没写过盘，但还活着）
  *   ok           → 不显示（不报平安；正常干活不该刷版面）
+ *
+ * dead 和 stalled 的处置完全不同，所以文案不能长得一样：stalled 是「它还在等，可能只是慢」，
+ * dead 是「这个会话可能已经没了」。dead 的判据就是日志静默，所以分钟数取 idleMin。
  *
  * 三道盾，都是为了 board 不许崩——它是最常跑的那条命令：
  *   - 卡上没有 watch 字段（老卡，t44 之前派出去的）→ 空串
@@ -762,6 +766,15 @@ export function watchBadge(card) {
       ? watch.outOfScope.filter((item) => typeof item === 'string' && item.trim())
       : []
     return files.length ? '  [越界] ' + files.join(' ') : '  [越界]'
+  }
+  if (level === 'dead') {
+    // 分钟数取 idleMin（日志静默），dead 的判据就是它。拿不到就只说结论，别写一个假的 0。
+    const minutes = watch.idleMin === null || watch.idleMin === undefined
+      ? NaN
+      : Number(watch.idleMin)
+    return Number.isFinite(minutes) && minutes >= 0
+      ? '  [可能已死] 静默 ' + Math.round(minutes) + ' 分钟'
+      : '  [可能已死]'
   }
   if (level === 'stalled') {
     const minutes = Number(watch.idleMin)

@@ -39,7 +39,7 @@ const makeBoard = (cards, extra = {}) => ({
   ...extra,
 })
 
-// ——————— 一、watchBadge：三档 + 三道盾 ———————
+// ——————— 一、watchBadge：四档 + 三道盾 ———————
 
 // 1. out-of-scope：把文件名摊出来（人得知道它碰了哪个不在 scope 里的文件）
 {
@@ -67,7 +67,41 @@ const makeBoard = (cards, extra = {}) => ({
   check('空转角标：写清单位是分钟', badge.includes('分钟'), badge)
 }
 
-// 3. ok：不报平安，一个字都不加（正常干活不该刷版面）
+// 3. dead：日志和派出都静了 2 小时以上，会话可能已经没了。
+//    文案必须跟 stalled 分得开——两者的处置完全相反：stalled 再等等，dead 得去看会话还在不在。
+{
+  const card = {
+    id: 'c1', title: '可能已经没了的活', status: 'doing',
+    watch: { at: '2026-11-10T05:00:00.000Z', idleMin: 137, idleWriteMin: 140, level: 'dead', outOfScope: [], recentTools: [] },
+  }
+  const badge = watchBadge(card)
+  check('已死角标：[可能已死] 五个字在', badge.includes('[可能已死]'), badge)
+  check('已死角标：带上静默分钟', badge.includes('137'), badge)
+  check('已死角标：写清单位是分钟', badge.includes('分钟'), badge)
+  check('已死角标：不把 dead 这个字面量打上屏', !badge.includes('dead'), badge)
+  check('已死角标：跟空转分得开（不出现 [空转]）', !badge.includes('[空转]'), badge)
+}
+
+// 3b. dead 但拿不到静默分钟：只说结论，别写一个假的 0
+for (const idleMin of [undefined, null, 'x', NaN]) {
+  const card = { id: 'c1', status: 'doing', watch: { level: 'dead', idleMin } }
+  const badge = watchBadge(card)
+  check('已死角标：idleMin 是 ' + String(idleMin) + ' 时退化成 [可能已死]',
+    badge === '  [可能已死]', JSON.stringify(badge))
+}
+
+// 3c. 优先级：idleWriteMin 也超线，但 level 已经定成 dead，就不许被空转抢走
+{
+  const card = {
+    id: 'c1', status: 'doing',
+    watch: { level: 'dead', idleMin: 137, idleWriteMin: 200, outOfScope: [], recentTools: [] },
+  }
+  const badge = watchBadge(card)
+  check('已死优先于空转：出 [可能已死]', badge.includes('[可能已死]'), badge)
+  check('已死优先于空转：不出 [空转]', !badge.includes('[空转]'), badge)
+}
+
+// 4. ok：不报平安，一个字都不加（正常干活不该刷版面）
 {
   const card = { id: 'c1', title: '老实干活', status: 'doing', watch: { level: 'ok', outOfScope: [], idleMin: 0 } }
   check('ok 不显示角标', watchBadge(card) === '', JSON.stringify(watchBadge(card)))
@@ -123,6 +157,7 @@ for (const status of ['review', 'done', 'todo', 'blocked']) {
     { id: 'c2', title: '空转的活', status: 'doing', sessionId: 'session-bbb22222-y', scope: ['a'], watch: { level: 'stalled', outOfScope: [], idleMin: 33 } },
     { id: 'c3', title: '老实的活', status: 'doing', sessionId: 'session-ccc33333-z', scope: ['a'], watch: { level: 'ok', outOfScope: [], idleMin: 0 } },
     { id: 'c4', title: '没 watch 的老卡', status: 'doing' },
+    { id: 'c5', title: '可能已经没了的活', status: 'doing', sessionId: 'session-ddd44444-w', scope: ['a'], watch: { level: 'dead', idleMin: 137, idleWriteMin: 140, outOfScope: [] } },
   ])
   const text = boardSummary(board)
   const lineOf = (id) => text.split('\n').find((line) => line.startsWith('  ' + id + ' ')) ?? ''
@@ -134,8 +169,11 @@ for (const status of ['review', 'done', 'todo', 'blocked']) {
   check('board：没有 watch 的卡那一行照常出、不带角标',
     lineOf('c4').includes('没 watch 的老卡') && !lineOf('c4').includes('[越界]') && !lineOf('c4').includes('[空转]'), lineOf('c4'))
   check('board：角标不把状态标签挤掉', lineOf('c1').includes('[在做]'), lineOf('c1'))
+  check('board：已死的卡那一行带 [可能已死]', lineOf('c5').includes('[可能已死]'), lineOf('c5'))
+  check('board：已死的卡那一行带静默分钟', lineOf('c5').includes('137'), lineOf('c5'))
   check('board：整块板里只出现两次角标（一越界一空转）',
     (text.match(/\[越界\]/g) ?? []).length === 1 && (text.match(/\[空转\]/g) ?? []).length === 1, text)
+  check('board：整块板里只出现一次已死角标', (text.match(/\[可能已死\]/g) ?? []).length === 1, text)
 }
 
 // ——————— 三、会话 id 显示代号 ———————
