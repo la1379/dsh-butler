@@ -4456,6 +4456,28 @@ export function apply(ctx, rawConfig = {}) {
     }),
   )
 
+  // 本地「验收一张卡」（t90 / c90）：CLI `review` 走这条。
+  // 闸门跟 dispatch / say / abort 完全一样（localGate：只收本机 + 对的 token）。
+  // 内部直接叫 reviewCard——验收逻辑只有一份（面板 /butler/api/review 也走它），
+  // 这里再抄一遍就会出现「面板点通过」和「CLI 点通过」两套行为慢慢分叉。
+  // 注意 reviewCard 认的字段是 body.reason（不是 note），别在 CLI 那头写错。
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: '/butler/local/review',
+      handler: async (req, res) => {
+        try {
+          if (!(await localGate(req, res))) return
+          const body = await readBody(req)
+          const result = await reviewCard(body, req)
+          json(res, result.ok ? 200 : 400, result)
+        } catch (error) {
+          json(res, 500, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    }),
+  )
+
   // —— 审批自动应答器 ——
   //
   // 宿主把审批当 waterfall 发：`ctx.waterfall(scopeTarget(agent, agent), 'approval/request', req, next)`。

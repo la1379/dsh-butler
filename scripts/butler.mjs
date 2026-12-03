@@ -1473,6 +1473,7 @@ const USAGE = [
   '  node {{CLI}} add <标题> [--prompt X] [--note X] [--status doing]',
   '                                                     加卡（默认 todo）',
   '  node {{CLI}} move <卡id> <status>        改卡状态（带会话的卡 move done 会被拒，只能 move review）',
+  '  node {{CLI}} review <卡id> approve|reject [原因]  验收待验收的卡（approve → done；reject → 退回 todo + 记原因）',
   '  node {{CLI}} archive <卡id>              归档一张卡（只有 done 能归档；卡留在 board.json 里）',
   '  node {{CLI}} unarchive <卡id>            恢复一张归档卡（删掉 archivedAt，回到板上）',
   '  node {{CLI}} note <卡id> <备注> [--as 会话id] [--append]',
@@ -1496,7 +1497,7 @@ const USAGE = [
   'note 例外：管家能写所有卡；工人 --as 这张卡的 sessionId 也能写，但只能写自己那张。',
   '验收闸：派出去的活（带 sessionId 的卡）到不了 done，推 review 后等人在面板点通过。',
   '归档：只有 done 能归档；归档卡不进 board 默认输出；要摆回板面用 unarchive。',
-  'dispatch / say / abort 第一次用先跑 token；端口默认自动发现，失败再手动 --port。',
+  'dispatch / say / abort / review 第一次用先跑 token；端口默认自动发现，失败再手动 --port。',
   '派出去的是真实会话，不是子代理：send_message 到不了它，用 say 才递得进去。',
   'status: todo | doing | review | done | blocked',
 ].join('\n').replaceAll('{{CLI}}', CLI_PATH)
@@ -1634,6 +1635,53 @@ async function main() {
       // 以为「改个状态就回到板上了」，然后对着看板找不着这张卡。
       if (isCardArchived(card)) {
         console.log('（这张卡还归档着，不在默认看板上；要摆回板面跑 unarchive ' + card.id + '）')
+      }
+      return
+    }
+    case 'review': {
+      // 验收一张待验收的卡（c90）：approve → done，reject → 退回 todo + 记打回原因。
+      // 走 /butler/local/review，不是 /butler/api/review——后者有 connection fence，
+      // CLI 手里没有浏览器登录态，裸打只会 403（跟 dispatch/say/abort 同一个理由）。
+      //
+      // 校验放在发请求之前：verdict 写错了直接退 1，别让宿主原话替我们做输入校验。
+      // 原因字段名是 reason（reviewCard 读的就是它），不是 note——写 note 会被静默忽略，
+      // 打回变成「原因空的打回」，卡退回去了却没有理由。
+      const id = rest[0] ?? ''
+      const verdict = rest[1] ?? ''
+      if (!id || !verdict) {
+        console.error('用法: butler-cli.mjs review <卡id> approve|reject [原因] [--note X] [--file <文件>]')
+        console.error('  approve：卡落「已收」；reject：卡退回「未开」+ 原因写进备注（必填）')
+        process.exitCode = 2
+        return
+      }
+      if (verdict !== 'approve' && verdict !== 'reject') {
+        console.error('verdict 只能是 approve 或 reject，收到：' + verdict)
+        process.exitCode = 1
+        return
+      }
+      // 原因来源：--note 优先，其次位置参数（rest[2..]），--file 走文件（长中文别内联）。
+      const noteFlag = flags.note && flags.note !== true ? String(flags.note).trim() : ''
+      const picked = noteFlag ? { ok: true, text: noteFlag } : resolveSayText(rest.slice(2), flags)
+      if (!picked.ok) {
+        console.error(picked.error)
+        process.exitCode = 2
+        return
+      }
+      const reason = String(picked.text ?? '').trim()
+      if (verdict === 'reject' && !reason) {
+        // 宿主也会拒（「打回要写一句原因」），但提前拦一句能省一次往返，也说清怎么给。
+        console.error('打回要写一句原因：review ' + id + ' reject <原因>（或用 --note / --file）')
+        process.exitCode = 2
+        return
+      }
+      const body = { cardId: id, verdict }
+      if (reason) body.reason = reason
+      const r = await postLocal('review', body, flags)
+      if (r.ok) {
+        console.log(verdict === 'approve' ? `${id} → done` : `${id} → 打回：${reason}`)
+      } else {
+        console.error('验收失败：' + (r.error || r.data?.error || r.status))
+        process.exitCode = 1
       }
       return
     }

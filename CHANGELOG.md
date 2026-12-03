@@ -2,6 +2,24 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式写，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+（以后的新改动写这里，发布时整段搬到按版本号命名的小节下。）
+
+## [0.1.1] - 2026-12-03
+
+修的是**升级路径**，不是功能：从旧版装上来会直接崩在 web boot。
+
+### 修复
+
+- 老 profile 升级后插件起不来：v0.1.0 把包名从 `dsh-butler` 改成 `dsh-butler-board`，但 `file:` 安装不会给已有的安装目录改名，老 profile 里仍留着 `node_modules/dsh-butler`。宿主按 `cordis.patch.yml` 里 `insert.name`（包名 `dsh-butler-board`）去 `node_modules` 里解析模块，解析不到就报 `web boot: 1 entry did not activate` / `dsh-butler-board: import failed`，界面上只弹「应用无法启动或已意外停止」。全新安装不受影响（装出来就叫 `dsh-butler-board`），坏的只有「留着老目录」这一种情况。README 新增「从旧版升级（会崩，必须先做这一步）」一节：先删老目录再装。
+- 本机一直没复现的原因：`scripts/sync-plugin.ps1` 的 exclude 把 `package.json` 和 `cordis.patch.yml` 排除在同步外，本机 profile 里那份 patch 还是老的 `name: dsh-butler`，跟本地目录名一致。这个 exclude 不改。
+
+### 新增
+
+- `scripts/check-install.mjs`：只读检查安装是否一致。读 profile 的 `dsh.profile.bundles`、`node_modules` 下实际存在的本插件目录、本仓库 patch 的 `insert.name` 和 `package.json` 的 `name`，四处摊开比对；对不上打印逐条现状和「删旧目录重装」的命令。退出码：一致 0、不一致 1。用法 `node scripts/check-install.mjs [--profile desktop]`。
+- `test/install-name.mjs`：守名字一致性的测试套。patch 的 `insert.name` 与包名逐字相等、`insert.id` 仍是 `dsh-butler`、`files` 白名单覆盖 `index.js` 直接 import 的每个本地模块（`audit-log.js` / `board-lock.js` / `card-ids.js` / `data-dir.js`）并包含 `cordis.patch.yml`、README 里升级说明还在、`check-install.mjs` 在造出的不一致/一致两个假 profile 上分别返回 1 和 0。
+
 ## [0.1.0] - 2026-12-03
 
 首发版本。npm 包名 `dsh-butler-board`，仓库名 `dsh-butler`。
@@ -41,4 +59,5 @@
 - `board` 撞号提示按前缀分组：同前缀标「真撞号」，跨前缀标「历史遗留」。
 - 读板的读路径永不建文件：`readBoardOrBlank` 遇到 ENOENT 只回空板 + `missing: true`。
 
+[0.1.1]: https://github.com/la1379/dsh-butler/releases/tag/v0.1.1
 [0.1.0]: https://github.com/la1379/dsh-butler/releases/tag/v0.1.0
