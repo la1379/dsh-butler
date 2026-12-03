@@ -1,5 +1,6 @@
+import { spawn as spawnProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { realpathSync, statSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -1424,6 +1425,40 @@ function normalizePathForMatch(p) {
 }
 
 /**
+ * 按层读守则文件并拼起来（c97）。
+ *
+ * `layers` 是「每一层一组候选绝对路径」，层内前一个不通就试后一个（工作区那份优先，
+ * 插件自带兜底）。每层最多取一份；哪层读不到就跳过那层，两层都没读到返回空串
+ * （dispatch 就不拼这段，不报错）。两层都非空时用**一个空行**拼起来，通用层在前。
+ *
+ * 拆成模块级函数是为了让测试能直接喂假路径：`readWorkerRules` 是 apply 里的闭包，
+ * 壳子外面碰不到，而「两个都没有要返回空串」这条根本没法在真源码树上造出来
+ * （插件自带那两份永远在）。
+ */
+export async function readRulesLayers(layers, options = {}) {
+  const expand = typeof options.expand === 'function' ? options.expand : (text) => text
+  const parts = []
+  for (const candidates of layers) {
+    const seen = new Set()
+    let picked = ''
+    for (const file of candidates) {
+      const key = normalizePathForMatch(file) || file
+      if (seen.has(key)) continue
+      seen.add(key)
+      try {
+        const text = await readFile(file, 'utf8')
+        if (text.trim()) {
+          picked = expand(text.trim())
+          break
+        }
+      } catch { /* 没有就试下一个候选 */ }
+    }
+    if (picked) parts.push(picked)
+  }
+  return parts.join('\n\n')
+}
+
+/**
  * 按工作区绝对路径反查 workspace.json 里的工作区 id。
  *
  * 为什么需要：`sessionController.create` 只有传 `workspaceId` 那条分支才会调
@@ -1490,6 +1525,104 @@ export function isLocalHostHeader(hostHeader) {
   // 有冒号就必须有端口：`127.0.0.1:` / `[::1]:` 都不是合法 Host，不猜。
   if (portBoth && !/^\d+$/.test(port)) return false
   return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]'
+}
+
+// 「弹出面板」= 让 Edge 用 `--app` 开一个无边框小窗（t95 / c95）。
+//
+// 为什么不用 window.open：宿主主进程会把它拦下来交给系统浏览器，开出来的是带标签栏
+// 的普通网页（标题还会变成「…和另外 N 个页面」），用户还得自己裁窗口。服务端自己
+// spawn Edge --app 才是真的独立小窗，而且尺寸由这里说了算。
+//
+// **必须**带独立 `--user-data-dir`：不带的话 Edge 会把新窗口并进主实例，标签栏、
+// 最小化到 (-32000,-32000) 唤不回来这些毛病全回来。`--single-process` 在本机 Edge
+// 起不来（0 进程），别加。
+
+/** 候选 Edge 路径：环境变量优先，然后是本机两个 Program Files（实测只有 x86 那份）。 */
+function edgeCandidates() {
+  return [
+    String(process.env.BUTLER_EDGE ?? '').trim(),
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ].filter(Boolean)
+}
+
+/**
+ * 找到本机 Edge 可执行文件。全都没有返回 `''`（调用方据此报「没找到 Edge」）。
+ * @returns {string}
+ */
+export function resolveEdgeExe() {
+  for (const candidate of edgeCandidates()) {
+    try {
+      if (existsSync(candidate)) return candidate
+    } catch {
+      // 路径非法 / 权限不对：当作没有，继续试下一个。
+    }
+  }
+  return ''
+}
+
+/** 面板小窗用的高度档：太短看不见内容，太高会在 1536×864 的屏上顶出屏幕。 */
+const POPOUT_MIN_HEIGHT = 480
+const POPOUT_MAX_HEIGHT = 800
+const POPOUT_DEFAULT_HEIGHT = 680
+const POPOUT_WIDTH = 420
+
+/**
+ * 起一个 Edge `--app` 小窗指向面板。
+ *
+ * 安全边界：**只收 ws 目录**，URL 一律服务端自己拼（origin 取自已校验过的 Host 头）。
+ * 前端传什么 URL 都不会进 spawn 的参数表。
+ *
+ * @param {{ws?: unknown, h?: unknown, availH?: unknown}} body
+ * @param {{headers?: Record<string, unknown>}} req 用来看 Host 头拼 origin
+ * @param {{spawn?: Function}} [deps] 测试用来替掉真 spawn
+ * @returns {{ok: boolean, error?: string, pid?: number, width?: number, height?: number}}
+ */
+export function popOutWindow(body = {}, req = {}, deps = {}) {
+  const ws = String(body?.ws ?? '').trim()
+  if (!ws || !isAbsolutePath(ws) || !isDirectory(ws)) {
+    return { ok: false, error: 'ws 不是有效目录：' + (ws || '(空)') }
+  }
+  const edge = resolveEdgeExe()
+  if (!edge) {
+    return { ok: false, error: '没找到 Edge（试过 ' + edgeCandidates().join('、') + '）' }
+  }
+  const host = String(req?.headers?.host ?? '').trim()
+  if (!isLocalHostHeader(host)) {
+    return { ok: false, error: '只允许从本机面板弹出' }
+  }
+
+  let height = Number(body?.h)
+  if (!Number.isFinite(height)) height = POPOUT_DEFAULT_HEIGHT
+  height = Math.round(height)
+  if (height < POPOUT_MIN_HEIGHT) height = POPOUT_MIN_HEIGHT
+  if (height > POPOUT_MAX_HEIGHT) height = POPOUT_MAX_HEIGHT
+  const availH = Number(body?.availH)
+  if (Number.isFinite(availH) && availH > 0) {
+    height = Math.min(height, Math.round(availH))
+  }
+
+  const url = 'http://' + host + '/butler/panel?ws=' + encodeURIComponent(ws)
+  const profileDir = join(String(process.env.LOCALAPPDATA ?? '') || homedir(), 'butler-panel-profile')
+  const args = [
+    '--app=' + url,
+    '--user-data-dir=' + profileDir,
+    '--window-size=' + POPOUT_WIDTH + ',' + height,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-extensions',
+    '--disable-sync',
+    '--disable-background-networking',
+    '--disable-breakpad',
+  ]
+
+  const spawnImpl = typeof deps.spawn === 'function' ? deps.spawn : spawnProcess
+  // detached + ignore：DSH 重启/退出不该带走这个窗，也不抢它的 stdio。
+  const child = spawnImpl(edge, args, { detached: true, stdio: 'ignore' })
+  // 异步 error（路径被删/权限不对）不接住会变成 unhandled 'error'，直接把宿主带崩。
+  if (typeof child?.on === 'function') child.on('error', () => {})
+  if (typeof child?.unref === 'function') child.unref()
+  return { ok: true, pid: child?.pid ?? 0, width: POPOUT_WIDTH, height }
 }
 
 export function apply(ctx, rawConfig = {}) {
@@ -1623,6 +1756,81 @@ export function apply(ctx, rawConfig = {}) {
       })
     }
   } catch { /* 同 sessionController：老版本没有 ctx.inject 就一直是 null */ }
+
+  // 软注入的 agentPresets 服务，只给「派卡时按预设建会话」用。
+  //
+  // 为什么不写进硬依赖：老宿主没有这个服务（它是后来才有的），而看板/面板/
+  // 改名一条都不需要它。为它把整个插件拖成起不来，等于用新功能换掉老功能。
+  // 拿不到就退回「不传 agentPreset」的老行为，跟 sessionController 一个取舍。
+  let agentPresetsCtl = null
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['agentPresets'], (c) => {
+        agentPresetsCtl = c.agentPresets
+        return () => { agentPresetsCtl = null }
+      })
+    }
+  } catch { /* 老版本没有 ctx.inject 就一直是 null */ }
+
+  /**
+   * 取 agentPresets 服务。三条路依次试，全部包 try/catch——
+   * ctx.agentPresets 在服务未就绪时会直接抛，不能让路由 500。
+   */
+  const getAgentPresets = () => {
+    if (agentPresetsCtl) return agentPresetsCtl
+    try {
+      const direct = ctx.agentPresets
+      if (direct) return direct
+    } catch { /* 未注入或未就绪 */ }
+    try {
+      if (typeof ctx.get === 'function') {
+        const viaGet = ctx.get('agentPresets')
+        if (viaGet) return viaGet
+      }
+    } catch { /* 同上 */ }
+    return null
+  }
+
+  // 排法照宿主的：先 order，再 id。order 缺省或非数字的排最后——
+  // 面板下拉的顺序只影响好看，真正要紧的是「有哪几个」，所以不为此报错。
+  const presetOrderKey = (item) => {
+    const order = Number(item?.order)
+    return Number.isFinite(order) ? order : Number.POSITIVE_INFINITY
+  }
+
+  /**
+   * 列出可用预设。**不抛**：服务不可用/读清单抛错都返回 { ok:false, error, presets:[] }，
+   * 由调用方决定是「拦下派卡」还是「照常派、只在报告里提一句」。
+   *
+   * 为什么不在这里缓存：预设是用户在宿主配置里改的东西，缓存一份就等于
+   * 「改了配置面板还显示旧的」，而且这张卡是派卡时才真要它，一次 list 很便宜。
+   */
+  const listAgentPresets = async () => {
+    const svc = getAgentPresets()
+    if (!svc || typeof svc.list !== 'function') {
+      return { ok: false, error: 'agentPresets 服务不可用', presets: [] }
+    }
+    let raw
+    try {
+      raw = await svc.list()
+    } catch (error) {
+      return { ok: false, error: '读预设清单失败：' + (error?.message ?? error), presets: [] }
+    }
+    const presets = (Array.isArray(raw) ? raw : [])
+      .map((item) => ({
+        id: String(item?.id ?? ''),
+        name: String(item?.name ?? ''),
+        description: String(item?.description ?? ''),
+        order: item?.order,
+        broken: item?.broken === true,
+      }))
+      .filter((item) => item.id)
+      .sort((a, b) => {
+        const delta = presetOrderKey(a) - presetOrderKey(b)
+        return Number.isFinite(delta) && delta !== 0 ? delta : a.id.localeCompare(b.id)
+      })
+    return { ok: true, error: '', presets }
+  }
 
   // 软注入的 llm 服务，给「说人话」用。跟 sessionController 一个套路：
   // 宿主没装 dsh-llm 或者还在启动时拿不到，那就让翻译路由报「不可用」，
@@ -1884,6 +2092,13 @@ export function apply(ctx, rawConfig = {}) {
     // config 摘要跟着每次 state 回：面板/CLI 据此显示「插件在读这份板」，
     // 推导来的（derived:true）尤其要说出来，别让用户猜。
     const result = { ok: true, boardPath, workspaceCwd, config: configSummary() }
+    // 预设清单跟着 state 回（面板派卡下拉要用）。放这里而不是新开一条路由：
+    // 面板每 10 秒已经在轮询 state，让它多打一次请求只为了一个下拉选项没必要，
+    // 而且清单跟板一起到达，就不会出现「下拉有项但板已经换了工区」的错位。
+    // 服务不可用时回空数组 + 一句原因，面板据此把下拉置灰，谁也不因此报错。
+    const presets = await listAgentPresets()
+    result.agentPresets = presets.presets
+    result.agentPresetsError = presets.ok ? '' : presets.error
 
     if (!boardPath) {
       return { ...result, ok: false, error: 'boardPath 未配置', board: null, sessions: [] }
@@ -2310,7 +2525,10 @@ export function apply(ctx, rawConfig = {}) {
   // permissionFromBody：这一次派卡临时指定的权限档（CLI 的 --permission），
   // 不写回卡。它优先于 card.permission——「临时改一下这一次」比改卡更小，
   // 也不该因为派了一次就把卡上的值冲掉。
-  const dispatch = async (cardId, req, permissionFromBody) => {
+  //
+  // presetFromBody：同上，这一次派卡临时指定的 agentPreset（CLI 的 --preset），
+  // 优过卡上的 card.agentPreset，同样不写回卡。
+  const dispatch = async (cardId, req, permissionFromBody, presetFromBody) => {
     const { ws, boardPath, workspaceCwd } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
     const controller = getSessionController()
     if (!controller) return { ok: false, error: 'sessionController 不可用' }
@@ -2419,6 +2637,50 @@ export function apply(ctx, rawConfig = {}) {
       // 这一趟实际用哪个档：请求 > 卡 > 派卡默认档。三处都空才不动权限。
       const effectivePermission = bodyPermission || cardPermission || fallbackPermission
 
+      // 预设：另一层，跟权限档互不相干（权限决定「能改什么」，预设决定
+      // 「这个会话装了哪些工具」）。同样「请求 > 卡」，请求的（CLI --preset）不写回卡。
+      //
+      // 校验必须在建会话之前，理由跟权限档一样：不合法的值在建会话那一步才被宿主
+      // 拒掉的话，会话可能已经建出来了，那就是一个没人认领的野会话。
+      //
+      // 但跟权限档有一处关键不同：合法值清单不是本插件写死的，是宿主给的
+      // （agentPresets.list()）。老宿主根本没这个服务，那种情况下**不能拦**——
+      // 拦下来等于「装了新版插件就派不出卡」，比「预设没生效」严重得多。
+      const bodyPreset = clean(presetFromBody)
+      const cardPreset = clean(card.agentPreset)
+      const effectivePreset = bodyPreset || cardPreset
+      // 真正要传给宿主的那个值：默认就是 effectivePreset，只在「校验不了」时清空。
+      // 清空的理由：老宿主的 create schema 未必认 agentPreset 这个键，硬塞进去
+      // 可能被 reject，那就成了「装了新版插件就派不出卡」，比预设没生效严重得多。
+      let appliedPreset = effectivePreset
+      // 服务不可用的原因（空 = 没出问题）。不挡派卡，但要进返回值让面板/人看得见
+      // 「这个宿主认不了预设，这次建会话没带它」。
+      let presetNote = ''
+      if (effectivePreset) {
+        const listed = await listAgentPresets()
+        if (!listed.ok) {
+          // 老宿主 / 服务没起来：放行，不带预设，只在报告里提一句。
+          presetNote = listed.error + '（这次没带预设，按宿主默认预设建会话）'
+          appliedPreset = ''
+        } else {
+          const known = listed.presets.map((item) => item.id)
+          const available = known.length ? known.join(' / ') : '（宿主没配任何预设）'
+          // 报错要分清是 --preset 传的还是卡上的：两个来源混在一句话里没法排查。
+          if (bodyPreset && !known.includes(bodyPreset)) {
+            return {
+              ok: false,
+              error: '--preset 传的值不合法：' + bodyPreset + '。可用预设：' + available,
+            }
+          }
+          if (cardPreset && !known.includes(cardPreset)) {
+            return {
+              ok: false,
+              error: '卡上的 agentPreset 值不合法：' + cardPreset + '。可用预设：' + available,
+            }
+          }
+        }
+      }
+
       // 派出去的会话拿到的是「卡的正文 + 范围 + 工人守则」。
       //
       // 拼法抽在 composeWorkerText 里（和 POST butler/api/preview 共用一个实现）：
@@ -2435,10 +2697,14 @@ export function apply(ctx, rawConfig = {}) {
       const dispatchCwd = ws || workspaceCwd
       const workspaceId = await findWorkspaceIdByPath(dispatchCwd)
       let created
+      // 预设只在真有值时才进请求体：空值传 `agentPreset: undefined` 虽然宿主多半也认，
+      // 但那会让「这次没指定预设」跟「指定了一个空预设」在调用参数里长得一样，
+      // 假 controller 的断言也就分不清了。没值就一个键都不带，行为跟改之前逐字节相同。
+      const presetField = appliedPreset ? { agentPreset: appliedPreset } : {}
       try {
         created = workspaceId
-          ? await controller.create({ workspaceId })
-          : await controller.create({ cwd: dispatchCwd || undefined })
+          ? await controller.create({ workspaceId, ...presetField })
+          : await controller.create({ cwd: dispatchCwd || undefined, ...presetField })
       } catch (error) {
         return { ok: false, error: '建会话失败：' + (error?.message ?? error) }
       }
@@ -2532,7 +2798,21 @@ export function apply(ctx, rawConfig = {}) {
       // 不清掉的话第二次结算会被当成「已经通知过」，管家永远收不到那条。
       delete card.settledNotifiedAt
       await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
-      return { ok: true, sessionId, title: renamed?.ok ? renamed.title : null, renameError: renamed?.ok ? null : renamed?.error ?? null, workspaceCwd: dispatchCwd || null, permissionSkipped: fallbackPermissionSkipped || null }
+      return {
+        ok: true,
+        sessionId,
+        title: renamed?.ok ? renamed.title : null,
+        renameError: renamed?.ok ? null : renamed?.error ?? null,
+        workspaceCwd: dispatchCwd || null,
+        permissionSkipped: fallbackPermissionSkipped || null,
+        // 这一趟实际用的预设（空 = 没指定，宿主用自己配置的默认预设）。
+        // 回给 CLI/面板，也方便真跑验收时核对「建出来的会话是不是这个预设」。
+        // 回的是**真正传进去的那个**，不是想要的那个：服务不可用时这里是 null，
+        // 加上 agentPresetNote，人一眼能看出「卡上写了但这次没用上」。
+        agentPreset: appliedPreset || null,
+        // 预设有值但宿主没这个服务/清单读不到时的原因（不挡派卡，只提示）。
+        agentPresetNote: presetNote || null,
+      }
     })
   }
 
@@ -2554,6 +2834,9 @@ export function apply(ctx, rawConfig = {}) {
    * 这里**不做合法值校验**：dispatch 遇到不合法的档会拦下报错，那是派卡时的账；
    * 预览的职责是如实显示卡上现在写着什么，好让人当场看出来「这张卡的档写错了」。
    * 顺手做校验反而会让面板显示一个卡上根本没写的档，把人骗过去。
+   *
+   * agentPreset 同口径：只回卡上写的那个（没有就空串），不替它挑默认值、不校验。
+   * 面板据此显示「这次用哪个预设」，下拉里另给全量清单。
    */
   const previewDispatch = async (cardId, req) => {
     const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
@@ -2575,6 +2858,10 @@ export function apply(ctx, rawConfig = {}) {
     // clean() 就是模块顶上那个（跟 dispatch 里判权限用的是同一个），
     // 别再在函数里定义一个同名局部的——两份清洗规则迟早会飘。
     const permission = clean(card.permission) || clean(config.dispatchDefaultPermission) || ''
+    // 预设：只回卡上写的，不套默认档——预设的默认值在宿主配置里，插件这边看不到，
+    // 瞎猜一个回给面板就是在骗人。空串的含义是「这次不指定，用宿主默认预设」。
+    // 清单不从这里回：那是 GET state 的活（面板下拉每次轮询都要它），预览别重复列一遍。
+    const agentPreset = clean(card.agentPreset)
 
     return {
       ok: true,
@@ -2582,6 +2869,7 @@ export function apply(ctx, rawConfig = {}) {
       title: card.title ?? '',
       status: card.status ?? 'todo',
       permission,
+      agentPreset,
       fromCardPrompt,
       bytes,
       segments,
@@ -3492,6 +3780,8 @@ export function apply(ctx, rawConfig = {}) {
    * 但**读不到不算错**：守则是加强项，没有它卡照样能派，只是少一层边界提醒。
    */
   const WORKER_RULES_FILE = '工人守则.md'
+  /** 本仓库层守则（c97）：只对某个工作区成立的规则，不随插件发出去。 */
+  const WORKER_RULES_LOCAL_FILE = '工人守则.local.md'
 
   /**
    * 把守则/开机词里的 `{{CLI}}` 换成 CLI 的真实绝对路径（c67）。
@@ -3511,25 +3801,21 @@ export function apply(ctx, rawConfig = {}) {
   /** 某个板的工人守则绝对路径。 */
   const workerRulesPath = (boardPath) => join(boardDir(boardPath), WORKER_RULES_FILE)
 
+  /** 某个板的本仓库层守则绝对路径（c97）。 */
+  const workerRulesLocalPath = (boardPath) => join(boardDir(boardPath), WORKER_RULES_LOCAL_FILE)
+
   /**
-   * 读工人守则。工作区那份优先，没有就退到插件自带。
-   * 两份都没有 / 都是空的 → 返回空串（dispatch 就不拼这段，不报错）。
+   * 按层读守则：`[['通用', 板目录, 插件自带], ['本仓库', 板目录, 插件自带]]`。
+   * 同一层里工作区那份优先，没有就退到插件自带；两层都非空就用空行拼起来（通用在前）。
+   * 逐层的拼接逻辑在模块级 `readRulesLayers` 里（测试要直接喂假路径）。
+   *
+   * c97 为什么要分两层：通用层每张卡都下发，必须瘦到 1500 字符内；只对某个工作区成立的
+   * 规则（目录白名单、本机路径）放 local 层，换项目就换掉，不跟着插件走。
    */
-  const readWorkerRules = async (boardPath) => {
-    const candidates = [workerRulesPath(boardPath), join(HERE, WORKER_RULES_FILE)]
-    const seen = new Set()
-    for (const file of candidates) {
-      const key = normalizePathForMatch(file) || file
-      if (seen.has(key)) continue
-      seen.add(key)
-      try {
-        const text = await readFile(file, 'utf8')
-        // c67：文件里写的是 {{CLI}}，读出来换成真实路径再给工人，别让它照抄一条不存在的命令。
-        if (text.trim()) return expandCliPlaceholder(text.trim())
-      } catch { /* 没有就试下一层 */ }
-    }
-    return ''
-  }
+  const readWorkerRules = async (boardPath) => readRulesLayers([
+    [workerRulesPath(boardPath), join(HERE, WORKER_RULES_FILE)],
+    [workerRulesLocalPath(boardPath), join(HERE, WORKER_RULES_LOCAL_FILE)],
+  ], { expand: expandCliPlaceholder })
 
   /**
    * 卡的范围声明 → 拼进派活正文的一段话（2026-11-04）。
@@ -4158,7 +4444,8 @@ export function apply(ctx, rawConfig = {}) {
           if (action === 'dispatch' && req.method === 'POST') {
             const body = await readBody(req)
             // 面板/CLI 都可以在 body 里带一次性权限档（不写回卡），见 dispatch 开头。
-            json(res, 200, await dispatch(String(body.cardId ?? ''), req, body.permission))
+            // --preset 同理：这一次派卡临时换个预设，也不写回卡。
+            json(res, 200, await dispatch(String(body.cardId ?? ''), req, body.permission, body.agentPreset))
             return
           }
           if (action === 'say' && req.method === 'POST') {
@@ -4410,7 +4697,8 @@ export function apply(ctx, rawConfig = {}) {
           }
           // dispatch 自己读 req.url 里的 ws（req.url 已含 query），这里原样透传。
           // body.permission 是这一次派卡的一次性权限档（CLI --permission），优先于卡上的。
-          const result = await dispatch(cardId, req, body.permission)
+          // body.agentPreset 同理（CLI --preset），也优先于卡上的 agentPreset。
+          const result = await dispatch(cardId, req, body.permission, body.agentPreset)
           json(res, result.ok ? 200 : 500, result)
         } catch (error) {
           json(res, 500, { ok: false, error: String(error?.message ?? error) })
@@ -4470,6 +4758,27 @@ export function apply(ctx, rawConfig = {}) {
           if (!(await localGate(req, res))) return
           const body = await readBody(req)
           const result = await reviewCard(body, req)
+          json(res, result.ok ? 200 : 400, result)
+        } catch (error) {
+          json(res, 500, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    }),
+  )
+
+  // 本地「弹成独立小窗」（t95 / c95）：面板上的「弹出」按钮走这条。
+  // 闸门跟 dispatch / say / abort / review 完全一样（localGate：只收本机 + 对的 token）。
+  // 为什么不走面板的 /butler/api：那条要过 fenced()，而这条只给本机面板用，
+  // 照抄同一段骨架比给 API 再加一个动作更省事，也不会让别处误调到。
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: '/butler/local/popout',
+      handler: async (req, res) => {
+        try {
+          if (!(await localGate(req, res))) return
+          const body = await readBody(req)
+          const result = popOutWindow(body, req)
           json(res, result.ok ? 200 : 400, result)
         } catch (error) {
           json(res, 500, { ok: false, error: String(error?.message ?? error) })

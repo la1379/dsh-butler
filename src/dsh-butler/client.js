@@ -206,9 +206,9 @@ const settleText = (card) => {
       } catch { return false }
     }
 
-    async function call(action, init) {
+    async function call(action, init, base = API) {
       const ws = currentWorkspacePath()
-      const url = apiUrl(API + action) + (ws ? '?ws=' + encodeURIComponent(ws) : '')
+      const url = apiUrl(base + action) + (ws ? '?ws=' + encodeURIComponent(ws) : '')
       const opts = { ...(init ?? {}) }
       const token = authToken()
       if (token) {
@@ -1003,20 +1003,33 @@ const settleText = (card) => {
       }
 
       // DOM 元素永远离不开自己那个窗口，想放到 DSH 窗口外面只能另开一个窗口。
-      const popOut = () => {
-        let origin = ''
-        try {
-          const transport = window.__DSH_TRANSPORT__
-          if (transport?.streamBaseUrl) origin = new URL(transport.streamBaseUrl).origin
-        } catch { /* ignore */ }
-        if (!origin && /^https?:/.test(location.origin)) origin = location.origin
-        // 弹出窗口没有 client 上下文（拿不到 ctx），工作区只能靠 URL 上的 ws 带过去。
+      //
+      // 不用 window.open：宿主主进程会把它拦下来交给系统浏览器，开出来是带标签栏的
+      // 普通网页。改成问后端要——服务端拿 Edge `--app` 起一个无边框小窗，尺寸和
+      // 独立 profile 都在那边定。前端只报「哪个工作区」和「屏幕有多高」。
+      const popOut = async () => {
         const ws = currentWorkspacePath()
-        window.open(
-          origin + '/butler/panel' + (ws ? '?ws=' + encodeURIComponent(ws) : ''),
-          'dsh-butler-panel',
-          'width=360,height=640,menubar=no,toolbar=no,location=no,status=no',
-        )
+        if (!ws) {
+          setToast('当前工作区不明，弹不出来')
+          return
+        }
+        const availH = Number(window?.screen?.availHeight) || 0
+        // 走的还是 call() 这一个请求出口（它自动带 ?ws= 和 token 头），只是把前缀
+        // 从 butler/api/ 换成 butler/local/——不然会打到 /butler/api/popout（404）。
+        try {
+          const payload = await call(
+            'popout',
+            {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ ws, availH }),
+            },
+            'butler/local/',
+          )
+          if (!payload?.ok) setToast(payload?.error || '没弹出来')
+        } catch (error) {
+          setToast(error?.message || '没弹出来')
+        }
       }
 
       // 拖标题栏搬家。用 pointer 事件 + setPointerCapture：
@@ -1239,6 +1252,11 @@ const settleText = (card) => {
             text: String(res.text ?? ''),
             segments: res.segments ?? {},
             permission: String(res.permission ?? ''),
+            // 预设：初值取卡上写的（后端 preview 回的就是 card.agentPreset，空串 = 没指定）。
+            // 下拉改成别的会随正文一起存回卡里——跟 prompt/scope 一样是「这张卡的规格」，
+            // 不是只对这一次生效的东西（一次性覆盖那条路留给 CLI 的 --preset）。
+            agentPreset: String(res.agentPreset ?? ''),
+            origAgentPreset: String(res.agentPreset ?? ''),
             fromCardPrompt: res.fromCardPrompt === true,
             bytes: Number(res.bytes ?? 0),
             // 草稿初值取卡上现在写的：卡上没有就空着，顺手把那句兜底正文标出来，
@@ -1272,10 +1290,16 @@ const settleText = (card) => {
           .split('\n')
           .map((line) => line.trim())
           .filter(Boolean)
+        // 预设改动也一起存回卡里：它是这张卡的规格（跟 prompt/scope 同级），不是一次性覆盖。
+        // 没改就不带这个字段——带上空的会让「卡上没有预设」跟「显式清成空」混成一样。
+        const presetText = String(preview.agentPreset ?? '').trim()
+        const presetPatch = presetText === String(preview.origAgentPreset ?? '').trim()
+          ? {}
+          : { agentPreset: presetText }
         setPreviewLoading(cardId)
         try {
           const saved = await patchCards(
-            (cards) => patchCard(cards, cardId, { prompt: promptText, scope: scopeList }),
+            (cards) => patchCard(cards, cardId, { prompt: promptText, scope: scopeList, ...presetPatch }),
             '正文和范围存好了',
           )
           if (!saved) return
@@ -1614,6 +1638,11 @@ const settleText = (card) => {
       const board = data?.board
       const sessions = data?.sessions ?? []
       const cards = board?.cards ?? []
+      // 派卡预设清单（agentPresets）：从 state 一起拿回来，不再单独打一条请求。
+      // 宿主没有这个服务时后端回空数组 + 一句 error，这里就只把下拉置灰、不报错——
+      // 「认不了预设」不是面板的故障，老宿主本来就该照常能用。
+      const presetList = Array.isArray(data?.agentPresets) ? data.agentPresets : []
+      const presetsError = String(data?.agentPresetsError ?? '')
       // 归档卡不进列也不进分母：state 照常返回它们（带 archivedAt），由前端决定藏不藏。
       // 这样「归档视图」只是前端一个筛选档位的事，接口不用动，别的调用方（CLI/小窗）也看得见全量。
       const liveCards = cards.filter((card) => !isArchived(card))
@@ -1726,8 +1755,13 @@ const settleText = (card) => {
         const scopeList = Array.isArray(card.scope)
           ? card.scope.map((item) => String(item ?? '')).filter((item) => item.trim())
           : []
+        // 卡上存着的 agent 预设（空 = 没指定，派卡时用宿主默认预设）。
+        // 跟 scope 一样是「这张卡的规格」，所以摊在展开区里给人看见——
+        // 面板上能看见卡的正文和范围，看不见预设的话，「这张卡上次为什么换了个预设」
+        // 就只能去翻 board.json。
+        const cardPreset = String(card.agentPreset ?? '')
         // 有东西可摊才给入口：三样都空的卡拉一颗「展开全文」出来，点开也只有一句「没有」。
-        const expandable = Boolean(fullNote.trim() || fullPrompt.trim() || scopeList.length)
+        const expandable = Boolean(fullNote.trim() || fullPrompt.trim() || scopeList.length || cardPreset.trim())
         return h('div', {
           key: card.id,
           style: cardShellStyle(theme, status, hoverCard === card.id, archived),
@@ -1948,9 +1982,16 @@ const settleText = (card) => {
                   h('div', { key: 'scopelist', style: expandScopeStyle(theme) },
                     scopeList.map((item, index) => h('div', { key: 'scope' + index }, item))))
               : null,
-            // 三样都空（理论上进不来：没东西就没有入口），留一句话说明为什么是空的。
-            !fullNote.trim() && !fullPrompt.trim() && scopeList.length === 0
-              ? h('div', { key: 'empty', style: expandHintStyle(theme) }, '这张卡没有备注、正文和范围')
+            // 派卡预设：卡上写了才有这一块。没写就整块不渲染——「没指定」
+            // 跟「指定了什么」是两回事，写一句「没指定」反而占地方。
+            cardPreset.trim()
+              ? h('div', { key: 'presetbox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+                  h('div', { style: expandLabelStyle(theme) }, '派卡预设'),
+                  h('div', { key: 'presettext', style: expandNoteStyle(theme) }, cardPreset))
+              : null,
+            // 全都空（理论上进不来：没东西就没有入口），留一句话说明为什么是空的。
+            !fullNote.trim() && !fullPrompt.trim() && scopeList.length === 0 && !cardPreset.trim()
+              ? h('div', { key: 'empty', style: expandHintStyle(theme) }, '这张卡没有备注、正文、范围和预设')
               : null,
           ),
           // 编辑条：状态按钮 + 删卡（二次确认）。平时不显示，省地方。
@@ -2075,6 +2116,55 @@ const settleText = (card) => {
                   onClick: cancelPreview,
                   style: plainBtnStyle(theme, theme.muted),
                 }, '取消'),
+              ),
+              // 预设：这次用哪个 agent 预设建会话。改它会随正文一起存回卡里
+              // （跟正文/范围同级：是这张卡的规格），所以下面写了「改完会存进卡里」。
+              // 宿主没有 agentPresets 服务时整块换成一句说明，下拉不出现——
+              // 给一个空的、点了没反应的下拉比明说「这个宿主认不了预设」更糟。
+              h('div', {
+                key: 'presetBox',
+                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+              },
+                h('div', {
+                  style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+                },
+                  h('span', { style: { fontSize: 12, fontFamily: MONO, color: theme.text } },
+                    '预设 '),
+                  presetsError
+                    ? h('span', { style: { fontSize: 12, fontFamily: SANS, color: theme.muted } },
+                        '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话')
+                    : h('select', {
+                        value: String(preview.agentPreset ?? ''),
+                        title: '这张卡派出去用哪个 agent 预设；不选就是宿主默认预设',
+                        style: {
+                          padding: '2px 6px', borderRadius: 3, fontSize: 12, fontFamily: MONO,
+                          background: theme.alt, color: theme.text,
+                          border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
+                        },
+                        onChange: (event) => setPreview({ ...preview, agentPreset: String(event.target.value ?? '') }),
+                      },
+                        h('option', { value: '', key: 'auto' }, '（不指定，用宿主默认）'),
+                        presetList.map((item) => h('option', {
+                          key: 'preset-' + item.id,
+                          value: item.id,
+                          // broken 的项不给选：选了建会话会被宿主拒，那不是「一个选项」。
+                          disabled: item.broken === true,
+                          title: item.broken === true
+                            ? '这个预设现在是坏的，选了也建不出会话'
+                            : (item.description || item.name || item.id),
+                        }, item.broken === true
+                          ? item.id + '（坏了）'
+                          : (item.name ? item.id + ' · ' + item.name : item.id))),
+                      ),
+                  // 卡上写的预设不在清单里（宿主删了/改了名）：如实说出来，别静默显示成默认。
+                  String(preview.agentPreset ?? '') && !presetsError
+                    && !presetList.some((item) => item.id === String(preview.agentPreset ?? ''))
+                    ? h('span', { style: { fontSize: 12, fontFamily: SANS, color: theme.blocked } },
+                        '卡上写的 ' + preview.agentPreset + ' 不在宿主的清单里，派出去会报错')
+                    : null,
+                ),
+                h('div', { style: previewHintStyle(theme) },
+                  '改完会存进卡里（跟正文、范围一起）'),
               ),
               // 卡正文：能改。卡上没有 prompt 时如实说「现在用的是兜底」，并摊出那句兜底原文。
               h('div', {
@@ -2693,12 +2783,28 @@ const settleText = (card) => {
       )
     }
 
+    // 弹出来的小窗是个 app，不是浏览器：右键菜单里的「后退 / 刷新 / 另存为 /
+    // 打印 / 检查」没有一个是这个面板该有的入口，整块拦掉。
+    // 拦的是弹出菜单本身，Ctrl+C / Ctrl+V / Ctrl+A 这些快捷键不受影响。
+    // 内嵌浮窗里只拦自己这块 DOM，不碰 DSH 主界面；独立窗口里整页都是它，
+    // 连空白处的右键也一起拦掉。
+    function sealContextMenu(host) {
+      const block = (event) => {
+        try { event.preventDefault() } catch { /* 合成事件上偶尔没有这个方法 */ }
+        try { event.stopPropagation() } catch { /* 同上 */ }
+        return false
+      }
+      host.addEventListener('contextmenu', block, true)
+      if (isStandalone()) document.addEventListener('contextmenu', block, true)
+    }
+
     function apply(ctx) {
       if (document.getElementById(MOUNT_ID)) return
       // 只存 ctx，工作区根交给 currentWorkspacePath() 每次现算（会话随时可能切走）。
       BTX = ctx
       const host = document.createElement('div')
       host.id = MOUNT_ID
+      sealContextMenu(host)
       document.body.appendChild(host)
       createRoot(host).render(h(Panel, { ctx }))
     }

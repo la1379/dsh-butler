@@ -644,12 +644,17 @@ function duplicateNumbers(list) {
   return out.sort((a, b) => a.number - b.number)
 }
 
-export function addCard(board, { title, prompt = '', note = '', status = 'todo' }) {
+export function addCard(board, { title, prompt = '', note = '', status = 'todo', agentPreset = '' }) {
   if (!title) throw new Error('卡要有标题')
   if (!STATUS.has(status)) throw new Error(STATUS_TEXT)
   const card = { id: nextId(board.cards ?? [], 'c'), title, status }
   if (prompt) card.prompt = prompt
   if (note) card.note = note
+  // 预设不在这里校验：合法清单在宿主手里（agentPresets.list()），CLI 只负责记下来，
+  // 真派卡时由插件对清单核一次。空值不写字段——没有这个键就是「用宿主默认预设」，
+  // 写个空串反而让人以为卡上指定了点什么。
+  const preset = String(agentPreset ?? '').trim()
+  if (preset) card.agentPreset = preset
   board.cards = [...(board.cards ?? []), card]
   return card
 }
@@ -1072,19 +1077,23 @@ export function newRelayId() {
 }
 
 /**
- * 源会话取哪：按 ①doing 卡 → ②review 卡 → ③board.butler.sessionId → ④空串 的顺序取。
+ * 源会话取哪：按 ①board.butler.sessionId → ②doing 卡 → ③review 卡 → ④空串 的顺序取。
+ * 交接档是管家写的，「源会话」就是管家自己——所以管家优先。
+ * 以前把 doing/review 排在最前，只要有人在干活，§1 的 source-session 就被顶成工人会话，
+ * 交接档记错了人；去重键也跟着算成工人的，同一管家连交两次反而拦不住。
+ * 板里没有管家（butler.sessionId 为空）时才退到 doing/review 兜底。
  * 绝不能返回 '未填' 这种常量：那个值会成为去重键 source-session:未填，
  * 让所有主线共用一把锁，交接一次之后永久被闸①挡住。
  * 注意 board 顶层没有 sessionId 字段，管家会话在 board.butler 里。
  */
 export function boardSourceSession(board) {
+  const butler = boardButler(board).sessionId
+  if (butler) return String(butler)
   const cards = board.cards ?? []
   const doing = cards.find((c) => c.status === 'doing' && c.sessionId)?.sessionId
   if (doing) return String(doing)
   const review = cards.find((c) => c.status === 'review' && c.sessionId)?.sessionId
   if (review) return String(review)
-  const butler = boardButler(board).sessionId
-  if (butler) return butler
   return ''
 }
 
@@ -1129,7 +1138,7 @@ export async function writeHandoff(board, options = {}) {
 
   // —— 源会话缺失：fail-closed。没有源会话就没法算去重键，写出去也会被自己挡。
   if (!sourceSession) {
-    console.log('取不到源会话（doing/review 卡和管家会话都没有 sessionId），拒绝接力')
+    console.log('取不到源会话（管家会话和 doing/review 卡都没有 sessionId），拒绝接力')
     await appendAudit({ event: 'handoff_failed', relayId, mainline, sourceSession: null, ok: false, reason: 'no_source_session' }, root)
     return { ok: false, path: null, reason: 'no_source_session', relayId }
   }
@@ -1470,8 +1479,9 @@ const USAGE = [
   '  node {{CLI}} butler [<会话id>]         认领/查看管家会话（无参=查看）',
   '         认领必须带 --caller root（只有人能认领，防工人会话盖掉管家身份）',
   '  node {{CLI}} mainline <一句话>           改主线',
-  '  node {{CLI}} add <标题> [--prompt X] [--note X] [--status doing]',
+  '  node {{CLI}} add <标题> [--prompt X] [--note X] [--status doing] [--preset <预设id>]',
   '                                                     加卡（默认 todo）',
+  '                                                     --preset 记下这张卡该用哪个 agent 预设建会话（不写就是宿主默认预设）',
   '  node {{CLI}} move <卡id> <status>        改卡状态（带会话的卡 move done 会被拒，只能 move review）',
   '  node {{CLI}} review <卡id> approve|reject [原因]  验收待验收的卡（approve → done；reject → 退回 todo + 记原因）',
   '  node {{CLI}} archive <卡id>              归档一张卡（只有 done 能归档；卡留在 board.json 里）',
@@ -1485,9 +1495,11 @@ const USAGE = [
   '  node {{CLI}} handoff [--title X] [--note X] --as <源会话id>  写交接档（管家发起）',
   '  node {{CLI}} log <一句话>               往 project.md 更新记录追加',
   '  node {{CLI}} token                     生成/打印本地派卡 token（写 .butler-token）',
-  '  node {{CLI}} dispatch <卡id> [--port N] [--ws 路径] [--permission 档]  派卡 → 建真实会话并下发任务',
+  '  node {{CLI}} dispatch <卡id> [--port N] [--ws 路径] [--permission 档] [--preset 预设id]  派卡 → 建真实会话并下发任务',
   '                                                      --permission 临时指定权限档（优先于卡上的 permission），',
   '                                                      合法值只有三个：read-only / workspace-write / danger-full-access',
+  '                                                      --preset 临时指定 agent 预设（优先于卡上的 agentPreset），',
+  '                                                      合法值由宿主定（dsh-butler 会拿宿主的清单校验），不写回卡',
   '  node {{CLI}} say <卡id> <文本> [--queue]   给派出去的会话补一句话（默认插话，--queue 排队）',
   '  node {{CLI}} say --session <会话id> <文本>   直接指定会话，不经卡',
   '  node {{CLI}} say <卡id> --file <文件>       长文本走文件（命令行传长中文会 GBK 炸）',
@@ -1615,12 +1627,23 @@ async function main() {
       return
     }
     case 'add': {
+      // --preset 只做「有没有给值」的检查，不查合法清单：清单在宿主那边，
+      // 由派卡时那一步核。这里核不了反而会把一个合法预设拦在门外。
+      const addPreset = flags.preset === undefined
+        ? ''
+        : (typeof flags.preset === 'string' ? flags.preset.trim() : '')
+      if (flags.preset !== undefined && !addPreset) {
+        console.error('--preset 要给值（某个预设 id，比如 standard / ptc / minimal）')
+        process.exitCode = 1
+        return
+      }
       const card = await mutateBoard(boardPath, (fresh) => ({
         result: addCard(fresh, {
           title: rest.join(' '),
           prompt: flags.prompt ?? '',
           note: flags.note ?? '',
           status: flags.status ?? 'todo',
+          agentPreset: addPreset,
         }),
       }))
       console.log('加了 ' + card.id + '：' + card.title)
@@ -1853,7 +1876,7 @@ async function main() {
       // 走 /butler/local/dispatch，不是 /butler/api/dispatch——后者有 fence，CLI 过不去。
       const cardId = rest[0]
       if (!cardId) {
-        console.error('用法: butler-cli.mjs dispatch <cardId> [--port <端口>] [--ws <工作区路径>] [--permission <权限档>]')
+        console.error('用法: butler-cli.mjs dispatch <cardId> [--port <端口>] [--ws <工作区路径>] [--permission <权限档>] [--preset <预设id>]')
         // 只设 exitCode 不调 process.exit：Windows 上 exit 撞 libuv 会崩（-1073740791）。
         process.exitCode = 2
         return
@@ -1877,6 +1900,19 @@ async function main() {
         }
         body.permission = raw
       }
+      // 临时的 agent 预设（CLI --preset）：跟 --permission 一个规矩，优先于卡上的、
+      // 不写回卡。合法清单在宿主手里，这里**只查有没有给值**——把清单一字不差抄进
+      // CLI 就等于「宿主加了预设，CLI 得跟着改一版」，而 CLI 那份还是逐字同步的副本。
+      // 值写错了由宿主在建会话之前拦下，报错里带可用清单。
+      if (flags.preset !== undefined) {
+        const rawPreset = typeof flags.preset === 'string' ? flags.preset.trim() : ''
+        if (!rawPreset) {
+          console.error('--preset 要给值（某个预设 id，比如 standard / ptc / minimal）')
+          process.exitCode = 1
+          return
+        }
+        body.agentPreset = rawPreset
+      }
       const r = await postLocal('dispatch', body, flags)
       if (r.ok) {
         // 把目标工作区一起打出来（2026-11 加）。理由：这张卡派到哪个工作区去干活，
@@ -1886,6 +1922,12 @@ async function main() {
         const target = r.data?.workspaceCwd || wsRoot
         console.log(`已派卡 ${cardId} → 会话 ${r.data.sessionId}`)
         console.log(`  工作区：${target}`)
+        // 预设回执：这次真用了哪个预设（空 = 没指定，宿主用它配置的默认预设）。
+        // 打出来是为了「派完当场能核对」——不显示的话，预设没生效只能靠翻会话才知道。
+        const presetBack = r.data?.agentPreset
+        if (presetBack) console.log(`  预设：${presetBack}`)
+        // 宿主没有 agentPresets 服务时插件不拦派卡，但要说一句，免得以为预设生效了。
+        if (r.data?.agentPresetNote) console.log(`  预设没生效：${r.data.agentPresetNote}`)
       } else {
         console.error('派卡失败：' + (r.error || r.data?.error || r.status))
         process.exitCode = 1

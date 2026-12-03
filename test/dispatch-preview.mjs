@@ -16,8 +16,10 @@
 //   7. 只认 POST：GET /butler/api/preview 落 404
 //   8. permission 跟 dispatch 同一套优先级（卡 > 派卡默认档）
 //
-// 全程只碰临时目录：板、工人守则都造在临时目录里，
-// 不读真实 board.json、不读真实 src/dsh-butler/工人守则.md、不写 ~/.dsh。
+// 全程只碰临时目录：板、工人守则两层都造在临时目录里，
+// 不读真实 board.json、不读真实 src/dsh-butler/工人守则*.md、不写 ~/.dsh。
+// （c97：守则分通用层 + 本仓库层，两层的板目录候选都要在这里占住，
+//   否则第二层会退到插件自带那份，断言就不再确定了。）
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -35,12 +37,15 @@ const fallbackBody = (card) =>
 const SEP = '\n\n---\n\n'
 const RULES_HEAD = '# 工人守则（预览桩）'
 const RULES_TEXT = RULES_HEAD + '\n\n> 派卡时随 prompt 一起下发，所有工人会话共用。\n\n## 只做卡上那件事\n\n做到就停。\n'
+const LOCAL_HEAD = '# 工人守则·本仓库层（预览桩）'
+const LOCAL_TEXT = LOCAL_HEAD + '\n\n只有这个仓库成立的规则。\n'
 
 const root = mkdtempSync(join(tmpdir(), 'butler-preview-'))
 const boardPath = join(root, 'board.json')
-// 守则放在板目录里：readWorkerRules 的第一顺位就是 boardDir(工人守则.md)，
-// 所以在临时目录放一份就能把「读真实源码那份」换成确定的字符串。
+// 守则放在板目录里：readWorkerRules 的板目录候选优先于插件自带，
+// 所以在临时目录各放一份就能把「读真实源码那两份」换成确定的字符串。
 writeFileSync(join(root, '工人守则.md'), RULES_TEXT, 'utf8')
+writeFileSync(join(root, '工人守则.local.md'), LOCAL_TEXT, 'utf8')
 
 const CARDS = [
   // 三段齐全的卡：正文 + 范围 + 守则都该出现在 text 里。
@@ -146,6 +151,16 @@ check('segments.card 就是卡上写的那句正文', seg.card === cardOf('c1').
 check('segments.scope 带上了卡上的路径',
   seg.scope.includes('- `src/dsh-butler/index.js`') && seg.scope.includes('- `test/dispatch-preview.mjs`'),
   JSON.stringify(String(seg.scope ?? '').slice(0, 120)))
+
+// c97：守则两层的拼接顺序。通用层在前、本仓库层在后，中间一个空行。
+// 顺序反了的话工人先读到「目录白名单」再读「只做卡上那件事」，规则就压不住跑偏。
+check('segments.rules 里两层都在',
+  String(seg.rules ?? '').includes(RULES_HEAD) && String(seg.rules ?? '').includes(LOCAL_HEAD),
+  JSON.stringify(String(seg.rules ?? '').slice(0, 160)))
+check('segments.rules 通用层在本仓库层前面（空行分隔）',
+  String(seg.rules ?? '').startsWith(RULES_HEAD)
+  && String(seg.rules ?? '').includes(RULES_TEXT.trim() + '\n\n' + LOCAL_TEXT.trim()),
+  JSON.stringify(String(seg.rules ?? '').slice(-160)))
 
 // ————————————————————————————————————————————————
 // 二、兜底正文

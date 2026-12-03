@@ -98,7 +98,8 @@ check('报错里给出三种给法', ['--ws', 'cd 到有 board.json 的目录', 
 // —— 5. 守则和开机词里不许再出现 node scripts/butler.mjs ——
 // 文档是工人照着抄的。抄一条在新工区不存在的路径，工人会卡在最后一步推不动卡，
 // 而且它大概率会把这条当成自己的错（2026-11-04 那张卡就是这么停住的）。
-const DOCS = ['src/dsh-butler/工人守则.md', 'src/dsh-butler/管家开机词.md'].map((rel) => join(ROOT, rel))
+// c97：守则分通用层 + 本仓库层，两份都是工人会照着抄的，约束一样。
+const DOCS = ['src/dsh-butler/工人守则.md', 'src/dsh-butler/工人守则.local.md', 'src/dsh-butler/管家开机词.md'].map((rel) => join(ROOT, rel))
 const offenders = []
 for (const file of DOCS) {
   if (!existsSync(file)) {
@@ -113,6 +114,9 @@ for (const file of DOCS) {
 check('守则/开机词不含 node scripts/butler.mjs', offenders.length === 0, offenders.join('；') || '无')
 check('守则改用 {{CLI}} 占位符（由 dispatch 换成真实路径）',
   readFileSync(join(ROOT, 'src/dsh-butler/工人守则.md'), 'utf8').includes('{{CLI}}'), '')
+check('本仓库层守则也用 {{CLI}} 占位符，不写死本机路径',
+  readFileSync(join(ROOT, 'src/dsh-butler/工人守则.local.md'), 'utf8').includes('{{CLI}}')
+  && !/node\s+[A-Za-z]:[\\/]/.test(readFileSync(join(ROOT, 'src/dsh-butler/工人守则.local.md'), 'utf8')), '')
 check('开机词用 <插件目录> 写，不写死本机路径',
   readFileSync(join(ROOT, 'src/dsh-butler/管家开机词.md'), 'utf8').includes('node <插件目录>/butler-cli.mjs')
   && !/node\s+[A-Za-z]:[\\/]/.test(readFileSync(join(ROOT, 'src/dsh-butler/管家开机词.md'), 'utf8')), '')

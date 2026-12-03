@@ -83,22 +83,28 @@ function section(md, no) {
 
 try {
   // ——————— 一、源会话解析（纯函数，直接喂板） ———————
+  // 管家优先：交接档是管家写的，源会话就是管家自己。有人在干活时不许被工人顶掉。
   check(
-    'doing 卡带 sessionId → 取它',
+    '有管家 + 有 doing/review 卡 → 取管家（工人不占这个字段）',
     boardSourceSession(boardOf({
       butlerSession: 's-butler',
+      cards: [{ id: 'c1', status: 'doing', title: '在途', sessionId: 's-doing' }, { id: 'c2', status: 'review', title: '待验收', sessionId: 's-review' }],
+    })) === 's-butler',
+  )
+  check(
+    '没有管家、有 doing 卡 → 退到 doing 兜底',
+    boardSourceSession(boardOf({
       cards: [{ id: 'c1', status: 'doing', title: '在途', sessionId: 's-doing' }, { id: 'c2', status: 'review', title: '待验收', sessionId: 's-review' }],
     })) === 's-doing',
   )
   check(
-    '没有 doing、有 review 卡 → 取 review 那张（修 bug①后的新行为）',
+    '没有管家、没有 doing、有 review 卡 → 取 review 那张',
     boardSourceSession(boardOf({
-      butlerSession: 's-butler',
       cards: [{ id: 'c2', status: 'review', title: '待验收', sessionId: 's-review' }],
     })) === 's-review',
   )
   check(
-    'doing/review 都没有 → 取 board.butler.sessionId',
+    '有管家、doing 卡没 sessionId → 仍取管家（不看卡的状态脸色）',
     boardSourceSession(boardOf({
       butlerSession: 's-butler',
       cards: [{ id: 'c3', status: 'todo', title: '还没开始' }],
@@ -120,6 +126,36 @@ try {
     cards: [{ id: 'c10', status: 'doing', title: '在途', sessionId: 's-old' }],
   }))
   check('同源会话再交一次 → 被拒', dedupRes.ok === false && dedupRes.reason === 'dedup_source_session', String(dedupRes.reason))
+
+  // 管家优先之后，去重键按管家会话算：
+  // ① 账本里记的是工人会话、管家换了一个 → 不该被拦（旧键对不上新键）。
+  reset()
+  seedAudit([{ ts: minutesAgo(40), event: 'handoff_written', mainline: 'M-管家键', reason: 'source-session:s-worker', ok: true }])
+  const butlerKeyPass = await writeHandoff(boardOf({
+    mainline: 'M-管家键',
+    butlerSession: 's-butler-new',
+    cards: [{ id: 'c16', status: 'doing', title: '在途', sessionId: 's-worker' }],
+  }))
+  check('去重闸按管家算：账本记工人、管家不同 → 放行', butlerKeyPass.ok === true && typeof butlerKeyPass.path === 'string', String(butlerKeyPass.reason))
+  check(
+    '放行那份档的 source-session 是管家',
+    typeof butlerKeyPass.path === 'string' && new RegExp('^source-session: s-butler-new$', 'm').test(readFileSync(butlerKeyPass.path, 'utf8')),
+    typeof butlerKeyPass.path === 'string' ? section(readFileSync(butlerKeyPass.path, 'utf8'), 1).replace(/\n/g, ' | ') : '',
+  )
+
+  // ② 账本里记的已是管家会话 → 同一管家再交一次必须被拦（以前键算成工人时拦不住）。
+  reset()
+  seedAudit([{ ts: minutesAgo(40), event: 'handoff_written', mainline: 'M-管家键2', reason: 'source-session:s-butler-same', ok: true }])
+  const butlerKeyBlock = await writeHandoff(boardOf({
+    mainline: 'M-管家键2',
+    butlerSession: 's-butler-same',
+    cards: [{ id: 'c17', status: 'doing', title: '在途', sessionId: 's-worker-2' }],
+  }))
+  check(
+    '去重闸按管家算：同一管家连交两次 → 被拒',
+    butlerKeyBlock.ok === false && butlerKeyBlock.reason === 'dedup_source_session',
+    String(butlerKeyBlock.reason),
+  )
 
   // bug① 回归：换源会话必须能写出第二份；老历史里的 source-session:未填 不能参与去重。
   reset()

@@ -81,6 +81,14 @@ check('client.js 里翻人话走 call(plain)', /call\('plain'/.test(clientSource
 check('client.js 全文件只有一处 fetch(', (clientSource.match(/fetch\(/g) ?? []).length === 1,
   'got=' + (clientSource.match(/fetch\(/g) ?? []).length)
 check('client.js 零 CSS 类（没有 className）', !/className/.test(clientSource))
+// 弹出来的小窗是个 app，不是浏览器：右键菜单里的后退/刷新/另存为/打印/检查
+// 一个都不该有。拦的是菜单，Ctrl+C/V/A 这些快捷键不走这条路，不受影响。
+check('client.js 里有右键菜单封口（sealContextMenu）',
+  /function sealContextMenu\(host\) \{/.test(clientSource)
+  && /host\.addEventListener\('contextmenu', block, true\)/.test(clientSource)
+  && /document\.addEventListener\('contextmenu', block, true\)/.test(clientSource))
+check('右键封口在挂载时就装上（apply 里调了）',
+  /sealContextMenu\(host\)\n\s*document\.body\.appendChild\(host\)/.test(clientSource))
 check('client.js 卡片行靠 borderLeft 认（3px solid）', /borderLeft: '3px solid '/.test(clientSource))
 check('client.js 归档卡靠虚线认（3px dashed）', /borderLeft: '3px dashed '/.test(clientSource))
 check('client.js 有六套配色（THEMES 六个 id：onyx + 四套深色 + 一套浅色）',
@@ -141,11 +149,16 @@ const react = {
 // ————————————————————————————————————————————————
 // 四、假 document / localStorage / location / fetch / prompt
 // ————————————————————————————————————————————————
-const noopEl = { addEventListener() {}, removeEventListener() {}, appendChild() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }) }
+// 记下挂到元素/文档上的监听器：右键封口那段要真调一次才验得出 preventDefault。
+const listeners = []
+const noopEl = {
+  addEventListener(type, fn, capture) { listeners.push({ target: 'host', type, fn, capture }) },
+  removeEventListener() {}, appendChild() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
+}
 globalThis.document = {
   baseURI: 'http://dsh.internal/',
   hidden: false,
-  addEventListener() {},
+  addEventListener(type, fn, capture) { listeners.push({ target: 'document', type, fn, capture }) },
   removeEventListener() {},
   getElementById: () => null,
   createElement: () => noopEl,
@@ -271,6 +284,24 @@ mod.apply(fakeCtx)
 check('client.js 的出口有 apply()', typeof mod.apply === 'function')
 check('apply() 后拿到 Panel 元素', panelEl !== null && panelEl.type !== null)
 const Panel = panelEl.type
+
+// —— 右键封口真调一次：捕获相位装上、默认动作被拦掉 ——
+const menuGuards = listeners.filter((l) => l.type === 'contextmenu')
+check('右键封口装了两处：挂载点 + 独立窗口整页',
+  menuGuards.length === 2 && menuGuards.some((l) => l.target === 'host') && menuGuards.some((l) => l.target === 'document'),
+  JSON.stringify(menuGuards.map((l) => l.target + ':' + l.type)))
+check('右键封口走捕获相位（子元素上的右键也拦得住）', menuGuards.every((l) => l.capture === true))
+check('右键封口真的拦掉了默认菜单', (() => {
+  let prevented = 0
+  let stopped = 0
+  for (const guard of menuGuards) {
+    const result = guard.fn({ preventDefault: () => { prevented += 1 }, stopPropagation: () => { stopped += 1 } })
+    if (result !== false) return false
+  }
+  return prevented === menuGuards.length && stopped === menuGuards.length
+})())
+// 没有 event 方法的怪事件也不能炸（合成事件上偶尔没有这两个方法）
+check('右键封口对残缺事件不抛错', menuGuards.every((guard) => guard.fn({}) === false))
 
 // ————————————————————————————————————————————————
 // 六、渲染工具

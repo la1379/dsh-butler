@@ -52,11 +52,12 @@ const missingLabel = [...statuses].filter((s) => !labels.has(s))
 check('STATUS_LABEL 覆盖 STATUS 的每个值', missingLabel.length === 0, missingLabel.join(',') || '无缺')
 
 // —— 4. 文档里提到的命令必须存在 ——
-// 只查「会让工人真去敲」的地方：开机词和工人守则。
+// 只查「会让工人真去敲」的地方：开机词和工人守则（c97 起守则分通用层 + 本仓库层，两份都查）。
 // project.md 是历史记录，里面提到已删除的命令（setphase）是正常的，不查它。
 const DOCS = [
   'src/dsh-butler/管家开机词.md',
   'src/dsh-butler/工人守则.md',
+  'src/dsh-butler/工人守则.local.md',
 ]
 
 const missingCmd = []
