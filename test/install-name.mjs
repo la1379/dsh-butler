@@ -118,6 +118,44 @@ check('index.js 每个相对 import 都被 files 覆盖', uncovered.length === 0
 check('files 包含 cordis.patch.yml（发布必须带 patch，否则装上不激活）', files.includes('cordis.patch.yml'), '')
 
 // ————————————————————————————————————————————————
+// 2b. 浏览器半边的注册 id 必须等于包名
+//
+// 官方 cordis-plugin-development/references/ui-plugin.md：「The browser artifact
+// registers a lazy factory whose id equals the package name」。宿主按包名建客户端
+// 模块行（/plugins/??<包名>/client.js），client.js 注册的 id 对不上就判
+// 「loaded without registering」→ 宿主半边照常、浏览器半边静默不挂载。
+//
+// 2026-12-06 的实锤：v0.1.0 把包名改成 dsh-butler-board，client.js 还写着
+// `id: 'dsh-butler'`。桌面端一重启就「Failed to load plugins / web boot: 1 entry
+// did not activate」，货架图标和面板全部消失。这一套之前只守了 patch/目录/包名
+// 三处，漏了第四处，所以补在这里。
+let clientText = ''
+try {
+  clientText = readText(join(PKG_DIR, 'client.js'))
+  check('src/dsh-butler/client.js 读得到', true, '')
+} catch (error) {
+  check('src/dsh-butler/client.js 读得到', false, String(error?.message ?? error))
+}
+// 剥掉整行与行尾注释再取 id：id 那行上面可能压着一大段来历注释。
+const clientCode = clientText
+  .split('\n')
+  .map((line) => line.replace(/\/\/.*$/, ''))
+  .join('\n')
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+const clientId = /__ModuleLoader__\.load\(\{\s*id:\s*'([^']+)'/.exec(clientCode)?.[1] ?? ''
+check('client.js 里抠得到 __ModuleLoader__.load 的 id', Boolean(clientId), clientId || '（没抠到）')
+check(
+  'client.js 的注册 id 等于 package.json 的 name',
+  Boolean(clientId) && Boolean(pkg) && clientId === pkg.name,
+  `client.js: ${clientId || '（空）'} / package.json: ${String(pkg?.name)}`,
+)
+check(
+  '反证：client.js 的 id 不能是旧的 dsh-butler（改了包名忘改这里就是它）',
+  clientId !== 'dsh-butler',
+  clientId === 'dsh-butler' ? '还是旧 id，浏览器半边挂不上' : '',
+)
+
+// ————————————————————————————————————————————————
 // 3. 升级说明还在：README 正文必须同时出现「删掉」和「node_modules/dsh-butler」
 let readme = ''
 try {

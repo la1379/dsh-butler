@@ -1761,6 +1761,109 @@ await paint()
 check('恢复原板：主线回到「把缺口补上」', text(tree).includes('把缺口补上'))
 
 // ————————————————————————————————————————————————
+// 二十点八、收起胶囊上那个数字：只数「在板上 + 有会话」的卡（2026-12-06）
+// ————————————————————————————————————————————————
+// 用户报的账：胶囊上显示「管家 62」，可面板里只列得到 25 张卡，怎么翻都对不上。
+// 原因就是那个数字按「所有带 session/sessionId 的卡」数，把早就归档的也算进去了
+// （仓库实测 136 张卡 / 62 张带会话 / 45 张已归档）。
+//
+// 现在口径 = 在板上（走 isArchived，认 archivedAt）+ 有会话认领，跟展开后
+// 「卡片 N 张」同一个分母；并且展开后卡片区标题旁边也把这个数写出来，用户能自查。
+// 这一节造的就是那个场景：2 张带会话的卡、其中 1 张已归档 → 数字必须是 1。
+const savedCardsOwned = board.cards.slice()
+const OWNED_CARDS = [
+  // 在板上 + 有会话：算一个
+  { id: 'x1', title: '在板上的会话卡', status: 'doing', sessionId: 'session-own01' },
+  // 已归档 + 有会话：不算（这张就是把 62 撑成虚数的那种卡）
+  { id: 'x2', title: '归档了的会话卡', status: 'done', archivedAt: '2026-10-01T00:00:00.000Z', sessionId: 'session-own02' },
+  // 在板上但没有会话：不算（账本卡，不归「有会话的卡」）
+  { id: 'x3', title: '在板上的账本卡', status: 'todo' },
+]
+board.cards = OWNED_CARDS
+
+// 胶囊只在「内嵌小窗 + 收起」时才有：独立窗口形态压根没有收起这个状态。
+// useState 的初始化只跑一次，所以切形态/切开合都得把 states 清掉，
+// 同时 clear effectsRun——不然轮询 effect 不再跑，data 一直是 null。
+async function bootCollapsed() {
+  globalThis.window.__BUTLER_STANDALONE__ = false
+  storage.set('dsh-butler:open', '0')
+  stateStub = null
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+}
+// 胶囊整颗：唯一带 title「打开管家」的那个 div。
+const capsule = () => nodes().find((n) => n.type === 'div' && n.props?.title === '打开管家')
+// 胶囊上那个数字（纯数字的 span）。0 的时候 client.js 直接不渲染它。
+const capsuleNumber = () => {
+  const node = capsule()
+  return node ? walk(node).find((n) => n.type === 'span' && /^\d+$/.test(text(n))) : undefined
+}
+
+await bootCollapsed()
+check('收起态：胶囊渲染出来了（内嵌小窗才有）', capsule() !== undefined, JSON.stringify(nodes().map(text).slice(0, 6)))
+check('收起态：胶囊数字 = 1（2 张带会话的卡里 1 张已归档，不算它）',
+  capsuleNumber() !== undefined && text(capsuleNumber()) === '1',
+  JSON.stringify({ capsule: text(capsule()), number: text(capsuleNumber()) }))
+// 回退修复后这条必红：旧口径会把 x2 也数进去 → 「◆管家2」。
+check('收起态：整颗胶囊是「◆ 管家 1」（旧口径会显示 2）',
+  text(capsule()) === '◆管家1', JSON.stringify(text(capsule())))
+
+// 全归档：一个都不该数，数字整块不渲染（ownedCount > 0 才画）。
+board.cards = OWNED_CARDS.map((card) => (card.archivedAt
+  ? card
+  : { ...card, archivedAt: '2026-10-02T00:00:00.000Z' }))
+await bootCollapsed()
+check('收起态：带会话的卡全归档了 → 胶囊上没有数字',
+  capsule() !== undefined && capsuleNumber() === undefined,
+  JSON.stringify({ capsule: text(capsule()), number: text(capsuleNumber()) }))
+check('收起态：全归档时胶囊只剩「◆ 管家」', text(capsule()) === '◆管家', JSON.stringify(text(capsule())))
+
+// 展开后：同一组数要在面板里看得见，而且跟「卡片 N 张」不同名。
+// 回到「2 张带会话的卡、其中 1 张已归档 + 1 张账本卡」这份板，展开态。
+board.cards = OWNED_CARDS
+globalThis.window.__BUTLER_STANDALONE__ = true
+storage.delete('dsh-butler:open')
+states.length = 0
+effectsRun.clear()
+await paint()
+const liveCountSpan = () => nodes().find((n) => n.type === 'span' && /^卡片 \d+ 张$/.test(text(n)))
+const ownedCountSpan = () => nodes().find((n) => n.type === 'span' && /^有会话的卡 \d+ 张$/.test(text(n)))
+check('展开态：卡片区标题还是「卡片 2 张」（板上总数，没有会话也算）',
+  liveCountSpan() !== undefined && text(liveCountSpan()) === '卡片 2 张', JSON.stringify(text(liveCountSpan())))
+check('展开态：卡片区标题旁边露出「有会话的卡 1 张」（跟胶囊同一个数）',
+  ownedCountSpan() !== undefined && text(ownedCountSpan()) === '有会话的卡 1 张',
+  JSON.stringify({ live: text(liveCountSpan()), owned: text(ownedCountSpan()) }))
+check('展开态：两个数不同名（一眼能看出不是同一个东西）',
+  ownedCountSpan() !== undefined && text(ownedCountSpan()) !== text(liveCountSpan()),
+  JSON.stringify([text(liveCountSpan()), text(ownedCountSpan())]))
+
+// 全归档时展开看：有会话的卡是 0，胶囊那边对应的就是「不显示数字」。
+board.cards = OWNED_CARDS.map((card) => (card.archivedAt
+  ? card
+  : { ...card, archivedAt: '2026-10-02T00:00:00.000Z' }))
+states.length = 0
+effectsRun.clear()
+await paint()
+check('展开态：全归档 → 「有会话的卡 0 张」照样写出来（不藏，好核对）',
+  ownedCountSpan() !== undefined && text(ownedCountSpan()) === '有会话的卡 0 张',
+  JSON.stringify(text(ownedCountSpan())))
+
+board.cards = savedCardsOwned
+stateStub = null
+storage.delete('dsh-butler:open')
+globalThis.window.__BUTLER_STANDALONE__ = true
+states.length = 0
+effectsRun.clear()
+await paint()
+check('恢复原板：胶囊不会再出现（独立窗口形态）', capsule() === undefined)
+check('恢复原板：卡片区标题回到「卡片 ' + LIVE.length + ' 张」',
+  liveCountSpan() !== undefined && text(liveCountSpan()) === '卡片 ' + LIVE.length + ' 张', JSON.stringify(text(liveCountSpan())))
+// 真实板上带会话的卡：c1（在做）、c2（待验收）两张活的；p3 归档不算。
+check('恢复原板：「有会话的卡」只数没归档的（2 张，p3 归档不算）',
+  ownedCountSpan() !== undefined && text(ownedCountSpan()) === '有会话的卡 2 张', JSON.stringify(text(ownedCountSpan())))
+
+// ————————————————————————————————————————————————
 // 二十一、收尾：真实 board.json 一个字节没动
 // ————————————————————————————————————————————————
 checkRealBoardUnchanged(REAL_BOARD, check)

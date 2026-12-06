@@ -1,5 +1,11 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-butler',
+  // 必须是**包名**（dsh-butler-board），不是 loader 里的 insert.id。
+  // 宿主按包名给客户端模块建行（/plugins/??dsh-butler-board/client.js），
+  // 注册的 id 对不上就判「loaded without registering」，整个插件在浏览器端静默不挂载
+  // ——宿主半边照常（接口、CLI 都好），只有侧边栏图标和面板消失。
+  // 2026-12-06 修的：v0.1.0 改了包名却没跟着改这里，桌面端一重启就
+  // 「Failed to load plugins / web boot: 1 entry did not activate」。
+  id: 'dsh-butler-board',
   factory: (require) => {
     var module = { exports: {} }
     var exports = module.exports
@@ -370,6 +376,14 @@ const settleText = (card) => {
     const canDelete = (card) => !card?.sessionId && String(card?.status ?? 'todo') === 'todo'
     // 归档标记：卡上带 archivedAt 就是归档了（缺失=在板上），跟 dispatchedAt 一个风格。
     const isArchived = (card) => Boolean(card?.archivedAt)
+
+    // 「在板上、且有会话认领」的卡有多少张（2026-12-06 修）。
+    // 收起胶囊上的数字和展开后卡片区那个数字都走这一处，别各写一份过滤器——
+    // 两处口径一漂移，用户就又会对不上（原来数了归档卡：显示 62，面板里只有 25 张）。
+    // 分母必须是 isArchived 认的那个标记，写 !card.archivedAt 会重新分叉。
+    const ownedCardCount = (list) => (list ?? [])
+      .filter((card) => !isArchived(card))
+      .filter((card) => card.session || card.sessionId).length
 
     // 能不能「给这个会话发消息 / 叫停」（t42）。
     // 只认「在做 + 真有会话」：没 sessionId 的台账卡没人在听；review/done 已经跑完了，
@@ -1613,8 +1627,11 @@ const settleText = (card) => {
           }
 
       if (!open && !standalone) {
-        // 数量 = 有卡片认领的会话数，不是工作区总数
-        const ownedCount = (data?.board?.cards ?? []).filter((card) => card.session || card.sessionId).length
+        // 数量 = **在板上**（没归档）、且有会话认领的卡，不是工作区总数，也不是所有带会话的卡。
+        // 2026-12-06 修：原来数的是「所有带 session/sessionId 的卡」，归档卡也算进去，
+        // 用户看到 62 去面板里翻只有 25 张——对不上。口径统一走 ownedCardCount（内部用 isArchived），
+        // 跟展开后「卡片 N 张」同一个分母，别自己写 !card.archivedAt（那会继续对不上）。
+        const ownedCount = ownedCardCount(data?.board?.cards)
         // 收起后固定回右下角原位置：展开是「你刚拖到哪」，收起是「它本来在哪」。
         return h('div', {
           ref: boxRef,
@@ -1654,6 +1671,10 @@ const settleText = (card) => {
       const visibleCards = sortCards(filterCards(cards, statusFilter))
       const shownArchived = visibleCards.filter((card) => isArchived(card))
       const shownLive = visibleCards.filter((card) => !isArchived(card))
+      // 跟收起胶囊上那个数字同一个口径（见 ownedCardCount）：在板上 + 有会话认领。
+      // 摆在卡片区标题旁边让人能自己核对——「卡片 N 张」是板上总数，
+      // 「有会话的卡 M 张」是其中派出去过的，两个数不同名不同义，别当成 bug。
+      const ownedCardTotal = ownedCardCount(cards)
       // 会话列表（t41）：原来只列「有卡认领的会话」，用户没法在这里开一个新会话
       //（新会话还没派活，一个卡都没有）。改成列这个工作区的**全部会话**：
       // 开张要能从列表里点到它，光靠「派过活的」那几条根本点不到。
@@ -2515,7 +2536,17 @@ const settleText = (card) => {
             )
           })()),
 
-          section('卡片 ' + liveCards.length + ' 张', [
+          section([
+            h('span', { key: '__livecount' }, '卡片 ' + liveCards.length + ' 张'),
+            // 收起时胶囊上那个数字，展开后在这里也能看见（2026-12-06）：
+            // 同一个口径、同一个数，用户能当场核对，不用猜胶囊上的 62 是怎么来的。
+            h('span', { key: '__sep', style: { color: theme.muted, fontWeight: 400, opacity: 0.5 } }, '·'),
+            h('span', {
+              key: '__ownedcount',
+              title: '板上这些卡里，有会话认领的（不含已归档）',
+              style: { color: theme.muted, fontWeight: 400, letterSpacing: 0.2 },
+            }, '有会话的卡 ' + ownedCardTotal + ' 张'),
+          ], [
             // 状态筛选（t39）：一排 chip，每颗带张数。点一颗只看那类，再点同一颗回全部。
             // 归档不再单独开一个「显示归档」开关：归档就是一种状态，跟别的状态并列。
             h('div', {
