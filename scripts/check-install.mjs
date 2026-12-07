@@ -32,7 +32,8 @@ const REPO_PKG_FILE = join(REPO, 'src', 'dsh-butler', 'package.json')
 const REPO_PATCH_FILE = join(REPO, 'src', 'dsh-butler', 'cordis.patch.yml')
 const REPO_PLUGIN_DIR = join(REPO, 'src', 'dsh-butler')
 
-// 本插件的两个已知包名/目录名：改名前 dsh-butler，改名后 dsh-butler-board。
+// 本插件的两个已知包名/目录名：dsh-butler（现状，2026-12-07 起）
+// 和 dsh-butler-board（2026-12-03~12-07 的过渡名，已废弃）。
 // 只认这两个，不写 /^dsh-butler/：别的插件叫 dsh-butler-xxx 不该被当成本插件。
 const PLUGIN_NAME_RE = /^dsh-butler(-board)?$/i
 

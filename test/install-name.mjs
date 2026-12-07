@@ -82,13 +82,10 @@ check(
   Boolean(patchName) && Boolean(pkg) && patchName === pkg.name,
   `patch: ${patchName || '（空）'} / package.json: ${String(pkg?.name)}`,
 )
-check('insert.name 是 dsh-butler-board', patchName === 'dsh-butler-board', patchName || '（空）')
-check('insert.id 仍是 dsh-butler（标签，故意与包名不同）', patchId === 'dsh-butler', patchId || '（空）')
-check(
-  'insert.id 与 insert.name 确实不同（不是为了省事抄成一样）',
-  Boolean(patchId) && Boolean(patchName) && patchId !== patchName,
-  `id: ${patchId || '（空）'} / name: ${patchName || '（空）'}`,
-)
+// 2026-12-07 包名统一回 dsh-butler 后，id 与 name 同值。仍然分别断言：
+// 它们语义不同（id 是补丁标签，name 是宿主解析模块用的包名），将来任一方变动都要显式改。
+check('insert.name 是 dsh-butler', patchName === 'dsh-butler', patchName || '（空）')
+check('insert.id 是 dsh-butler', patchId === 'dsh-butler', patchId || '（空）')
 
 // ————————————————————————————————————————————————
 // 2. 发出去能跑：files 白名单覆盖 index.js 直接 import 的本地模块
@@ -150,9 +147,9 @@ check(
   `client.js: ${clientId || '（空）'} / package.json: ${String(pkg?.name)}`,
 )
 check(
-  '反证：client.js 的 id 不能是旧的 dsh-butler（改了包名忘改这里就是它）',
-  clientId !== 'dsh-butler',
-  clientId === 'dsh-butler' ? '还是旧 id，浏览器半边挂不上' : '',
+  '反证：client.js 的 id 不能是已废弃的 dsh-butler-board（改回包名忘改这里就是它）',
+  clientId !== 'dsh-butler-board',
+  clientId === 'dsh-butler-board' ? '还是废弃的旧 id，浏览器半边挂不上' : '',
 )
 
 // ————————————————————————————————————————————————
@@ -213,24 +210,25 @@ const makeFakeProfile = (bundles, dirName) => {
 
 check('scripts/check-install.mjs 存在', existsSync(CHECK_SCRIPT), CHECK_SCRIPT)
 
-// 4a. 不一致：bundles 里写对了新包名，但 node_modules 里还留着老目录 dsh-butler
-//     —— 就是别人机器上装 v0.1.x 的真实形态。
-const badHome = makeFakeProfile([pkg?.name ?? 'dsh-butler-board'], 'dsh-butler')
+// 4a. 不一致：bundles 里写对了包名，但 node_modules 里还留着老目录 dsh-butler-board
+//     —— 2026-12-03~12-07 那段「包名叫 board、目录名不跟」的真实形态的反向构造。
+//     2026-12-07 包名统一回 dsh-butler 后，dsh-butler-board 成了「旧名」。
+const badHome = makeFakeProfile([pkg?.name], 'dsh-butler-board')
 try {
   const bad = runCheck(badHome, 'test')
   check('不一致场景：check-install 退出码是 1', bad.status === 1, '退出码 ' + String(bad.status) + (bad.stderr ? ' / ' + bad.stderr.trim().split('\n').slice(-3).join(' ') : ''))
   check('不一致场景：输出里有「不一致」', bad.stdout.includes('不一致'), bad.stdout.split('\n')[0] ?? '')
   check(
-    '不一致场景：给出了删旧目录的命令（Remove-Item … dsh-butler）',
-    /Remove-Item[^\n]*dsh-butler/.test(bad.stdout),
+    '不一致场景：给出了删旧目录的命令（Remove-Item … dsh-butler-board）',
+    /Remove-Item[^\n]*dsh-butler-board/.test(bad.stdout),
     bad.stdout.split('\n').find((line) => line.includes('Remove-Item')) ?? '（没打印命令）',
   )
 } finally {
   rmSync(badHome, { recursive: true, force: true })
 }
 
-// 4b. 一致：bundles 和 node_modules 都是新包名
-const goodHome = makeFakeProfile([pkg?.name ?? 'dsh-butler-board'], pkg?.name ?? 'dsh-butler-board')
+// 4b. 一致：bundles 和 node_modules 都是包名
+const goodHome = makeFakeProfile([pkg?.name], pkg?.name)
 try {
   const good = runCheck(goodHome, 'test')
   check('一致场景：check-install 退出码是 0', good.status === 0, '退出码 ' + String(good.status) + (good.stderr ? ' / ' + good.stderr.trim().split('\n').slice(-3).join(' ') : ''))

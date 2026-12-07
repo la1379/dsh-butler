@@ -56,10 +56,11 @@ if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
   finish()
 } else {
   check('package.json 能被 JSON.parse', true, '')
-  // 包名改过：2026-12-03 从 dsh-butler 改成 dsh-butler-board——npm 上的 dsh-butler
-  // 已被 fegnze/dsh-butler 0.10.4 占着，是两个完全不同的东西，不硬蹭。
+  // 包名历史：2026-12-03 曾改成 dsh-butler-board（当时为了避开 npm 上被占用的
+  // fegnze/dsh-butler 0.10.4），2026-12-07 统一回 dsh-butler —— 本插件从没发过 npm，
+  // 那次改名只换来「目录名与包名不一致」的坑（doctor 报高危、升级会崩），不划算。
   // 注意 cordis.patch.yml 里 insert 的 name 也是包名，两处必须逐字一致。
-  check('name 是 dsh-butler-board', pkg.name === 'dsh-butler-board', String(pkg.name))
+  check('name 是 dsh-butler', pkg.name === 'dsh-butler', String(pkg.name))
   check('version 是 x.y.z', /^\d+\.\d+\.\d+$/.test(String(pkg.version ?? '')), String(pkg.version))
   check('license 声明为 MIT', pkg.license === 'MIT', String(pkg.license))
 

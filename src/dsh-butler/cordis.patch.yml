@@ -1,4 +1,4 @@
-# dsh-butler-board bundle patch
+# dsh-butler bundle patch
 #
 # 下面 insert 里的 name 是**包名**（宿主按它去 profile 的 node_modules 里解析模块），
 # 必须和 package.json 的 name 逐字一致。id 只是个标签，可以跟包名不同。
@@ -16,5 +16,5 @@
 #     boardPath: '/path/to/your/project/board.json'
 - insert:
     - id: dsh-butler
-      name: dsh-butler-board
+      name: dsh-butler
       config: {}

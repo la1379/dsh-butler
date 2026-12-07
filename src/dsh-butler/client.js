@@ -1,11 +1,11 @@
 window.__ModuleLoader__.load({
-  // 必须是**包名**（dsh-butler-board），不是 loader 里的 insert.id。
-  // 宿主按包名给客户端模块建行（/plugins/??dsh-butler-board/client.js），
+  // 必须是**包名**（dsh-butler），不是 loader 里的 insert.id。
+  // 宿主按包名给客户端模块建行（/plugins/??dsh-butler/client.js），
   // 注册的 id 对不上就判「loaded without registering」，整个插件在浏览器端静默不挂载
   // ——宿主半边照常（接口、CLI 都好），只有侧边栏图标和面板消失。
-  // 2026-12-06 修的：v0.1.0 改了包名却没跟着改这里，桌面端一重启就
-  // 「Failed to load plugins / web boot: 1 entry did not activate」。
-  id: 'dsh-butler-board',
+  // 2026-12-06 修过一次（当时包名是 dsh-butler-board，改包名没跟着改这里就白屏）；
+  // 2026-12-07 包名统一回 dsh-butler，这里同步跟上。
+  id: 'dsh-butler',
   factory: (require) => {
     var module = { exports: {} }
     var exports = module.exports

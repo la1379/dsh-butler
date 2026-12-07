@@ -34,13 +34,20 @@ function Get-SyncItems {
 }
 
 foreach ($name in $Profile) {
-  # 这里硬编码的 dsh-butler 是**本地 profile 的目录名**，与 npm 包名 dsh-butler-board 不是一回事。
-  # 本地 file: 装法下 profile 目录名就是 dsh-butler（pnpm-lock.yaml / .modules.yaml /
-  # dsh.profile.bundles 全是这个键），所以不改。改这里要连 profile 的 package.json /
-  # pnpm-lock / .modules.yaml 一起改并重装，否则同步会拷到不存在的目录。
-  $dst = Join-Path $env:USERPROFILE ".dsh\profiles\$name\node_modules\dsh-butler"
+  # 2026-12-07 改：目录名不再硬编码，改成从 package.json 的 name 读。
+  #
+  # 教训：这行以前写死 dsh-butler，v0.1.0 改包名为 dsh-butler-board 后脚本还拷旧目录，
+  # 结果「脚本打印 [sync] 成功、profile 里跑的却是半新半旧」——因为 file: 安装不会给
+  # 已存在的旧目录改名，旧目录一直在。写死名字一定会再过期（同 §Get-SyncItems 那段
+  # 写死文件清单的教训），所以改成读包名。
+  #
+  # 前提：宿主按包名解析模块（cordis.patch.yml 的 insert.name 必须与 package.json 的
+  # name 逐字一致），所以 profile 下 node_modules/<包名> 就是正确目标。
+  $pkgName = (Get-Content (Join-Path $src 'package.json') -Raw | ConvertFrom-Json).name
+  if (-not $pkgName) { throw "读不到 package.json 的 name：$src\package.json" }
+  $dst = Join-Path $env:USERPROFILE ".dsh\profiles\$name\node_modules\$pkgName"
   if (-not (Test-Path $dst)) {
-    Write-Host "[skip] $name 没装 dsh-butler"
+    Write-Host "[skip] $name 没装 $pkgName"
     continue
   }
   $items = Get-SyncItems -Root $src
