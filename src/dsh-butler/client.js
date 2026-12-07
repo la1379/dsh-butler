@@ -377,13 +377,21 @@ const settleText = (card) => {
     // 归档标记：卡上带 archivedAt 就是归档了（缺失=在板上），跟 dispatchedAt 一个风格。
     const isArchived = (card) => Boolean(card?.archivedAt)
 
-    // 「在板上、且有会话认领」的卡有多少张（2026-12-06 修）。
-    // 收起胶囊上的数字和展开后卡片区那个数字都走这一处，别各写一份过滤器——
-    // 两处口径一漂移，用户就又会对不上（原来数了归档卡：显示 62，面板里只有 25 张）。
-    // 分母必须是 isArchived 认的那个标记，写 !card.archivedAt 会重新分叉。
-    const ownedCardCount = (list) => (list ?? [])
+    // 「几个工人正在跑」（2026-12-07 改，原口径是「有会话的卡」，用户说那个数没用）。
+    // 收起胶囊上那个数字和展开后卡片区标题旁边那个数字都走这一处。
+    //
+    // 口径 = 在板上（走 isArchived）**且在做**（status=doing）**且真有会话**。
+    // 三条缺一不可：
+    //   - 归档卡不算，它连看板都不在主列里；
+    //   - 待验收/已收不算，那活已经停了，会话还挂着但没人在跑；
+    //   - 没有 sessionId 的「在做」卡不算——这种卡（比如 c25）压根没派出去过，
+    //     永远停在 doing 也不会有人结算，把它数成工人就是骗人。
+    // 「正在跑」只到这个精度：宿主不给我「这一轮是不是在跑」的清单（见 index.js
+    // 的 livenessIndex，running 恒为空集），能确认的只有「派出去了且还没交活」。
+    const runningWorkerCount = (list) => (list ?? [])
       .filter((card) => !isArchived(card))
-      .filter((card) => card.session || card.sessionId).length
+      .filter((card) => String(card?.status ?? 'todo') === 'doing')
+      .filter((card) => String(card?.sessionId ?? '').trim()).length
 
     // 能不能「给这个会话发消息 / 叫停」（t42）。
     // 只认「在做 + 真有会话」：没 sessionId 的台账卡没人在听；review/done 已经跑完了，
@@ -1627,11 +1635,11 @@ const settleText = (card) => {
           }
 
       if (!open && !standalone) {
-        // 数量 = **在板上**（没归档）、且有会话认领的卡，不是工作区总数，也不是所有带会话的卡。
-        // 2026-12-06 修：原来数的是「所有带 session/sessionId 的卡」，归档卡也算进去，
-        // 用户看到 62 去面板里翻只有 25 张——对不上。口径统一走 ownedCardCount（内部用 isArchived），
-        // 跟展开后「卡片 N 张」同一个分母，别自己写 !card.archivedAt（那会继续对不上）。
-        const ownedCount = ownedCardCount(data?.board?.cards)
+        // 数量 = **几个工人正在跑**（2026-12-07 改，用户原话：「缩小后显示的数字有什么用吗，
+        // 你不如显示有几个工人正在跑」）。原口径是「有会话的卡」，那个数回答不了
+        // 「现在有没有人在干活」——一张待验收的卡也带着会话，会话还挂着但人早停了。
+        // 口径统一走 runningWorkerCount（在板上 + 在做 + 真有会话），展开后标题旁边那个数同源。
+        const runningCount = runningWorkerCount(data?.board?.cards)
         // 收起后固定回右下角原位置：展开是「你刚拖到哪」，收起是「它本来在哪」。
         return h('div', {
           ref: boxRef,
@@ -1642,13 +1650,16 @@ const settleText = (card) => {
             display: 'flex', alignItems: 'center', gap: 6,
           },
           onClick: toggle,
-          title: '打开管家',
+          title: runningCount > 0
+            ? '有 ' + runningCount + ' 个工人在跑。点开看板'
+            : '现在没有工人在跑。点开看板',
         },
           h('span', { style: { color: theme.accent } }, '◆'),
           '管家',
-          ownedCount > 0
-            ? h('span', { style: { color: theme.muted } }, ownedCount)
-            : null,
+          // 0 也写出来，写「空闲」而不是留白：留白读不出是「没人跑」还是「面板没数据」。
+          runningCount > 0
+            ? h('span', { style: { color: theme.accent } }, '在跑 ' + runningCount)
+            : h('span', { style: { color: theme.muted } }, '空闲'),
         )
       }
 
@@ -1671,10 +1682,10 @@ const settleText = (card) => {
       const visibleCards = sortCards(filterCards(cards, statusFilter))
       const shownArchived = visibleCards.filter((card) => isArchived(card))
       const shownLive = visibleCards.filter((card) => !isArchived(card))
-      // 跟收起胶囊上那个数字同一个口径（见 ownedCardCount）：在板上 + 有会话认领。
+      // 跟收起胶囊上那个数字同一个口径（见 runningWorkerCount）：在板上 + 在做 + 有会话。
       // 摆在卡片区标题旁边让人能自己核对——「卡片 N 张」是板上总数，
-      // 「有会话的卡 M 张」是其中派出去过的，两个数不同名不同义，别当成 bug。
-      const ownedCardTotal = ownedCardCount(cards)
+      // 「在跑 M 个」是其中真派出去了还没交活的，两个数不同名不同义，别当成 bug。
+      const runningTotal = runningWorkerCount(cards)
       // 会话列表（t41）：原来只列「有卡认领的会话」，用户没法在这里开一个新会话
       //（新会话还没派活，一个卡都没有）。改成列这个工作区的**全部会话**：
       // 开张要能从列表里点到它，光靠「派过活的」那几条根本点不到。
@@ -2538,14 +2549,17 @@ const settleText = (card) => {
 
           section([
             h('span', { key: '__livecount' }, '卡片 ' + liveCards.length + ' 张'),
-            // 收起时胶囊上那个数字，展开后在这里也能看见（2026-12-06）：
-            // 同一个口径、同一个数，用户能当场核对，不用猜胶囊上的 62 是怎么来的。
+            // 收起时胶囊上那个「在跑 N」，展开后在这里也能看见（2026-12-07 改）：
+            // 同一个口径、同一个数，用户能当场核对，不用猜胶囊上的数是怎么来的。
             h('span', { key: '__sep', style: { color: theme.muted, fontWeight: 400, opacity: 0.5 } }, '·'),
             h('span', {
-              key: '__ownedcount',
-              title: '板上这些卡里，有会话认领的（不含已归档）',
-              style: { color: theme.muted, fontWeight: 400, letterSpacing: 0.2 },
-            }, '有会话的卡 ' + ownedCardTotal + ' 张'),
+              key: '__runningcount',
+              title: '板上这些卡里，在做且真有会话的（不含已归档）',
+              style: {
+                color: runningTotal > 0 ? theme.accent : theme.muted,
+                fontWeight: 400, letterSpacing: 0.2,
+              },
+            }, runningTotal > 0 ? '在跑 ' + runningTotal + ' 个' : '空闲'),
           ], [
             // 状态筛选（t39）：一排 chip，每颗带张数。点一颗只看那类，再点同一颗回全部。
             // 归档不再单独开一个「显示归档」开关：归档就是一种状态，跟别的状态并列。
