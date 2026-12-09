@@ -69,6 +69,35 @@ const SETTLE_KIND_STATUS = {
   blocked: 'blocked',
 }
 
+// —— 定时巡卡（2026-12-07）——
+// 开机词第 9 条写着「派完卡 20 分钟看第一次、之后每半小时扫一眼」，但那只是一句话：
+// 这一轮聊完模型就不存在了，等下一句用户消息进来才醒，所以纯对话里没人执行得下去。
+// 现在落到插件执行层：结算轮顺带确认管家会话名下有没有巡卡提醒，没有就建一条。
+//
+// 每半小时跟开机词对齐；设 0 = 整机关掉（调试或不想被打断时用）。
+const PATROL_INTERVAL_MS = 30 * 60 * 1000
+// 认领只认这个前缀：删的时候只删自己建的，用户自己建的提醒绝不连带删。
+const PATROL_TITLE_PREFIX = '巡卡 · '
+// 宿主的 every/after selector 有下限 60 秒，低于会被拒。这里先夹一道，
+// 免得把 patrolIntervalMs 配成 30 秒的人得到「建提醒失败」而不是「按 60 秒跑」。
+const PATROL_MIN_SELECTOR_SECONDS = 60
+
+/**
+ * 宿主的 HTTP 端口。每次重启都变，只能从 $DSH_WEB_URL 读，不能写死。
+ * 读不到（没设 / 不是合法 URL）返回空串，由调用方在文案里说清要手动传 --port。
+ */
+const dshWebPort = () => {
+  const raw = String(process.env.DSH_WEB_URL ?? '').trim()
+  if (!raw) return ''
+  try {
+    const url = new URL(raw)
+    if (url.port) return url.port
+    return url.protocol === 'https:' ? '443' : '80'
+  } catch {
+    return ''
+  }
+}
+
 // 执行历史（t15）：一张卡可能被派不止一次（修完一轮再派一轮），可 card.sessionId
 // 只留最后一次，前面几轮是哪个会话、跑出什么结果全看不见。card.executions 补这条账。
 //
@@ -1199,11 +1228,73 @@ async function readJson(path) {
   return JSON.parse(text)
 }
 
-async function writeJsonAtomic(path, value) {
+// —— 原子写的 rename 重试（c102）——
+// withFileLock 管得住两个**写者**排队，管不住**读句柄**：杀软扫描 / OneDrive 同步 /
+// 编辑器 / 索引服务在那一瞬间开着 board.json，Windows 上 rename 直接返回 EPERM
+// （实测连抛三次）。会话其实已经跑完了，整次写入却失败，卡状态停在旧值上。
+// 所以只给 rename 这一句加重试；mkdir（recursive 幂等）和 writeFile（新建 tmp）不用。
+//
+// 只重试这三种：都是「别人占着句柄，过一会儿就好」。写死成白名单，
+// 不做「除了这些以外都重试」——那会把磁盘满、跨卷这种真问题多掩盖五遍然后照样失败。
+// 特别地 EEXIST 不在里面：写 board.json 时 tmp 名字撞了是 bug，不是竞争。
+const RENAME_RETRYABLE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+// 重试前的等待（毫秒）：总共 5 段 = 最多 6 次尝试，累计 620ms。
+// 太短没意义（对方句柄还没放），太长会把面板写盘拖成秒级。
+export const RENAME_RETRY_DELAYS = Object.freeze([20, 40, 80, 160, 320])
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// rename 抽成模块级引用，只为让测试塞一个「前 N 次必抛 EPERM」的假实现。
+// 生产路径上它就是 node:fs/promises 的 rename，别的调用方不受影响。
+let renameImpl = rename
+let lastRenameAttemptState = null
+let lastRenameFailureState = null
+
+/** 测试专用：传 null 恢复真的 rename。生产代码不该调。 */
+export function setRenameImplForTest(impl) {
+  renameImpl = impl ?? rename
+}
+
+/** 最近一次原子写的重试情况（成功也记）：{attempts, retries, code, from, to} 或 null。 */
+export function lastRenameAttempt() {
+  return lastRenameAttemptState
+}
+
+/** 最近一次**耗尽重试**的现场：{attempts, retries, code, from, to}；成功后清成 null。 */
+export function lastRenameFailure() {
+  return lastRenameFailureState
+}
+
+// 导出只是为了测试能直接打它；签名仍是 (path, value)，12 处调用点不用改。
+export async function writeJsonAtomic(path, value) {
   await mkdir(dirname(path), { recursive: true })
   const tmp = path + '.tmp-' + process.pid
   await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8')
-  await rename(tmp, path)
+  const record = { attempts: 0, retries: 0, code: null, from: tmp, to: path }
+  for (let attempts = 1; ; attempts += 1) {
+    try {
+      await renameImpl(tmp, path)
+      record.attempts = attempts
+      record.retries = attempts - 1
+      record.code = null
+      lastRenameAttemptState = record
+      // 成功就把上一次的失败现场清掉：accessor 报的是「当前是否有现场」。
+      lastRenameFailureState = null
+      return
+    } catch (error) {
+      const code = error?.code ?? ''
+      record.attempts = attempts
+      record.retries = attempts - 1
+      record.code = code
+      lastRenameAttemptState = record
+      // 不可恢复的码 / 延迟用完 —— 抛给调用方，且**不删 tmp**：留给人看现场。
+      if (!RENAME_RETRYABLE_CODES.has(code) || record.retries >= RENAME_RETRY_DELAYS.length) {
+        lastRenameFailureState = { ...record }
+        throw error
+      }
+      await sleep(RENAME_RETRY_DELAYS[record.retries])
+    }
+  }
 }
 
 /**
@@ -1288,6 +1379,75 @@ export function isAbsolutePath(p) {
 export function blankBoard() {
   return { project: '', mainline: '', cards: [], proposals: [] }
 }
+
+// 卡片状态的合法全集。别拿 SETTLE_KIND_STATUS 的值域当状态表——那张表是
+// 「结算原因 → 状态」的映射，值域碰巧相同，但语义是另一回事，改一处不会带动另一处。
+export const CARD_STATUSES = Object.freeze(['todo', 'doing', 'review', 'done', 'blocked'])
+const CARD_STATUS_SET = new Set(CARD_STATUSES)
+
+/**
+ * 把读进来的 board.json 洗成一个能用的板（c103）。分三层，粒度从粗到细：
+ *
+ *   1. 顶层不是对象（数组 / null / 字符串）→ 空板 + 一条 console.error
+ *   2. cards 不是数组（字符串 / 数字 / 没有这个键）→ 空板 + 一条 console.error
+ *   3. 单张卡不合格 → **只扔这一张**，其余照常返回；status 认不出就落回 'todo'
+ *
+ * 为什么要这一层：以前 readJson 一抛，20 多个接口一起报「读不到 board.json」，
+ * 手改时少一个大括号整块看板就空了。而 board.json 本来就是要手改的（AGENTS.md
+ * 「单一真相，手改先备份」），所以坏一个字该降级，不该让整个工作区瘫掉。
+ *
+ * 为什么 status 认不出要落回 todo 而不是扔卡：未来版本写进来的新状态（比如 'archived'），
+ * 老版本宁可把它当待办（看得见、能重派），也不该让它整张消失。
+ *
+ * 为什么坏卡也要喊一声：容错是给手改兜底的，不是替人把错藏起来。看不见的降级
+ * 会让用户以为「卡被程序吃掉了」。日志里一定带上是第几张卡、哪一处不合格。
+ *
+ * 纯函数：不改 raw，不碰磁盘，只回一个 { board, corrupt, reason }。readBoardOrBlank
+ * 拿它的 corrupt 决定 missing 怎么给，写路径拿 reason 拼「这次为什么不改盘」。
+ */
+export function normalizeBoard(raw) {
+  const blank = (why) => {
+    console.error('[butler] board.json ' + why + '，按空板继续（原文件没动，改坏了先修好它）')
+    return { board: blankBoard(), corrupt: true, reason: why }
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    const actual = Array.isArray(raw) ? '数组' : raw === null ? 'null' : typeof raw
+    return blank('顶层不是一个对象（实际是' + actual + '）')
+  }
+  if (!Array.isArray(raw.cards)) {
+    const actual = raw.cards === undefined ? '没有这个键' : typeof raw.cards
+    return blank('cards 不是数组（' + actual + '）')
+  }
+  const cards = []
+  raw.cards.forEach((card, index) => {
+    const at = '第 ' + (index + 1) + ' 张卡'
+    if (card === null || typeof card !== 'object' || Array.isArray(card)) {
+      console.error('[butler] board.json ' + at + '不是一个对象，已跳过（其余卡照常读出）')
+      return
+    }
+    const id = typeof card.id === 'string' ? card.id.trim() : ''
+    if (!id) {
+      console.error('[butler] board.json ' + at + '的 id 不是非空字符串，已跳过（其余卡照常读出）')
+      return
+    }
+    const status = typeof card.status === 'string' && CARD_STATUS_SET.has(card.status) ? card.status : 'todo'
+    // 状态本来就是对的就原样放回同一个对象（合法板要逐字不变），
+    // 只有补/改过状态时才拷贝一张，绝不原地改调用方手里那份。
+    cards.push(status === card.status ? card : { ...card, status })
+  })
+  return { board: { ...raw, cards }, corrupt: false, reason: '' }
+}
+
+/**
+ * 板读出来是降级空板（corrupt）时给用户的统一说法。
+ *
+ * 为什么写路径一律挡住、而不是照空白板写回去：降级出来的空板写下去，就是把用户
+ * 手改坏的那个文件覆盖成「一张卡都没有」——那才是真丢卡。容错的边界是
+ * 「只降级、只记日志、不写盘」，写盘必须等人把文件修好。
+ */
+const corruptBoardError = (boardPath) => 'board.json 内容坏了（不是合法 JSON 或结构不对），'
+  + '这次没读卡、也没写盘。先把 ' + boardPath + ' 修好（或从 board.json.bak-… 恢复）再试；'
+  + '不会自动覆盖它。'
 
 /** 目录存在且真的是目录；路径指向文件、没权限、不存在一律 false。 */
 function isDirectory(p) {
@@ -1399,16 +1559,34 @@ export function resolveBoardForReq(req, opts = {}) {
 
 /**
  * 读侧取板：没有 board.json 就返回空白板（missing=true），不抛、不建文件。
- * 其它读错（JSON 坏了、没权限）照旧抛出去——坏板不能伪装成空板，
- * 不然用户会以为卡丢了。
+ *
+ * 内容坏掉（不是合法 JSON / 顶层不是对象 / cards 不是数组）时不再往上抛，
+ * 改成空板 + corrupt=true：板上确实有这个文件，所以 missing 必须是 false——
+ * 上层靠 missing 区分「你没有板」和「你的板坏了」，文案完全不同。
+ *
+ * 除这两种以外的读错（EACCES、EISDIR、磁盘没响应）照旧抛出去：那不是内容问题，
+ * 遮成空板只会让人以为卡丢了。
  */
-async function readBoardOrBlank(boardPath) {
+export async function readBoardOrBlank(boardPath) {
+  let raw
   try {
-    return { board: await readJson(boardPath), missing: false }
+    raw = await readJson(boardPath)
   } catch (error) {
-    if (error?.code === 'ENOENT') return { board: blankBoard(), missing: true }
+    if (error?.code === 'ENOENT') return { board: blankBoard(), missing: true, corrupt: false }
+    // JSON.parse 的 SyntaxError 没有 code，readFile 的错误都有。用这个区分
+    // 「内容坏了」和「文件读不出来」，别拿 message 文本去猜。
+    if (error instanceof SyntaxError || error?.name === 'SyntaxError') {
+      console.error(
+        '[butler] ' + boardPath + ' 不是合法 JSON，按空板继续（原文件没动，改坏了先修好它）：'
+          + String(error?.message ?? error),
+      )
+      return { board: blankBoard(), missing: false, corrupt: true }
+    }
     throw error
   }
+  const { board, corrupt, reason } = normalizeBoard(raw)
+  if (corrupt) console.error('[butler] ' + boardPath + ' 结构不对：' + reason)
+  return { board, missing: false, corrupt }
 }
 
 /**
@@ -1645,6 +1823,8 @@ export function apply(ctx, rawConfig = {}) {
     // 间隔给 0 = 关掉自动结算；staleMs 放宽，跑长任务的机器可以设大一点。
     settleIntervalMs: SETTLE_INTERVAL_MS,
     settleStaleMs: SETTLE_STALE_MS,
+    // 巡卡间隔：0 = 不建巡卡提醒。默认半小时，跟开机词第 9 条对齐。
+    patrolIntervalMs: PATROL_INTERVAL_MS,
     // 自动批准「工人为了跑测试而提权」的审批请求。
     // 默认关：这是替人做决定，必须用户显式打开。打开后也只批一条很窄的路径
     // （reason 里同时出现 escalate sandbox 和 test），其余一律交回人类。
@@ -1786,6 +1966,40 @@ export function apply(ctx, rawConfig = {}) {
     try {
       if (typeof ctx.get === 'function') {
         const viaGet = ctx.get('agentPresets')
+        if (viaGet) return viaGet
+      }
+    } catch { /* 同上 */ }
+    return null
+  }
+
+  // 软注入的 schedule 服务，只给「巡卡提醒」用（2026-12-07）。
+  //
+  // 为什么不写进 export const inject：那是硬依赖，老宿主没有 schedule 时
+  // 整个插件起不来，而看板/面板/派卡一条都不需要它。拿不到就只是巡卡不建，
+  // 其余功能照常——跟 sessionController / agentPresets 一个取舍。
+  let scheduleCtl = null
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['schedule'], (c) => {
+        scheduleCtl = c.schedule
+        return () => { scheduleCtl = null }
+      })
+    }
+  } catch { /* 老版本没有 ctx.inject 就一直是 null */ }
+
+  /**
+   * 取 schedule 服务。三条路依次试，全部包 try/catch——
+   * ctx.schedule 在服务未就绪时会直接抛，不能让结算路由 500。
+   */
+  const getSchedule = () => {
+    if (scheduleCtl) return scheduleCtl
+    try {
+      const direct = ctx.schedule
+      if (direct) return direct
+    } catch { /* 未注入或未就绪 */ }
+    try {
+      if (typeof ctx.get === 'function') {
+        const viaGet = ctx.get('schedule')
         if (viaGet) return viaGet
       }
     } catch { /* 同上 */ }
@@ -2040,9 +2254,10 @@ export function apply(ctx, rawConfig = {}) {
   const processRelayAuto = async (board, boardPath) => {
     if (!board?.relayPending || typeof board.relayPending !== 'object') return null
     return withFileLock(boardPath, {}, async () => {
-      const { board: fresh, missing } = await readBoardOrBlank(boardPath)
+      const { board: fresh, missing, corrupt } = await readBoardOrBlank(boardPath)
       // 无板 / 期间被别人清掉了 relayPending：这轮没得打标，照原样返回。
-      if (missing || !fresh?.relayPending || typeof fresh.relayPending !== 'object') return null
+      // 板内容坏了更不能往下走：待办那栏的空白板会被写回盘，冲掉用户手改的东西。
+      if (missing || corrupt || !fresh?.relayPending || typeof fresh.relayPending !== 'object') return null
       const pending = fresh.relayPending
       const source = String(pending.sourceSession ?? '')
       const next = String(pending.nextSession ?? '')
@@ -2115,6 +2330,9 @@ export function apply(ctx, rawConfig = {}) {
     // 没有 board.json = 这个工作区还没开张：回空白板（不落盘、不建文件），
     // 面板照样能显示工作区名和会话列表，只是没有卡。
     result.missing = missing
+    // 板内容坏了（降级成空板）时单独给一个标记：面板据此说「board.json 坏了」
+    // 而不是「你还没有板」。missing 和 corrupt 互斥，一个文件不会同时是这两种。
+    result.corrupt = loaded.corrupt === true
     result.relayAuto = missing ? null : await processRelayAuto(board, boardPath)
     result.board = board
     // 归档表每次 state 现读：用户在 DSH 里归档完，面板下一轮轮询就该跟上。
@@ -2426,7 +2644,11 @@ export function apply(ctx, rawConfig = {}) {
     // t-lock：读-合并-写回整段在锁里，且**锁内重新读**。锁外先读再传进来等于没加锁：
     // 读完到写回之间别的进程改的卡会被这份旧快照整段覆盖掉。
     return withFileLock(boardPath, {}, async () => {
-      const { board } = await readBoardOrBlank(boardPath)
+      const { board, corrupt } = await readBoardOrBlank(boardPath)
+      // 板坏了就一个字都别写：这时候的 board 是空白板，写回等于把用户的卡全清掉。
+      if (corrupt) {
+        return { board, rejected: [], renumbered: [], corrupt: true, error: corruptBoardError(boardPath) }
+      }
       const next = { ...board }
       let rejected = []
       // 被换过号的新卡（撞号/没号）。这不是错误，但要让人看见，
@@ -2543,8 +2765,11 @@ export function apply(ctx, rawConfig = {}) {
     return withFileLock(boardPath, {}, async () => {
       // 无板 = 这个工作区一张卡都没有，没东西可派。不自动建板（派卡不是建板的理由），
       // 直接把话说明白，让用户先在面板上建一张卡。
-      const { board, missing } = await readBoardOrBlank(boardPath)
+      const { board, missing, corrupt } = await readBoardOrBlank(boardPath)
       if (missing) return { ok: false, error: '这个工作区还没有板（没有 board.json），先在面板上建一张卡' }
+      // 板坏了：按空白板往下走会「没有这张卡」，然后提议转卡那段还可能写盘。
+      // 所以在这里就停，把真实原因说清楚。
+      if (corrupt) return { ok: false, error: corruptBoardError(boardPath) }
       const cards = Array.isArray(board.cards) ? board.cards : []
       let card = cards.find((item) => item.id === cardId)
 
@@ -3035,6 +3260,9 @@ export function apply(ctx, rawConfig = {}) {
       }
       // 无板 = 一张卡都没有，下面「没有这张卡」自然兜住，不用单独分支。
       const board = loaded.board
+      // 板坏了：下面找不到卡会报「没有这张卡」，那句会让人以为是自己记错了卡号。
+      const corrupt = loaded.corrupt === true
+      if (corrupt) return { ok: false, error: corruptBoardError(boardPath) }
       const cards = Array.isArray(board.cards) ? board.cards : []
       const card = cards.find((item) => item.id === cardId)
       if (!card) return { ok: false, error: '没有这张卡：' + cardId }
@@ -3085,6 +3313,8 @@ export function apply(ctx, rawConfig = {}) {
         return { ok: false, error: '读不到 board.json：' + (error?.message ?? error) }
       }
       const board = loaded.board
+      // 板坏了：下面「没有这张卡」会误导（让人以为卡号记错了）。
+      if (loaded.corrupt === true) return { ok: false, error: corruptBoardError(boardPath) }
       const cards = Array.isArray(board.cards) ? board.cards : []
       const card = cards.find((item) => item.id === cardId)
       if (!card) return { ok: false, error: '没有这张卡：' + cardId }
@@ -3166,6 +3396,9 @@ export function apply(ctx, rawConfig = {}) {
       }
       // 无板工作区不结算，也不建板：没板就是没卡。
       if (loaded.missing) return result
+      // 板坏了也不结算：这时 board 是空白板，万一将来有别的分支写回，
+      // 写下去就把用户手改的文件清空了。这轮就算了，账目下一轮再算。
+      if (loaded.corrupt === true) return result
       const board = loaded.board
       const cards = Array.isArray(board.cards) ? board.cards : []
 
@@ -3572,6 +3805,144 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
+   * 巡卡提醒的正文：到点送给管家自己看的一段指令（2026-12-07）。
+   *
+   * 文案口径照开机词第 9 条：说清工作区绝对路径、CLI 绝对路径、端口、现在几张在做、
+   * 查证三样、三种立刻停下来查的情况、该催用 say 该停用 abort。
+   * 这些话必须自带——到点送到的是**另一个会话**，它不记得当时为什么派卡。
+   */
+  const patrolPromptText = (boardPath, doingCards) => {
+    const cli = bundledCliPath()
+    const port = dshWebPort()
+    const ws = boardDir(boardPath)
+    const lines = [
+      '【巡卡】',
+      '工作区：' + ws,
+      '板：' + boardPath,
+      'CLI：node ' + cli,
+      '端口：' + (port || '（没读到 DSH_WEB_URL，命令里手动加 --port）'),
+      '',
+      '现在 ' + doingCards.length + ' 张卡在做：',
+      ...doingCards.map((card) => '- ' + card.id + '「' + clean(card.title ?? '') + '」'),
+      '',
+      '查三样：文件时间戳（它说改过的文件，mtime 是不是这几分钟内的）、'
+        + 'git status（是不是真的多出了改动）、交付物在不在（卡上要交的那个文件存不存在）。',
+      '三样里有一处对不上，就当没做完。它说的和你查到的不一致时，信你查到的。',
+      '',
+      '三种情况一出现就停下来查，别等它跑完：',
+      '1. 碰的文件不在 scope 里（跑偏）',
+      '2. 连续很多步只读不写（空转）',
+      '3. 它自己说做完了，但上面三样对不上（虚报）',
+      '',
+      '要纠方向、催进度：node ' + cli + ' say <卡id> <一句话>' + (port ? ' --port ' + port : ''),
+      '要叫停：node ' + cli + ' abort <卡id>' + (port ? ' --port ' + port : ''),
+      '',
+      '这条提醒由插件建、也由插件删：板上没有在做的卡了它就自动消失，不用手动清理。',
+    ]
+    return lines.join('\n')
+  }
+
+  /**
+   * 确认管家会话名下有且仅有这一块板的巡卡提醒（2026-12-07）。
+   *
+   * 四种情况各做一件事：
+   *   有在做的卡 + 名下没提醒  → create 一条
+   *   有在做的卡 + 名下已有    → 不动（不重复建，也不重置计时）
+   *   没有在做的卡 + 名下有    → delete 掉（活干完了还每半小时喊一次是骚扰）
+   *   没有在做的卡 + 也没提醒  → 什么都不做
+   *
+   * 为什么要「每轮自愈」而不是「建一次管一辈子」：宿主会在会话停止时删掉该会话名下
+   * 所有提醒（workspace/session-stop → stopSessionTasks），一次性的建法撑不过一次停止。
+   *
+   * 认领只认标题前缀：用户可能自己建了同名同时间的提醒，删的时候绝不能连带删掉。
+   *
+   * 不抛：调用方（settleRound）在锁外调它，但一轮结算不能因为建提醒失败而整轮失败。
+   */
+  const ensurePatrolReminder = async (boardPath, options = {}) => {
+    const intervalMs = options.patrolIntervalMs ?? config.patrolIntervalMs
+    if (!intervalMs || Number(intervalMs) <= 0) return { action: 'off', why: 'patrolIntervalMs 是 0' }
+    let loaded
+    try {
+      loaded = await readBoardOrBlank(boardPath)
+    } catch (error) {
+      return { action: 'skipped', why: '读板失败：' + (error?.message ?? error) }
+    }
+    if (loaded.missing) return { action: 'skipped', why: '没有板' }
+    const board = loaded.board
+    const butlerSessionId = String(board?.butler?.sessionId ?? '')
+    if (!butlerSessionId) return { action: 'skipped', why: '这个工作区还没有管家' }
+
+    const schedule = getSchedule()
+    if (!schedule || typeof schedule.list !== 'function') {
+      return { action: 'skipped', why: 'schedule 服务不可用' }
+    }
+
+    const cards = Array.isArray(board.cards) ? board.cards : []
+    const doingCards = cards.filter((card) => card
+      && typeof card === 'object'
+      && !card.archivedAt
+      && card.status === 'doing')
+
+    let records
+    try {
+      records = await schedule.list({ sessionId: butlerSessionId })
+    } catch (error) {
+      return { action: 'skipped', why: '列提醒失败：' + (error?.message ?? error) }
+    }
+    // 只认自己建的：标题前缀对不上的（用户自己建的）一律不进这次算账。
+    const owned = (Array.isArray(records) ? records : [])
+      .filter((record) => record && String(record.title ?? '').startsWith(PATROL_TITLE_PREFIX))
+
+    if (!doingCards.length) {
+      if (!owned.length) return { action: 'none', why: '没有在做的卡，也没有巡卡提醒' }
+      const deleted = []
+      for (const record of owned) {
+        try {
+          await schedule.delete({ id: record.id, sessionId: butlerSessionId })
+          deleted.push(record.id)
+        } catch { /* 一条删不掉不该挡住其余的 */ }
+      }
+      return {
+        action: deleted.length ? 'deleted' : 'failed',
+        sessionId: butlerSessionId,
+        deleted,
+        why: deleted.length ? '活干完了，巡卡提醒撤掉' : '删提醒失败',
+      }
+    }
+
+    const ids = doingCards.map((card) => card.id)
+    if (owned.length) {
+      return { action: 'kept', sessionId: butlerSessionId, ids, reminderId: owned[0].id, why: '已有巡卡提醒' }
+    }
+
+    // 宿主的 every_seconds 下限 60 秒，夹一道再递：配置配得太小也别被拒。
+    const seconds = Math.max(PATROL_MIN_SELECTOR_SECONDS, Math.round(Number(intervalMs) / 1000))
+    const request = {
+      title: PATROL_TITLE_PREFIX + (ids.join('、') || '在做卡'),
+      prompt: patrolPromptText(boardPath, doingCards),
+      every_seconds: seconds,
+    }
+    try {
+      const record = await schedule.create(butlerSessionId, request)
+      return {
+        action: 'created',
+        sessionId: butlerSessionId,
+        ids,
+        reminderId: String(record?.id ?? ''),
+        everySeconds: seconds,
+        why: '建了巡卡提醒',
+      }
+    } catch (error) {
+      return {
+        action: 'failed',
+        sessionId: butlerSessionId,
+        ids,
+        why: '建提醒失败：' + (error?.message ?? error),
+      }
+    }
+  }
+
+  /**
    * 一轮扫描：把「默认板 + 各个有 doing 卡的工作区板」都结算一遍。
    * 上限 SETTLE_MAX_BOARDS 块板，避免工作区多的时候一轮拖太久。
    *
@@ -3588,6 +3959,9 @@ export function apply(ctx, rawConfig = {}) {
       details: [],
       alerts: [],
       notices: [],
+      // 这一轮每块板的巡卡提醒结论（见 ensurePatrolReminder 的返回形状）。
+      // 路由把整个 round 摊给调用方，实测时能直接看到「真的建/删了」。
+      patrol: [],
     }
     // staleMs 默认取 config.settleStaleMs（可配置：跑长任务的机器可以放宽），
     // 调用方显式传了就用传的（测试靠这个把兜底路径逼出来）。
@@ -3642,6 +4016,22 @@ export function apply(ctx, rawConfig = {}) {
             handoff: Boolean(notices.handoff),
             handoffCards: notices.handoffCards ?? 0,
           })
+        }
+        // 巡卡提醒：确认管家会话名下有没有该有的提醒，没有就建、活干完了就删（2026-12-07）。
+        //
+        // 为什么放在这里、而不是塞进 settleDispatchedCards：那段整段在 withFileLock 里，
+        // 建提醒是宿主的动作（还可能写宿主的调度表），塞进去会拉长锁时间，
+        // 别的写板全得排队。放在锁外、发完 alerts/notices 之后，一块板一轮最多一次。
+        //
+        // 为什么每轮都要过一遍：宿主会在会话停止时删掉该会话名下所有提醒
+        // （workspace/session-stop → stopSessionTasks），「建一次管一辈子」撑不过一次停止。
+        //
+        // 抛错不能拖垮整轮结算：拿不到状态就在 out.patrol 里留一条 why，下一轮再来。
+        try {
+          const patrol = await ensurePatrolReminder(boardPath, options)
+          out.patrol.push({ boardPath, ...patrol })
+        } catch (error) {
+          out.patrol.push({ boardPath, action: 'failed', why: '巡卡出错：' + (error?.message ?? error) })
         }
       } catch {
         // 一块板出错不该拖垮整轮，下一块继续。
@@ -3748,6 +4138,10 @@ export function apply(ctx, rawConfig = {}) {
       // { boardPath, sent, why, settled: [{id,title,status,reason}], review: [{id,title}],
       //   blocked: [{id,title}], handoff, handoffCards }。一条都没发就是空数组。
       notices: round.notices,
+      // 这一轮每块板的巡卡提醒结论：{ boardPath, action, sessionId?, ids?, reminderId?,
+      //   everySeconds?, deleted?, why }。action 是 created / kept / deleted / none /
+      //   off / skipped / failed —— off 是 patrolIntervalMs 设了 0（整机关掉）。
+      patrol: round.patrol,
     }
   }
 
@@ -3954,6 +4348,8 @@ export function apply(ctx, rawConfig = {}) {
         return { ok: false, error: '读不到 board.json：' + (error?.message ?? error) }
       }
       const board = loaded.board
+      // 板坏了：认领管家要写整块板回去，写下去会把用户手改坏的那个文件换成空壳。
+      if (loaded.corrupt === true) return { ok: false, error: corruptBoardError(boardPath) }
       const current = board.butler && typeof board.butler === 'object' ? board.butler : {}
       const claimedAt = String(current.claimedAt ?? '')
       // 已经是管家了：幂等成功，一个字不写盘。重写一遍会把 claimedAt 刷成「刚刚」，
@@ -4363,6 +4759,7 @@ export function apply(ctx, rawConfig = {}) {
         return { done: { ok: false, error: '读不到 board.json：' + (error?.message ?? error) } }
       }
       if (loaded.missing) return { done: { ok: false, error: '这个工作区还没有板，没卡可翻' } }
+      if (loaded.corrupt === true) return { done: { ok: false, error: corruptBoardError(boardPath) } }
       const board = loaded.board
       const cards = Array.isArray(board.cards) ? board.cards : []
       const card = cards.find((item) => item.id === cardId)
@@ -4388,6 +4785,9 @@ export function apply(ctx, rawConfig = {}) {
         return { ok: false, error: '读不到 board.json：' + (error?.message ?? error) }
       }
       const board = loaded.board
+      // 第二段（拿到翻译后再读一次）：这次读到坏板同样不能写——写下去会把用户手改坏的
+      // 那个文件整段换成空壳，卡就真没了。
+      if (loaded.corrupt === true) return { ok: false, error: corruptBoardError(boardPath) }
       const cards = Array.isArray(board.cards) ? board.cards : []
       const card = cards.find((item) => item.id === cardId)
       if (!card) return { ok: false, error: '翻译期间这张卡被删了：' + cardId }
@@ -4418,6 +4818,12 @@ export function apply(ctx, rawConfig = {}) {
           if (action === 'board' && req.method === 'POST') {
             const body = await readBody(req)
             const { board: written, rejected, renumbered } = await mergeBoard(body, req)
+            // 板本身坏了：mergeBoard 一个字没写，这里直接把原因报出去。
+            // 不并进 rejected（那不是「某张卡撞闸」，是整批都没写）。
+            if (written?.corrupt === true) {
+              json(res, 500, { ok: false, error: written.error })
+              return
+            }
             // 有卡撞验收闸：别的卡该改的都改完了，这一张按旧值写回。
             // 回 ok:false 只是为了让面板把原因 toast 出来，不是整批没写。
             if (rejected.length > 0) {
