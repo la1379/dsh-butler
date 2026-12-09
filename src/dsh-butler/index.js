@@ -3943,6 +3943,208 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
+   * 把宿主的一条提醒 record 摊成面板/CLI 能用的形状（c104）。
+   *
+   * 为什么要单独摊一层，而不是把 record 原样吐出去：宿主的 record 是它的内部结构
+   * （驼峰 everySeconds、branded 的 id、还有 prompt 全文），面板只需要「哪条 / 多久一次 /
+   * 下次什么时候 / 对应哪张卡」。原样吐出去，面板就得懂宿主的字段名，
+   * 宿主改一个字段面板全瞎。
+   *
+   * 对应哪张卡是**按标题认的**，不是按 id 存的：提醒是结算轮按标题前缀建的
+   * （`巡卡 · c1、c2`），标题里点的是卡 id。所以这里把前缀后面那段按 `、` 拆开，
+   * 逐个去 board.cards 里找 id 或 title 对得上的。认不出就给 null——
+   * 卡可能已经被删了，那不是错，只是连不过去。
+   */
+  const reminderCardOf = (title, cards) => {
+    const raw = String(title ?? '')
+    if (!raw.startsWith(PATROL_TITLE_PREFIX)) return { cardId: null, patrol: false }
+    const list = Array.isArray(cards) ? cards : []
+    const tokens = raw.slice(PATROL_TITLE_PREFIX.length).split('、').map((item) => item.trim()).filter(Boolean)
+    for (const token of tokens) {
+      const hit = list.find((card) => card
+        && typeof card === 'object'
+        && (String(card.id ?? '') === token || String(card.title ?? '') === token))
+      if (hit) return { cardId: String(hit.id ?? ''), patrol: true, cardTitle: String(hit.title ?? '') }
+    }
+    return { cardId: null, patrol: true }
+  }
+
+  const reminderView = (record, cards) => {
+    const title = String(record?.title ?? '')
+    const { cardId, patrol, cardTitle } = reminderCardOf(title, cards)
+    // 下次到期时间就是 record.scheduledAt（宿主 every 记录里它指「下一个该跑的整点」）。
+    const nextAt = String(record?.scheduledAt ?? '')
+    const everySeconds = Number(record?.everySeconds)
+    return {
+      id: String(record?.id ?? ''),
+      title,
+      kind: String(record?.kind ?? ''),
+      everySeconds: Number.isFinite(everySeconds) && everySeconds > 0 ? everySeconds : null,
+      nextAt,
+      cardId,
+      cardTitle: cardTitle ?? null,
+      patrol,
+    }
+  }
+
+  // 管家会话名下的提醒从哪来：只认 board.butler.sessionId，**不碰 catalog()**——
+  // 那个是全机器所有会话的任务清单（c104 卡里明确不做全宿主任务管理）。
+  const reminderSessionOf = async (boardPath) => {
+    const loaded = await readBoardOrBlank(boardPath)
+    const cards = Array.isArray(loaded.board?.cards) ? loaded.board.cards : []
+    return {
+      sessionId: String(loaded.board?.butler?.sessionId ?? ''),
+      cards,
+      missing: loaded.missing === true,
+    }
+  }
+
+  /**
+   * 只读：管家会话名下的提醒清单（c104）。
+   *
+   * 服务没就绪时回 available:false 而不是报错——「这台宿主没有 schedule 服务」
+   * 是正常状态（老宿主），面板该显示一句解释，不该弹一个失败。
+   */
+  const remindList = async (req) => {
+    const { boardPath } = resolveBoardForReq(req, {
+      boardPath: config.boardPath,
+      workspaceCwd: config.workspaceCwd,
+    })
+    let info
+    try {
+      info = await reminderSessionOf(boardPath)
+    } catch (error) {
+      return { ok: false, error: '读板失败：' + (error?.message ?? error) }
+    }
+    const schedule = getSchedule()
+    if (!schedule || typeof schedule.list !== 'function') {
+      return { ok: true, available: false, reminders: [], sessionId: info.sessionId }
+    }
+    if (!info.sessionId) {
+      // 没有管家就没有提醒可言：提醒全绑在管家会话上。这不是故障，是还没开张。
+      return { ok: true, available: true, reminders: [], sessionId: '', why: '这个工作区还没有管家会话' }
+    }
+    let records
+    try {
+      records = await schedule.list({ sessionId: info.sessionId })
+    } catch (error) {
+      return { ok: true, available: true, reminders: [], sessionId: info.sessionId,
+        error: '列提醒失败：' + (error?.message ?? error) }
+    }
+    const reminders = (Array.isArray(records) ? records : [])
+      .map((record) => reminderView(record, info.cards))
+      .sort((a, b) => String(a.nextAt).localeCompare(String(b.nextAt)) || a.id.localeCompare(b.id))
+    return { ok: true, available: true, reminders, sessionId: info.sessionId }
+  }
+
+  // update 的失败码 → 人话。宿主给的是机器码，面板/CLI 直接吐码等于让用户猜。
+  const reminderUpdateError = (code) => {
+    switch (String(code ?? '')) {
+      case 'schedule_not_found': return '这条提醒已经不在了（宿主会在会话停止时把它删掉）'
+      case 'schedule_ended': return '这条提醒已经结束了，改不了'
+      case 'schedule_conflict': return '这条提醒刚被别人改过，刷新页面看一眼再改'
+      case 'frequency_too_high': return '间隔太短，宿主要求至少 ' + PATROL_MIN_SELECTOR_SECONDS + ' 秒'
+      case 'invalid_rule': return '宿主不认这条规则（可能这条记录本身坏了）'
+      case 'subagent_session': return '这个会话是子会话，宿主不接提醒'
+      default: return '宿主没改成功' + (code ? '：' + code : '')
+    }
+  }
+
+  /**
+   * 改 / 删一条提醒（c104）。
+   *
+   * update 要走宿主的乐观并发：`expected` 必须是**当前那条完整 record**，
+   * 所以这里先 list 一次拿它——不能拿前端传上来的旧值，那是「我昨天看到的」，
+   * 宿主一比对 isDeepStrictEqual 就会回 schedule_conflict。
+   *
+   * 间隔下限 60 秒是宿主的硬限制（every_seconds < 60 直接抛 frequency_too_high），
+   * 这里先拦一道，把「为什么不行」说在人话里，别让用户拿到一个机器码。
+   */
+  const remindAction = async (body, req) => {
+    const action = String(body?.action ?? '').trim()
+    const id = String(body?.id ?? '').trim()
+    if (action !== 'update' && action !== 'delete') {
+      return { ok: false, error: 'action 只能是 update 或 delete' }
+    }
+    if (!id) return { ok: false, error: '缺 id' }
+
+    const { boardPath } = resolveBoardForReq(req, {
+      boardPath: config.boardPath,
+      workspaceCwd: config.workspaceCwd,
+    })
+    let info
+    try {
+      info = await reminderSessionOf(boardPath)
+    } catch (error) {
+      return { ok: false, error: '读板失败：' + (error?.message ?? error) }
+    }
+    if (!info.sessionId) {
+      return { ok: false, error: '这个工作区还没有管家会话——提醒绑在管家会话上，没有就改不了' }
+    }
+    const schedule = getSchedule()
+    if (!schedule) return { ok: false, error: '宿主的提醒服务没就绪，改不了' }
+
+    if (action === 'delete') {
+      if (typeof schedule.delete !== 'function') return { ok: false, error: '宿主没有提供删提醒的接口' }
+      let result
+      try {
+        result = await schedule.delete({ id, sessionId: info.sessionId })
+      } catch (error) {
+        return { ok: false, error: '删提醒失败：' + (error?.message ?? error) }
+      }
+      if (result && result.deleted === false) {
+        return { ok: false, error: reminderUpdateError(result.code) }
+      }
+      return { ok: true, id, deleted: true }
+    }
+
+    const everySeconds = Number(body?.everySeconds)
+    if (!Number.isInteger(everySeconds)) {
+      return { ok: false, error: 'everySeconds 要给一个整数秒数（下限 ' + PATROL_MIN_SELECTOR_SECONDS + ' 秒）' }
+    }
+    if (everySeconds < PATROL_MIN_SELECTOR_SECONDS) {
+      return {
+        ok: false,
+        error: '间隔不能小于 ' + PATROL_MIN_SELECTOR_SECONDS + ' 秒（宿主的 every 下限，再短会被拒）',
+      }
+    }
+    if (typeof schedule.list !== 'function' || typeof schedule.update !== 'function') {
+      return { ok: false, error: '宿主没有提供改提醒的接口' }
+    }
+    let records
+    try {
+      records = await schedule.list({ sessionId: info.sessionId })
+    } catch (error) {
+      return { ok: false, error: '列提醒失败：' + (error?.message ?? error) }
+    }
+    const current = (Array.isArray(records) ? records : []).find((record) => String(record?.id ?? '') === id)
+    if (!current) {
+      return { ok: false, error: reminderUpdateError('schedule_not_found') }
+    }
+    let result
+    try {
+      // change 必须带 kind：宿主按 change.kind 分派，`{ every_seconds }` 裸给会被判 invalid_rule。
+      result = await schedule.update({
+        sessionId: info.sessionId,
+        id,
+        expected: current,
+        change: { kind: 'every', every_seconds: everySeconds },
+      })
+    } catch (error) {
+      return { ok: false, error: '改提醒失败：' + (error?.message ?? error) }
+    }
+    if (!result || result.updated !== true) {
+      return { ok: false, error: reminderUpdateError(result?.code) }
+    }
+    return {
+      ok: true,
+      id,
+      updated: true,
+      reminder: reminderView(result.record ?? current, info.cards),
+    }
+  }
+
+  /**
    * 一轮扫描：把「默认板 + 各个有 doing 卡的工作区板」都结算一遍。
    * 上限 SETTLE_MAX_BOARDS 块板，避免工作区多的时候一轮拖太久。
    *
@@ -4938,6 +5140,21 @@ export function apply(ctx, rawConfig = {}) {
             json(res, 200, await settleNow())
             return
           }
+          if (action === 'reminders' && req.method === 'GET') {
+            // 只读：管家会话名下的提醒清单（c104）。服务不可用时回 available:false，
+            // 不回错误——老宿主没有 schedule 服务是常态，不是面板故障。
+            json(res, 200, await remindList(req))
+            return
+          }
+          if (action === 'reminders' && req.method === 'POST') {
+            // 写侧（真去改宿主的调度表），跟 settle 一个口径走统一的 fence。
+            const body = await readBody(req)
+            const result = await remindAction(body, req)
+            // 失败回 200 + ok:false：这是「这次没改成」（间隔太小 / 那条没了），
+            // 不是服务器故障，面板该把原因 toast 出来而不是当异常。
+            json(res, 200, result)
+            return
+          }
           if (action === 'butler' && req.method === 'POST') {
             // 面板上直接任命管家（t41）。写侧：走统一的 fence，跟 review/archive/plain 一个口径。
             // 失败回 200 + ok:false：这是「点了没任命成」（比如 sessionId 空），不是服务器故障。
@@ -5166,6 +5383,33 @@ export function apply(ctx, rawConfig = {}) {
           const body = await readBody(req)
           const result = await reviewCard(body, req)
           json(res, result.ok ? 200 : 400, result)
+        } catch (error) {
+          json(res, 500, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    }),
+  )
+
+  // 本地「看 / 改 / 删管家会话的提醒」（c104）：CLI `reminder list|rm|set` 走这条。
+  // 为什么不在 CLI 那头直接打 /butler/api/reminders：那条要过 connection fence，
+  // CLI 拿不到浏览器 cookie，裸打只会 403。闸门照抄 dispatch/say/abort/review 那套。
+  //
+  // 一条路由吃三个动作，因为 CLI 那三个子命令本来就是同一个对象的三种操作：
+  // list 是只读、update/delete 是写。localGate 只收 POST，所以 list 也走 POST 带
+  // { action: 'list' }，不给它单开一条 GET（开了就得多维护一道闸）。
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: '/butler/local/reminders',
+      handler: async (req, res) => {
+        try {
+          if (!(await localGate(req, res))) return
+          const body = await readBody(req)
+          const action = String(body?.action ?? 'list').trim()
+          const result = action === 'list'
+            ? await remindList(req)
+            : await remindAction({ ...body, action }, req)
+          json(res, result.ok === false ? 400 : 200, result)
         } catch (error) {
           json(res, 500, { ok: false, error: String(error?.message ?? error) })
         }

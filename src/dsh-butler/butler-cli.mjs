@@ -1445,6 +1445,38 @@ async function postLocal(action, body, flags, timeoutMs = 60000) {
 }
 
 /**
+ * 把宿主的 everySeconds 说成人话：3600 → 「1 小时」。
+ *
+ * 为什么不直接打秒数：提醒的间隔都是「半小时」「两小时」这种量级，
+ * 900 秒得在脑子里除一次才知道是 15 分钟。除不尽的照实写秒。
+ */
+export function formatEvery(seconds) {
+  const n = Number(seconds)
+  if (!Number.isFinite(n) || n <= 0) return '未知'
+  if (n % 3600 === 0) return (n / 3600) + ' 小时'
+  if (n % 60 === 0) return (n / 60) + ' 分钟'
+  return n + ' 秒'
+}
+
+/**
+ * 解析人给的间隔：`900` / `900s` / `30m` / `2h` → 秒数；看不懂返回 0。
+ *
+ * 允许裸数字按秒算，因为宿主的口径就是秒；带单位的写法是人惯用的。
+ * 不认小数（0.5h）：宿主只要整数秒，让人写成 30m 比四舍五入更清楚。
+ */
+export function parseEvery(raw) {
+  const text = String(raw ?? '').trim().toLowerCase()
+  const m = text.match(/^(\d+)\s*(s|sec|秒|m|min|分|分钟|h|hour|小时)?$/)
+  if (!m) return 0
+  const n = Number(m[1])
+  const unit = m[2] ?? ''
+  if (!n) return 0
+  if (unit === 'h' || unit === 'hour' || unit === '小时') return n * 3600
+  if (unit === 'm' || unit === 'min' || unit === '分' || unit === '分钟') return n * 60
+  return n
+}
+
+/**
  * say/abort 的文本来源：位置参数拼起来优先，其次 --file（读文件）。
  *
  * 为什么要 --file：Windows 命令行传长中文会被 GBK 掐断（cmd.exe 的代码页不是 UTF-8，
@@ -1504,6 +1536,9 @@ const USAGE = [
   '  node {{CLI}} say --session <会话id> <文本>   直接指定会话，不经卡',
   '  node {{CLI}} say <卡id> --file <文件>       长文本走文件（命令行传长中文会 GBK 炸）',
   '  node {{CLI}} abort <卡id> | --session <会话id>   叫停会话（卡等下一轮结算退回「未开」）',
+  '  node {{CLI}} reminder [list]             看管家会话名下的提醒（巡卡提醒就是它建的）',
+  '  node {{CLI}} reminder set <提醒id> <间隔>  改间隔，如 30m / 900s / 2h（下限 60 秒）',
+  '  node {{CLI}} reminder rm <提醒id>        删掉一条提醒（有卡还在做，下一轮会再建）',
   '',
   '统筹动作（propose/accept/drop/handoff）需 --as <管家会话id>；add/move/claim/archive 不用。',
   'note 例外：管家能写所有卡；工人 --as 这张卡的 sessionId 也能写，但只能写自己那张。',
@@ -1977,6 +2012,99 @@ async function main() {
         console.error('发消息失败：' + (r.error || r.data?.error || r.status))
         process.exitCode = 1
       }
+      return
+    }
+    case 'reminder': {
+      // 管家会话名下的提醒（c104）：list / set / rm。
+      //
+      // 为什么 CLI 也得有：提醒是结算轮自动建的，出事时（间隔太密、想临时关掉）
+      // 只让人开浏览器点面板，等于「这条功能只对开着页面的人可用」。
+      //
+      // 走 /butler/local/reminders（localGate），不是 /butler/api/reminders——
+      // 后者过 connection fence，CLI 手里没有浏览器登录态，裸打只会 403。
+      // 服务端把 list 也做成 POST + { action:'list' }，这里就统一一个 postLocal。
+      const sub = String(rest[0] ?? '').trim()
+      if (!sub || sub === 'list') {
+        const r = await postLocal('reminders', { action: 'list' }, flags)
+        if (!r.ok) {
+          console.error('列提醒失败：' + (r.error || r.data?.error || r.status))
+          process.exitCode = 1
+          return
+        }
+        if (r.data?.available === false) {
+          console.log('这台宿主没有提醒服务，所以没有提醒可列（插件照常能用）。')
+          return
+        }
+        const list = Array.isArray(r.data?.reminders) ? r.data.reminders : []
+        if (r.data?.why) console.log(r.data.why)
+        if (!list.length) {
+          console.log('管家会话名下没有提醒。（有卡在做时，结算轮会自己建一条巡卡提醒）')
+          return
+        }
+        console.log('管家会话名下的提醒（' + list.length + ' 条）：')
+        for (const item of list) {
+          const every = item.everySeconds ? formatEvery(item.everySeconds) : '一次性'
+          const next = item.nextAt ? String(item.nextAt).replace('T', ' ').slice(0, 16) : '未定'
+          const owner = item.cardId
+            ? ' → ' + item.cardId + (item.cardTitle ? ' ' + item.cardTitle : '')
+            : item.patrol ? '（巡卡，但认不出是哪张卡）' : ''
+          console.log('  ' + item.id + '  ' + item.title + owner)
+          console.log('    间隔 ' + every + '，下次 ' + next)
+        }
+        console.log('')
+        console.log('改间隔：node ' + CLI_PATH + ' reminder set <提醒id> <间隔，如 30m / 900s>')
+        console.log('删掉：  node ' + CLI_PATH + ' reminder rm <提醒id>')
+        return
+      }
+      if (sub === 'set' || sub === 'update') {
+        const id = String(rest[1] ?? '').trim()
+        const raw = String(rest[2] ?? '').trim()
+        if (!id || !raw) {
+          console.error('用法: butler-cli.mjs reminder set <提醒id> <间隔，如 30m / 900s>')
+          process.exitCode = 2
+          return
+        }
+        const seconds = parseEvery(raw)
+        if (!seconds) {
+          console.error('间隔看不懂：' + raw + '。给整数秒（900s）或分钟/小时（30m / 2h），下限 60 秒。')
+          process.exitCode = 1
+          return
+        }
+        // 宿主 every 的下限是 60 秒，服务端也会拦一道。这里先说清楚，
+        // 省得发一趟请求拿一句机器码回来。
+        if (seconds < 60) {
+          console.error('间隔不能小于 60 秒（宿主的 every 下限，再短会被拒）。')
+          process.exitCode = 1
+          return
+        }
+        const r = await postLocal('reminders', { action: 'update', id, everySeconds: seconds }, flags)
+        if (r.ok) {
+          const back = r.data?.reminder
+          console.log(id + ' 间隔已改成 ' + formatEvery(seconds) + (back?.title ? '（' + back.title + '）' : ''))
+        } else {
+          console.error('改提醒失败：' + (r.error || r.data?.error || r.status))
+          process.exitCode = 1
+        }
+        return
+      }
+      if (sub === 'rm' || sub === 'delete' || sub === 'del') {
+        const id = String(rest[1] ?? '').trim()
+        if (!id) {
+          console.error('用法: butler-cli.mjs reminder rm <提醒id>')
+          process.exitCode = 2
+          return
+        }
+        const r = await postLocal('reminders', { action: 'delete', id }, flags)
+        if (r.ok) {
+          console.log(id + ' 已删掉。（有卡还在做的话，下一轮结算会再建一条）')
+        } else {
+          console.error('删提醒失败：' + (r.error || r.data?.error || r.status))
+          process.exitCode = 1
+        }
+        return
+      }
+      console.error('不认识的动作：' + sub + '。只有 list / set / rm。')
+      process.exitCode = 2
       return
     }
     case 'abort': {

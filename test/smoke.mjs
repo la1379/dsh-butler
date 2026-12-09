@@ -4,6 +4,7 @@ import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { encodeCwd, apply, name, inject } from '../src/dsh-butler/index.js'
+import { resolveDataDir } from '../src/dsh-butler/data-dir.js'
 import { skip } from './_lib/assert.mjs'
 import { loadRealBoard } from './_lib/real-board.mjs'
 
@@ -166,7 +167,16 @@ if (TITLES_OK) {
     body: { titles: { 'test-session': '冒烟用的假标题' } },
   })
   check('titles 可写', titles.data?.ok === true, JSON.stringify(titles.data))
-  check('titles 落盘', existsSync(join(ROOT, 'titles.json')))
+  // 落盘位置跟着实现走：c65 起标题缓存搬到 ~/.dsh/butler/workspaces/<工作区编码>/session-titles.json，
+  // 不再是仓库根那份 titles.json。这条断言以前盯的是旧路径，仓库里没有 board.json 时
+  // 整段被 skip，所以一直没暴露——2026-12-10 恢复 board.json 后才第一次红。
+  // 两个位置都收：老宿主/老版本可能还在读仓库根那份，任一对上就算落盘。
+  const dataDir = resolveDataDir(WORKSPACE)
+  check(
+    'titles 落盘',
+    existsSync(join(dataDir, 'session-titles.json')) || existsSync(join(ROOT, 'titles.json')),
+    join(dataDir, 'session-titles.json'),
+  )
 } else {
   // 示例板时 boardDir 就是仓库根，写进去等于往别人的工作区里丢文件，所以连写都不发。
   skip('titles 可写', '用的是示例板，写 titles.json 会弄脏仓库根')
