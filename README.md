@@ -166,6 +166,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/sync-plugin.ps1
   node <插件目录>/butler-cli.mjs dispatch <卡id>                 派卡 → 建真实会话并下发任务
   node <插件目录>/butler-cli.mjs say <卡id> <文本> [--queue]      给派出去的会话补一句话
   node <插件目录>/butler-cli.mjs abort <卡id>                    叫停会话
+  node <插件目录>/butler-cli.mjs reminder [list]                 看管家名下有哪些提醒
+  node <插件目录>/butler-cli.mjs reminder set <提醒id> <间隔>     改间隔（30m / 2h / 900s，下限 60 秒）
+  node <插件目录>/butler-cli.mjs reminder rm <提醒id>            删掉一条提醒
 
 status: todo | doing | review | done | blocked
 ```
@@ -329,6 +332,7 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 4. **独立窗口是主路线之一。** `/butler/panel` 本身就是一个能单独打开的完整页面：自带 React 和 `client.js`，页内限宽 420、铺满高度，浏览器直接开 `http://127.0.0.1:<宿主端口>/butler/panel` 就能用，不再需要拿浏览器 `--app` 参数另开一个窗口。小窗标题栏的「弹出」按钮走的就是这条路，带 `?ws=<工作区绝对路径>` 时可以指定看哪块板。
 5. **自动写交接档仍然没做，** 做的是「提示 + 工具化」（面板灰字「建议交接」、`audit` 流水、三闸门）。「到点自动写档」需要能判断「源会话该交班了」的宿主侧触发器，还没接。
 6. **派出去的卡有人盯，但只看两类信号。** 结算每 60 秒扫一次，看两件事：① 它碰的文件在不在卡的 `scope` 里（越界）；② 最近一次写文件到现在超过 15 分钟（空转，且只在派出满 15 分钟后才判，免得刚开工就误报）。结果写进卡的 `watch` 字段，`butler board` 会在卡号后面显示 `[越界] 文件名` 或 `[空转] 静默 N 分钟` 角标；异常还会主动推一条提醒给管家会话（同一张卡 30 分钟内只提醒一次）。卡结算完也会推一条「平安报」，不用一直刷新看。**它不判断活干得对不对，只看得见「没在写」和「写错地方」。**
+7. **巡卡提醒是插件自己建的，不是靠人记得。** 结算轮在发完通知之后顺带看一眼：`doing` 有卡、且管家名下没有自己的提醒，就在宿主里建一条（标题 `巡卡 · c1、c2`，默认每 30 分钟，`patrolIntervalMs` 调）；`doing` 空了就把自己建的那条删掉。**只认自己建的那条**——按标题前缀认领，用户自己建的提醒不动。提醒不是「建一次管一辈子」：宿主在会话停止时会删掉该会话名下所有提醒，所以每轮都自愈重建。`butler reminder list|set|rm` 看、改、删；面板那半还没做。
 
 
 ## 宿主能力边界（调研实证，2026-10-29）

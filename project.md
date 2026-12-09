@@ -782,5 +782,32 @@ c88 把 Host 白名单加进了 `fenced()`，只封了写侧；`/butler/panel-da
   - **真跑验收**：不改真板。用 `--profile test` 起第二个 DSH 实例（`--patch` 挂一份 `- insert: [{id: butler-preset-run, name: dsh-butler, config: {boardPath, workspaceCwd 指向 state_tmp/_preset_run}}]` 的 overlay），CLI `add '…' --preset cordis` → 板上出现 `"agentPreset": "cordis"` → `dispatch c1` → **会话 `session-d36ba084-657d-4f7f-8bbd-8270d7c18ccd`**，解压 `session.v4.jsonl.zstd` 读回第一帧：`{"type":"session", ... "agentPreset":"cordis"}`。abort 掉会话、删临时工区、关第二实例，真板与真账本一个字节没动。
   - **两个踩坑（都记下来省下次）**：①`--patch` overlay **新增 entry 必须用 `- insert: [...]`**，写 `- id: xxx` 顶层形式会报 `patch: entry "xxx" not found`（patch 只能改已存在的 entry）；insert 里的 `name` 是**包名**，要写 `dsh-butler`，写成仓库名 `dsh-butler-board` 会 `ERR_MODULE_NOT_FOUND: Cannot find package`。②`dsh` 启动器**没有 `web` 子命令**（`--profile test web` 报 `too many arguments. Expected 0 arguments but got 1: web.`），直接 `dsh --profile test --no-open --port 0`。
 
+- 2026-12-05：**定时巡卡从开机词里的一句话落到插件执行层（c101）**。此前开机词写着「派完卡就建两条 schedule_create」，但插件侧对 `schedule` 零引用——那句话只有模型在读，进程不执行，这一轮聊完就没了。改法：结算轮（`settleRound`）在发布完 alerts/notices 之后，锁外调一次 `ensurePatrolReminder(boardPath, options)`。
+  - **宿主 ScheduleService 的四个反直觉处**（浪费了半轮去查，记下来）：① `create(sessionId, request, signal)` 是**两个参数**，sessionId 在前，不是 query 也不是 request 里的字段；② `create` **不是 Remote**（装饰器上只有 list/catalog/history/delete/update），所以是本进程方法，插件 inject 到服务对象就能直接调，不用走 connection；③ 六个 selector（`at/after_seconds/every_seconds/daily/weekly/cron`）必须**恰好一个**，多一个少一个都报 `invalid_selector`；④ `every_seconds` 下限 60 秒。
+  - **会话一停，宿主就把该会话名下所有 active 提醒全删**（`workspace/session-stop` → `stopSessionTasks`）。所以「建一次管一辈子」不成立，只能每轮自愈：有 doing 卡且没有自己的提醒就建，没 doing 卡就把自己建过的删掉。
+  - **只认自己建的**：按标题前缀 `PATROL_TITLE_PREFIX = '巡卡 · '` 认领，不按列表顺序、不按 id 记。用户自己建的提醒标题可能也带「巡卡」二字，所以必须连那个间隔点一起比，否则会误删用户的任务。`test/patrol.mjs` 专门有两条覆盖这件事。
+  - **为什么放锁外**：`settleDispatchedCards` 里整段在 `withFileLock` 中，提醒的 create/delete 是网络往返，塞进去会让锁持有时间被宿主决定。
+  - 数字：`node test/all.mjs` 41 套全绿 2804 条（基线 40 套 2734，+70 = patrol 62 + settle 新增 8）。反向验证：把 `settleRound` 里那行调用换成常量后 `test/patrol.mjs` 从全绿变 39 条红。
 
+- 2026-12-05：**写板失败时对 rename 重试（c102）**。Windows 上 `board.json` 被杀毒/索引/编辑器瞬时占用时 `rename` 会抛 `EPERM`/`EACCES`/`EBUSY`，一次瞬时占用就毁掉整次写入。改法：只给 `writeJsonAtomic` 的 rename 包重试，`mkdir`/`writeFile` 不重试（它们不是那个故障模式）。`RENAME_RETRY_DELAYS = [20,40,80,160,320]`（6 次尝试、累计 620ms），耗尽仍失败就不删 tmp（留着现场好查）。12 处调用点一个没改，`writeJsonAtomic` 的签名仍是两个参数。测试 `test/fs-atomic.mjs` 32 条，用 `setRenameImplForTest` 注入失败的 rename 来造故障，不靠真去占用文件。
 
+- 2026-12-05：**读板分层容错（c103）**。以前 `board.json` 被手改坏一个字，整块看板就空了——分不清「新工区还没板」和「板坏了」。改法：`normalizeBoard(raw)` 返回 `{board, corrupt, reason}`，三层降级：顶层不是对象（比如人写成了数组）→ 空板；`cards` 不是数组 → 空板；逐张卡只丢坏卡（不是对象、`id` 不是非空字符串），`status` 不在 `CARD_STATUSES` 里的落回 `todo` 而不是丢。合法卡**原对象引用照旧传下去**，不重新构造，保证没坏的卡字节级不变。
+  - **关键取舍**：坏 JSON 时读路径降级成空板（至少界面能开），但**写路径一律拒绝**（`corruptBoardError`），因为「把空板写回去」才是真丢卡。`readBoardOrBlank` 因此有三个状态：`missing`（ENOENT）、`corrupt`（JSON 坏或结构坏）、正常。
+  - `test/board-tolerance.mjs` 48 条。反向验证：把 `normalizeBoard` 换成直通后「顶层数组」那条直接抛 TypeError、退出码 1。
+
+- 2026-12-08：**工作区被整个删除，源码靠 GitHub + profile 两处拼回来**。`D:\20260606-now-app\bro问我dsh管家插件` 连同 `.git` 一起没了，回收站也空了。恢复顺序和结论：
+  - `git ls-remote` 通，clone 下来 HEAD 是 `1564738`（包名统一那条）。但 **c101/c102/c103 三个提交从来没推过 GitHub**，clone 里没有巡卡、没有 rename 重试、没有 normalizeBoard。
+  - **真正最新的那份在已安装的 profile 里**：`~/.dsh/profiles/desktop/node_modules/dsh-butler/index.js` 261362 字节 / 4185 行，比 GitHub 版多 417 插入 11 删除。其余 7 个文件（client.js / panel.html / butler-cli.mjs / 工人守则两份 / 开机词 / package.json）两处 SHA256 全等。
+  - **教训：本地提交不等于有备份。**「攒到周末再推」这个习惯配合「工作区会被删」，中间几天的提交等于只存在于本机。
+  - **测试文件靠重放会话日志捞回来**：会话日志是多个独立 zstd 帧拼接，扫魔数 `28 B5 2F FD` 切帧逐帧解，取 `ev.type === 'tool/call' && ev.data.name === 'write'` 的 `arguments`（**是 JSON 字符串，要二次 parse**）。这里踩了一次：只取最长的一次 `write` 不够，因为文件后来被 `edit` 改过——必须**按时间序把 write 和 edit 一起重放**（`s.split(old_string).join(new_string)`），才能还原出最终版本。这样捞回了 `test/patrol.mjs`(508 行)、`test/fs-atomic.mjs`(173 行)、`test/board-tolerance.mjs`(240 行)。
+  - **`board.json` 救不回来**：它从没进过 git（`.gitignore` 里），插件是程序读写它、从不整份打印到会话里，日志里搜 `"mainline"` 附近同时出现多张卡的窗口是 0 命中。
+
+- 2026-12-10：**板从日志快照重建，c104 收尾**。板没了之后想了不少办法（全盘搜 `board.json`、回收站、卷影、日志里搜完整 JSON），全部失败；最后发现插件每次 `board` 命令输出的 boardSummary 会作为字符串出现在会话里。扫 202 个会话日志拿到 41 份快照（去重 38），取最终那份重建：**30 张卡 = done 25 / blocked 1 / todo 4，13 张带 sessionId**。
+  - 解析踩了两个坑，都是正则少一位：卡行用 `/^(.*?)\s{2,}会话\s+(session-[0-9a-f]{8})/`（**两个以上空格**才是分隔，"c9 [已收] 管家面板联调（就是这个会话）" 这种没有会话的行不匹配）；补全会话 id 用 `id.slice(0,16)`（12 位 hex + 分号，开始写成 15 全补不上）。
+  - **prompt 和 scope 没救回来**——快照里只有标题、状态、会话。每张卡的 note 都写了这件事，派活前要先补。
+  - c104 的后端（`reminderCardOf` / `reminderView` / `reminderSessionOf` / `remindList` / `reminderUpdateError` / `remindAction` + `/butler/api/reminders` + `/butler/local/reminders`）从 profile 并回源码，`test/reminders.mjs` 82 条从红转绿。
+  - **CLI 的 `reminder list|set|rm` 是新写的**（c104 工人只写了测试和面板意图）：走 `/butler/local/reminders`（localGate），不走 `/butler/api/reminders`——后者过 connection fence，CLI 裸打是 403。`formatEvery`/`parseEvery` 两个纯函数 export 出来供测试直接 import；`parseEvery` 认裸数字/带 s/带「秒」/带 m/带「分」/带 h/带「小时」，看不懂返回 0 而不是猜。**参数闸门全在发请求之前**：间隔短于 60 秒、看不懂的写法、缺 id 都在本地就退，用户看到的是「间隔不能小于 60 秒」而不是宿主的 `frequency_too_high`。
+  - **update 的两个必须**（宿主的乐观并发）：`expected` 要传当前值，且必须现取现用（不能信前端旧数据，否则 `schedule_conflict`）；`change` 要给 `{kind:'every', every_seconds}`，裸给 `{every_seconds}` 会被判 `invalid_rule`。
+  - 顺手修了 `test/smoke.mjs` 一条一直假绿的断言：「titles 落盘」还在找工作区根目录的 `titles.json`，但 c65 起标题缓存已搬到 `~/.dsh/butler/workspaces/<工作区编码>/session-titles.json`。以前本机没有 `board.json`，这段整体 skip，所以从没跑过一次。
+  - **还差**：面板那半（`client.js` 里看得见、改得动提醒）没落地，`grep reminder client.js` 命中 0。
+  - 测试：`node test/all.mjs` → **45 套全绿 2996 条**。提交 `67b4d51`。
