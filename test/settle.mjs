@@ -863,6 +863,91 @@ function readBoardSafe(path) {
   }
 }
 
+// —— 17. 巡卡提醒跟结算同轮跑，互不干扰（2026-12-07）——
+// 巡卡那一套（ensurePatrolReminder）在 settleRound 的锁外、每块板跑一次。
+// 这里只验「它插进来没把结算弄坏」，细节在 test/patrol.mjs。
+//   a) 宿主没有 schedule 服务（settle.mjs 的假 ctx 就没有）：结算照旧，patrol 里留一条 skipped
+//   b) 有 schedule：结算照旧，patrol 里 action 是 created，两个字段同时在响应里
+{
+  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }], {
+    log: turnRecords('completed'),
+  })
+  // makeSandbox 的板默认不带 butler；补上，才能真的走到「没有 schedule 服务」那条路
+  // （ensurePatrolReminder 先判 butler，板上没管家就提前返回了，验不到后一条）。
+  const seeded = readBoard(box.boardPath)
+  seeded.butler = { sessionId: 'session-butler1' }
+  writeFileSync(box.boardPath, JSON.stringify(seeded, null, 2) + '\n', 'utf8')
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  check('巡卡：没有 schedule 服务时结算照旧', cardOf(box.boardPath, 'c1').status === 'review',
+    cardOf(box.boardPath, 'c1').status)
+  check('巡卡：响应里有 patrol 数组', Array.isArray(r.data?.patrol), JSON.stringify(r.data?.patrol))
+  check('巡卡：没有 schedule 服务时那条是 skipped',
+    r.data?.patrol?.[0]?.action === 'skipped', JSON.stringify(r.data?.patrol?.[0]))
+  done(host, box)
+}
+
+{
+  // 有 schedule 的宿主：给 makeHost 的假 ctx 补一个 inject 支起来。
+  // 板上得有 butler.sessionId，否则 ensurePatrolReminder 直接跳过（那是另一个用例）。
+  const box = mkdtempSync(join(tmpdir(), 'butler-settle-patrol-'))
+  const home = join(box, 'dsh')
+  mkdirSync(join(home, 'storages'), { recursive: true })
+  const boardPath = join(box, 'board.json')
+  writeFileSync(join(home, 'storages', 'workspace.json'), JSON.stringify({ unit: 'v1', global: {}, tables: {} }), 'utf8')
+  writeFileSync(boardPath, JSON.stringify({
+    project: '结算+巡卡',
+    butler: { sessionId: 'session-butler1' },
+    cards: [{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }],
+  }, null, 2) + '\n', 'utf8')
+  const created = []
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const routes = []
+  const ctx = {
+    connection: { requestRejection: () => undefined },
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    webServer: { register: (route) => { routes.push(route); return { dispose() {} } } },
+    inject: (deps, callback) => {
+      const filled = {}
+      if (deps.includes('schedule')) {
+        filled.schedule = {
+          list: async () => [],
+          create: async (sessionId, request) => {
+            created.push({ sessionId, request })
+            return { id: 'schedule-1', sessionId, ...request }
+          },
+          delete: async (arg) => ({ id: arg?.id, deleted: true }),
+        }
+      }
+      callback(filled)
+      return () => {}
+    },
+  }
+  apply(ctx, {
+    boardPath,
+    workspaceCwd: WS,
+    sessionsRoot: join(home, 'sessions'),
+    settleIntervalMs: 0,
+  })
+  const route = routes.find((item) => item.kind === 'prefix' && item.path === '/butler/api')
+  let raw = ''
+  const res = { statusCode: 0, setHeader() {}, end(text) { raw = String(text) } }
+  const req = { method: 'POST', url: '/butler/api/settle', on(event, fn) { if (event === 'end') fn() } }
+  await route.handler(req, res)
+  let data = null
+  try { data = JSON.parse(raw) } catch { /* 留 null */ }
+  check('巡卡：有 schedule 时结算照旧返回 ok', data?.ok === true, JSON.stringify(data).slice(0, 160))
+  check('巡卡：有 schedule 时建了一条提醒', created.length === 1, 'create=' + created.length)
+  check('巡卡：create 第一个参数是管家会话', created[0]?.sessionId === 'session-butler1',
+    String(created[0]?.sessionId))
+  check('巡卡：patrol 里记成 created', data?.patrol?.[0]?.action === 'created',
+    JSON.stringify(data?.patrol?.[0]))
+  if (prev === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prev
+  rmSync(box, { recursive: true, force: true })
+}
+
 // —— 收尾：真实 board 一个字节没动 ——
 checkRealBoardUnchanged(REAL_BOARD, check)
 
