@@ -238,6 +238,7 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 | 5 | 贪吃蛇试点（3～4 会话，预算 5 元） | ⛔ 主动撤回 | 方向错了，c12/c13/c14 留在板上作记录 |
 | 6 | 收尾：README、验收单、踩坑归档 | ✅ 完成 | README 394 行、本文件（设计取舍与踩坑）、35 套测试 2429 条 |
 | 7 | 可分享：零路径推导、CLI 收进包、发布 | ✅ 完成 | 已推 `github.com/la1379/dsh-butler`，MIT，`npm pack` 14 个文件 |
+| 8 | 外部评审后的工程化收口 | 🔶 待开卡 | 见「已知短板」的优先级：E2E 主链路、prompt 桩改造、GitHub Actions、权限设计、拆大函数 |
 
 ## 能力边界（阶段 0 结论，来自本机已装插件源码，非官方 d.ts）
 
@@ -260,12 +261,15 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 
 | 验证项 | 结果 | 日期 |
 |---|---|---|
-| `node test/all.mjs` | 35 套全绿，2429 条断言 | 2026-12-02 |
-| 干净 clone 后跑全量 | 35 套全绿，2404 条（跳过 6 条，都是本机才有的东西） | 2026-12-02 |
-| `npm pack` 后解包真跑 | 14 个文件、198.9KB，`import` 出 25 个导出，`--self-check` 正常 | 2026-12-02 |
+| `node test/all.mjs` | **45 套全绿，3111 条断言** | 2026-12-12 |
+| 干净 clone 后跑全量 | 45 套全绿 3111 条，跳过 6 条（都是本机才有的东西：真板、会话目录） | 2026-12-12 |
+| `npm pack` 后解包真跑 | 14 个文件、249975 字节，SHA256 `649B0E5F…979A8073`；解包后 `工人守则.md` / `管家开机词.md` 文件名正常（`tar -tzf` 在 PowerShell 控制台显示成乱码是控制台编码问题，不是包坏了） | 2026-12-12 |
 | 真浏览器验收独立窗口 | 铺满 420×900、101 张卡、带 token 请求 200 / 不带 403 | 2026-12-02 |
 | 面板可读性 | 低于 4.5:1 的文字从 14 种降到 0，`measure-cjk` 51 error → 0 | 2026-12-02 |
 | 三套深色配色 + 标题栏拖动 | 早期版本，现已是五套 | 2026-10-29 |
+| GitHub Release | `v0.1.2` 已发，附件 digest 与本地 SHA256 一致 | 2026-12-12 |
+
+**注意**：`npm pack` 和干净 clone 这两项都是人手动跑的，没有 CI 兜着（见「已知短板」第 3 条）。
 
 ## 风险
 
@@ -481,7 +485,90 @@ c88 把 Host 白名单加进了 `fenced()`，只封了写侧；`/butler/panel-da
 - **代理报的东西自己复核**：这一天我独立写验证脚本复核了 t28（20 条断言）、t32（26 条断言）、t33（25 条断言）。t32 第一次复核 15 条失败，查出是我自己的测试脚本写错了会话目录名——**复核不只是信不信代理，也是检验自己**。
 - **给用户看的始终是数字和路径**：146 秒、9 万字符、58 个工具、31504 这个 PID，没有一句「差不多了」。本项目也保持这个：具体行数、断言数、文件大小、哈希值。
 
+## 已知短板（2026-12-12 外部评审，逐条实测核对过）
+
+v0.1.2 发出后收到一份十项评审。下面这张表是**核过之后**的版本：每条都自己量了，评审说错的当场改口径。
+
+| # | 短板 | 实测证据 | 量级 |
+|---|---|---|---|
+| 1 | 测试没在真浏览器里跑过 | `test/` 46 个 mjs 里 `playwright/puppeteer/jsdom/webdriver/cdp` 命中 0 | 大 |
+| 2 | 派卡默认最高权限，scope 只在事后抽查 | `index.js:1844` `dispatchDefaultPermission: 'danger-full-access'`；`watchPathInScopeWithDisk` 只在观察器里用（`index.js:1129`），派卡路径零拦截 | 大 |
+| 3 | 没有 CI、没有 lint、没有根 `package.json` | `.github/` 不存在；`.eslintrc*` / `eslint.config.js` / `.prettierrc*` / `.editorconfig` / `tsconfig.json` / `CONTRIBUTING.md` 全不存在 | 中（好补） |
+| 4 | 代码集中在超大函数里 | `index.js` 5566 行，`export function apply` 在 `:1807`，**这一个函数 3760 行**；`client.js` 3062 行里大写组件函数只有 `Panel`（`:772`）一个；`butler-cli.mjs` 的 `main` 在 `:1596`，585 行、22 个 `case` | 中 |
+| 5 | 全靠轮询，没有事件推送 | 面板 `setInterval(tick, 10000)`、结算 `SETTLE_INTERVAL_MS = 60_000`（`index.js:33`）、标题 `setInterval(report, 8000)`；全插件只订阅了 `ctx.on('approval/request')`（`index.js:5564`） | 中 |
+| 6 | 不跟宿主主题、没有无障碍 | `client.js` 里 `aria-` / `role=` / `tabIndex` 各 **0** 处；94 次 hex、**87 个不同色值**、5 套 `THEMES` 手写；`var(--` 0 次、`getComputedStyle` 0 次、`prefers-color-scheme` 无 | 中 |
+| 7 | `board.json` 没有格式版本号 | 顶层只有 `project/mainline/butler/cards/proposals/updated`；代码里 `"version"` 出现 0 次、`migrat` 0 次 | 中（越晚越贵） |
+| 8 | 安装升级靠手工 | 只能 `file:` 装；升级要先 `Remove-Item node_modules/dsh-butler-board` | 小（已知） |
+| 9 | 出错不出声 | 结算定时器 `catch { }` 静默吞（`index.js:4326`），注释写「这一轮没结算成，下一轮再来」；`console.error` 全文件 7 处；`audit/` 只记自动批准流水，不记错误；路由有 `/butler/api/state`、`/settle`，但都要 token，没有免鉴权探针 | 中 |
+| 10 | 文档缺对外的东西 | README 442 行，`![...](...)` 0 处、`<img>` 0 处；没有 CONTRIBUTING、没有 issue 模板、没有英文 | 小 |
+
+**评审说错的两条**（都要改口径）：
+
+- **「`panel-html.mjs` 的 496 条是读源码做字符串比对」——不对。** 它用 `new Function('window', clientSource)` 真执行组件，配一套假 react（`useState` 按 hook 序号存）/ 假 document / 假 fetch，断言里能驱动 `onClick`、数 POST 次数、查 toast 文案。**但结论仍然成立，而且病因比评审说的更难看**：那套假 window 自己实现了一个能用的 `prompt`——
+
+  ```js
+  let promptReply = '原因写这里'
+  globalThis.prompt = (message) => { ...; return promptReply }
+  ```
+
+  真 Electron 里 `window.prompt` 一调就抛 `prompt() is not supported.`，测试里它乖乖返回「原因写这里」。**测试不是没覆盖到，是替这个 bug 把坑填上了。** 所以最便宜的防复发不是先上 E2E，而是把桩改成抛错（几分钟），让「谁再引进原生 prompt」当场红。
+- **「没有日志文件」——半错。** `src/dsh-butler/audit-log.js` 确实在写 `audit/<YYYY-MM>.jsonl`，但只记自动批准和交接打标，不记错误。所以「出事只能靠人翻」这半句成立。
+
+**评审没提、我查出来的**：`dsh-butler` 这个 npm 包名**已经被别人占了**，而且占它的人做的也是 DSH 管家插件——
+
+```
+dsh-butler@0.10.4 | MIT | maintainers: fegnze <fegnze@outlook.com>
+Butler as a DeepSeek Harness plugin: extension discovery (butler.json),
+process hosting bound to the DSH App lifecycle, run observation...
+published a month ago by GitHub Actions
+```
+
+`dsh-butler-board` 反而空着（404）。所以「还没发 npm」不只是没发，是**发出去会撞名撞用途**。发 npm 之前必须先定：换名（带后缀）还是不走 npm 只发 GitHub Release 的 tgz。
+
+### 排出来的优先级
+
+| 序 | 做什么 | 为什么排这个位置 |
+|---|---|---|
+| 1 | 真浏览器主链路测试（加卡 → 派卡 → 打回 → 通过） | 唯一能防「3111 条全绿但按钮是死的」的办法，这个坑已经踩过一次。**用户 2026-12-12 拍板：可以加** |
+| 2 | GitHub Actions：push 跑 `node test/all.mjs` | 成本极低，堵「忘了跑测试就发版」。**用户拍板：可以加** |
+| 3 | 越界写盘流水记全（文件名 / 时间 / 卡号进 `audit/`） | **用户拍板不动权限**，改用事后可回溯。见下面「③ 的落地口径」 |
+| 4 | `window.prompt` 的桩改成抛错 | 几分钟的活，跟着第 1 条一起做 |
+| 5 | 拆 `apply` / `Panel` / `main` | 纯重构，没有新行为，得挑一个没有卡在跑的窗口做 |
+| 6 | 其余（事件推送、无障碍、主题变量、schema 版本、错误日志、截图、npm 改名） | 有空再干，不该跟上面抢位置 |
+
+### ③ 的落地口径：为什么「窄闸门」这条不能照原话实现
+
+用户给的方案是两步：先把越界流水记全，再给「批量删除 / 格式化」这类命令单独设一道「只拦这类、其余全放」的窄闸门，并拿 `AUTO_APPROVE_VETO` 当雏形参考。
+
+**第一步可行，第二步在 `danger-full-access` 会话里没有挂点。** 依据在 `index.js:5523-5528` 的注释和宿主行为：
+
+- 自动批准器挂在 `ctx.on('approval/request', ...)` 上，只有审批策略是 `ask` 时宿主才会发出这个事件；
+- 工人会话实测是 `permission/preset = danger-full-access`、`sandbox/mode = danger-full-access`、**`approval/policy = never`**（三处一起，见 2026-12-12 那次 186 次目录枚举的会话快照）；
+- 策略 `never` 时审批服务直接 `rejected`，**根本走不到监听器**。`AUTO_APPROVE_ESCALATE` / `AUTO_APPROVE_TEST` / `AUTO_APPROVE_VETO` 那套规则只在 `ask` 下才有机会跑。
+
+也就是说：**「不降权限」和「事前拦命令」是互斥的。** 事前拦要么靠沙箱（`workspace-write` 就是降权），要么靠 approval（要 `ask` 才会被叫醒）。全权限 + 不审批 = 插件拿不到任何拦截时机。
+
+所以第 3 条按用户拍板做成**事后可回溯**，拦不拦留到权限那条一起定：
+
+- 越界写盘的**文件名、发生时间、卡号**逐条进 `audit/<YYYY-MM>.jsonl`（现在只进 `card.watch.outOfScope` 的最近 8 个，板一改就覆盖，事后查不到）；
+- 同一轮里重复的越界不重复记，但**换卡、换文件、隔天**都要重新记一条；
+- 写审计失败不能影响结算，也不能把越界判成没发生。
+
+真正的「窄闸门」等哪天决定把工人降到 `workspace-write` + `approval=ask` 时再谈——那时候 `AUTO_APPROVE_VETO` 那套才有地方用。
+
 ## 更新记录
+
+- 2026-12-12：**用户拍板了三条，落成三张卡；同时纠正了一个「看起来能做」的做法**。三条决定：①真浏览器主链路测试可以加；②GitHub Actions 可以加；③**不动默认权限**，改用「越界流水记全」补强，事后能查能回溯。
+  - **纠正：给「批量删除/格式化」设窄闸门这条，在 `danger-full-access` 会话里没有挂点。** 依据是 `index.js:5523-5528` 的注释 + 会话快照：工人会话三件套是 `preset=danger-full-access` / `sandbox.mode=danger-full-access` / **`approval.policy=never`**；而 `autoApproveListener` 挂在 `ctx.on('approval/request')` 上，策略 `never` 时宿主直接 `rejected`，**事件根本不会发出来**。所以 `AUTO_APPROVE_VETO` 那套规则只可能在 `ask` 下生效——**「不降权限」与「事前拦命令」互斥**：事前拦要么靠沙箱降权，要么靠 approval 变 `ask`。这条已写进「③ 的落地口径」一节，免得以后有人照着「加个正则有那么难吗」的思路白改一遍。
+  - 拆卡时**把 `project.md` 从工人的 scope 里拿掉了**：三张卡并行改不同的源码文件（c109 前端 + 测试、c110 只有 `.github/`、c111 后端 + audit），共用 `project.md` 会互相盖。文档由管家写。
+
+- 2026-12-12：**外部评审十条逐条实测核对，并纠正评审说错的两条**。v0.1.2 发出后收到十项评审，我把每一条都自己量了一遍再落表，结论放在上面的「已知短板」一节（含证据行号、量化数字、排好的优先级），这里只记核对过程里值得留下的教训。
+  - **对上的九条**：测试无浏览器（`test/` 里 playwright/puppeteer/jsdom/cdp 命中 0）、默认 `danger-full-access` 且 scope 只事后抽查（`index.js:1844` + `:1129`）、无 CI 无 lint 无根 `package.json`、`apply` 一个函数 3760 行（`index.js:1807` 到文件尾）、`Panel` 一个组件扛全部界面（`client.js:772`）、三处轮询 10s/60s/8s、无障碍三个属性各 0 处且 87 个硬编码色值、`board.json` 无 `version`、README 442 行零截图。
+  - **纠正一：`panel-html.mjs` 不是字符串比对。** 它 `new Function('window', clientSource)` 真跑组件，有假 react/假 document/假 fetch，能驱动 `onClick` 数 POST。评审这个判断错了，但**它指向的问题是真的，而且更严重**：测试自己实现了一个返回「原因写这里」的 `window.prompt` 桩，把「Electron 里 prompt 必抛」这个真实环境差异**填平了**。3111 条全绿不是没覆盖，是假环境替 bug 兜了底。**教训：桩函数要按真实环境的失败行为写，不能按「能跑通」写。** 一个永远成功的桩比没有桩更危险——它会把缺失的覆盖伪装成覆盖。
+  - **纠正二：「没有日志文件」半错。** `audit-log.js` 在写 `audit/<YYYY-MM>.jsonl`，但只记自动批准和交接打标，不记错误；结算定时器 `catch { }`（`index.js:4326`）静默吞错。
+  - **评审漏了 npm 撞名**：`npm view dsh-butler` → `0.10.4`，维护者 `fegnze`，描述也是「Butler as a DeepSeek Harness plugin」；`dsh-butler-board` 反而 404 空着。发 npm 之前必须先决定换名还是只走 Release tgz，这条比评审列的都靠前。
+  - **事件通道确实存在，评审这条站得住**：在 `app.asar` 里捞到宿主自己用的 `ctx.on("agent/error")`、`ctx.on("agent/status")`，以及 `approval/asked`、`session/disposed` 等事件名。本插件只订了 `approval/request` 一个（`index.js:5564`），`inject` 是 `['webServer','connection']`。所以「宿主没有事件通道」这个早先的说法要收回，改成「有通道，我们只用了其中一个」。
+  - 尚未动手。**当日稍后用户已拍板**：①浏览器测试可加、②CI 可加、③不动权限改为越界流水记全（见上一条）。
 
 - 2026-12-12：**卡上点名 skill，工人就会去读（c108）**。病灶不是工人没能力：工人会话里**有**完整 skill 清单（36 个，`<system-reminder>` 里的 available_skills）、**也有** `skill` 工具（`{"name":"skill","description":"Load the full instructions for a skill..."}`），但 c107 那张卡的会话日志 135 帧里，工具调用是 `pwsh 89 / edit 53 / read 29 / grep 9 / write 9`，**`skill` 0 次**。卡上不点名、守则不提，它不会想到去翻。
   - 卡上新字段 `card.skills`（字符串数组）。`skillsBlockOf(card)` 拼出「## 这张卡点名的 skill / 动手前先用 `skill` 工具读一遍，**它不会自己加载** / - 名字」；空数组或没这个字段返回空串，老卡一个字符都不长。
