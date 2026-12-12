@@ -5,12 +5,14 @@
 // 于是问题全在派出去之后才暴露（前提写错、scope 漏了临时目录、兜底正文太干），
 // 只能 abort 重来。预览把要发出去的那段话原样摊开给人看、能改、点通过才真派。
 //
-// 这一套只验后端那一半，五件事：
+// 这一套只验后端那一半，八件事：
 //   1. 三段都进来：卡正文 + `## 范围` + 守则开头
 //   2. segments 三段按同一个分隔符拼起来，**正好等于** text
 //      （防止重构后 preview 和 dispatch 各拼一遍，拼出两种结果）
-//   3. 卡上没写 prompt → fromCardPrompt=false，且 segments.card 是那句兜底原文
-//   4. 卡上没写 scope → segments.scope 是空串，text 里没有 `## 范围`
+//   3. 卡上没写 prompt → fromCardPrompt=false、canDispatch=false，预览里走兜底
+//      给人看空态，但 dispatch 必须 ok:false 且一个会话都不建（硬闸门）
+//   4. 没写 scope 也不写 readScope → segments.scope 是空串，text 里没有 `## 范围`
+//   4b. scope / readScope 四种组合（只有可改 / 只有只读 / 两段都有 / 都空）的渲染
 //   5. 只读：调用前后 board.json 的 sha256 一模一样
 //   6. 卡不存在 → ok:false，error 里带卡号
 //   7. 只认 POST：GET /butler/api/preview 落 404
@@ -54,13 +56,26 @@ const CARDS = [
     prompt: '先看一眼再派：卡正文第一句。',
     scope: ['src/dsh-butler/index.js', 'test/dispatch-preview.mjs'],
   },
-  // 没写正文的卡：走兜底。
+  // 没写正文的卡：2026-12-12 起**不许派**（硬闸门）。预览仍然要能打开——
+  // 人要看见「你现在什么都没写」，所以这段继续走兜底，但 canDispatch 是 false。
   { id: 'c2', title: '没写正文的活', status: 'todo', scope: ['src/a.js'] },
   // 没写范围的卡：text 里不该有 `## 范围`。
   { id: 'c3', title: '没写范围的活', status: 'todo', prompt: '只有正文，没有范围。' },
   // 卡上写了一个不在 PERMISSION_PRESETS 里的档：预览要如实回显，
   // 让人当场看出「这张卡的档写错了」，而不是替它改成一个合法值。
   { id: 'c4', title: '权限档写错的活', status: 'todo', prompt: '权限档写错了。', permission: 'accept-edits' },
+  // —— 只读参考（readScope）四种组合，都要能看出差别 ——
+  // c5：只有 scope（老样子）。
+  { id: 'c5', title: '只有可改范围', status: 'todo', prompt: '只有 scope。', scope: ['src/a.js'] },
+  // c6：只有 readScope：第二段单独出现，第一段（只允许改动）一个都不出现。
+  { id: 'c6', title: '只有只读参考', status: 'todo', prompt: '只有 readScope。', readScope: ['docs/spec.md'] },
+  // c7：两段都有，顺序必须是「可改」在前、「只读」在后。
+  {
+    id: 'c7', title: '两段都有', status: 'todo', prompt: '两段都有。',
+    scope: ['src/b.js'], readScope: ['project.md', 'docs/'],
+  },
+  // c8：两段都空：一个字都不该长出来。
+  { id: 'c8', title: '两段都空', status: 'todo', prompt: '两段都空。' },
 ]
 const writeBoard = (cards = CARDS) =>
   writeFileSync(boardPath, JSON.stringify({ project: '预览测试', mainline: '派卡前先看一眼', cards }, null, 2) + '\n', 'utf8')
@@ -163,16 +178,42 @@ check('segments.rules 通用层在本仓库层前面（空行分隔）',
   JSON.stringify(String(seg.rules ?? '').slice(-160)))
 
 // ————————————————————————————————————————————————
-// 二、兜底正文
+// 二、没写正文：预览照样能打开，但**它不许派**（2026-12-12 硬闸门）
 // ————————————————————————————————————————————————
+// 兜底正文留着只为一件事：让人在审阅区看见「你现在什么都没写」。
+// 真派卡那条路不许拿它兜——以前工人收到「任务卡 c12：标题 / 目标是把这个活干完」，
+// 拿不到输入就跑到外面翻目录，最后照着一张同名的图干完了。
 r = await preview('c2')
 const pv2 = r.data ?? {}
 check('没写正文的卡：fromCardPrompt=false', pv2.fromCardPrompt === false, String(pv2.fromCardPrompt))
-check('没写正文的卡：segments.card 是那句兜底原文',
+check('没写正文的卡：canDispatch=false（预览里明确说这张卡派不出去）',
+  pv2.canDispatch === false, String(pv2.canDispatch))
+check('没写正文的卡：segments.card 是那句兜底原文（只给预览看）',
   pv2.segments?.card === fallbackBody(cardOf('c2')),
   JSON.stringify(String(pv2.segments?.card ?? '').slice(0, 80)))
 check('没写正文的卡：text 里也能看到兜底原文',
   String(pv2.text ?? '').includes(fallbackBody(cardOf('c2'))), '')
+
+// 真派：直接打 dispatch，必须被拒，而且**一个会话都不许建**。
+calls.length = 0
+const badDispatch = await hit('dispatch', { method: 'POST', body: { cardId: 'c2' } })
+check('没写正文的卡：dispatch 返回 ok:false', badDispatch.data?.ok === false, JSON.stringify(badDispatch.data).slice(0, 200))
+check('没写正文的卡：报错是那句人话（说清怎么办，不是只说「不能派」）',
+  String(badDispatch.data?.error ?? '').includes('这张卡没写正文，工人收到的只有一行标题'),
+  String(badDispatch.data?.error))
+check('没写正文的卡：报错里说了「先把要做的事写进卡里再派」',
+  String(badDispatch.data?.error ?? '').includes('先把要做的事写进卡里再派'), String(badDispatch.data?.error))
+check('没写正文的卡：sessionController.create 一次都没调', calls.length === 0, JSON.stringify(calls))
+check('没写正文的卡：HTTP 还是 200（业务失败不是服务器故障）', badDispatch.status === 200, String(badDispatch.status))
+
+// 对照：写了正文的同一张板，dispatch 照常成立——证明上面那条拒的不是「所有派卡都拒了」。
+calls.length = 0
+const goodDispatch = await hit('dispatch', { method: 'POST', body: { cardId: 'c3' } })
+check('对照：写了正文的卡 dispatch 成功', goodDispatch.data?.ok === true, JSON.stringify(goodDispatch.data).slice(0, 200))
+check('对照：写了正文的卡确实建了会话', calls.includes('create'), JSON.stringify(calls))
+// 卡 c3 被推成 doing 了，后面的断言还要读它，先把它改回去。
+writeBoard()
+calls.length = 0
 
 // ————————————————————————————————————————————————
 // 三、没范围就不该长出「## 范围」
@@ -183,6 +224,61 @@ check('没写范围的卡：segments.scope 是空串', pv3.segments?.scope === '
 check('没写范围的卡：text 里没有 `## 范围`',
   !String(pv3.text ?? '').includes('## 范围'), String(pv3.text ?? '').slice(0, 60))
 check('没写范围的卡：text 仍然由两段拼成', [pv3.segments?.card, pv3.segments?.rules].filter(Boolean).join(SEP) === pv3.text, '')
+
+// ————————————————————————————————————————————————
+// 三之二、scope / readScope 四种组合的渲染
+// ————————————————————————————————————————————————
+// 这一段是 `scopeBlockOf` 的正面规格：可改段、只读段、两段的顺序、都空时的空串。
+// 四种组合都断一遍，因为最容易错的是「只有只读段时把可改段也渲染成一个空标题」。
+const WRITE_HEAD = '这张卡**只允许改动**下面这些路径：'
+const READ_HEAD = '下面这些是**只读参考**，可以读，但一个字节都不许改：'
+
+// ① 只有 scope
+const onlyWrite = (await preview('c5')).data?.segments?.scope ?? ''
+check('只有 scope：段落里只有「只允许改动」那一段',
+  onlyWrite.includes(WRITE_HEAD) && !onlyWrite.includes(READ_HEAD), JSON.stringify(onlyWrite.slice(0, 160)))
+check('只有 scope：带上了 `## 范围` 标题', onlyWrite.startsWith('## 范围'), JSON.stringify(onlyWrite.slice(0, 40)))
+check('只有 scope：路径渲染成反引号子弹', onlyWrite.includes('- `src/a.js`'), JSON.stringify(onlyWrite.slice(0, 160)))
+
+// ② 只有 readScope：第二段单独出现，第一段一个字都不该有
+const onlyRead = (await preview('c6')).data?.segments?.scope ?? ''
+check('只有 readScope：段落里有「只读参考」那一段',
+  onlyRead.includes(READ_HEAD), JSON.stringify(onlyRead.slice(0, 160)))
+check('只有 readScope：**没有**「只允许改动」那一段（不长空标题）',
+  !onlyRead.includes(WRITE_HEAD), JSON.stringify(onlyRead.slice(0, 160)))
+check('只有 readScope：照样带 `## 范围` 标题', onlyRead.startsWith('## 范围'), JSON.stringify(onlyRead.slice(0, 40)))
+check('只有 readScope：路径渲染成反引号子弹', onlyRead.includes('- `docs/spec.md`'), JSON.stringify(onlyRead.slice(0, 160)))
+// 只有只读段时那句「别的文件可以读…回到上面这些路径继续」不该出现：
+// 「上面这些路径」指的是不许改的那批，拼上去自相矛盾。
+check('只有 readScope：不拼「回到上面这些路径继续」那句（它属于可改段）',
+  !onlyRead.includes('回到上面这些路径继续'), JSON.stringify(onlyRead.slice(-160)))
+
+// ③ 两段都有：顺序「可改」在前、「只读」在后
+const both = (await preview('c7')).data?.segments?.scope ?? ''
+check('两段都有：可改段和只读段都在',
+  both.includes(WRITE_HEAD) && both.includes(READ_HEAD), JSON.stringify(both.slice(0, 200)))
+check('两段都有：可改段在只读段**前面**（顺序不能反）',
+  both.indexOf(WRITE_HEAD) >= 0 && both.indexOf(WRITE_HEAD) < both.indexOf(READ_HEAD),
+  String(both.indexOf(WRITE_HEAD)) + ' vs ' + String(both.indexOf(READ_HEAD)))
+check('两段都有：两边的路径都在', both.includes('- `src/b.js`') && both.includes('- `project.md`') && both.includes('- `docs/`'),
+  JSON.stringify(both.slice(0, 240)))
+check('两段都有：`## 范围` 只出现一次', both.split('## 范围').length === 2, String(both.split('## 范围').length))
+check('两段都有：两个小标题各只出现一次',
+  both.split(WRITE_HEAD).length === 2 && both.split(READ_HEAD).length === 2, '')
+
+// ④ 两段都空：一个字节都不长（不能凭空长出 `## 范围`）
+const neither = (await preview('c8')).data?.segments?.scope ?? ''
+check('两段都空：segments.scope 是空串', neither === '', JSON.stringify(neither))
+check('两段都空：text 里没有 `## 范围`',
+  !String((await preview('c8')).data?.text ?? '').includes('## 范围'), '')
+
+// 兜底口径：拼出来的就是完整的——segments 用同一个分隔符拼回去必须正好等于 text。
+// 这条对 c7（两段都在）也断一次，防止「scope 段拼进 text 时被再包一层」。
+const pv7 = (await preview('c7')).data ?? {}
+check('两段都有时：segments 拼回去还是正好等于 text',
+  [pv7.segments?.card, pv7.segments?.scope, pv7.segments?.rules].filter(Boolean).join(SEP) === pv7.text, '')
+check('两段都有时：bytes 是 text 的 utf8 字节数',
+  pv7.bytes === Buffer.byteLength(String(pv7.text ?? ''), 'utf8'), String(pv7.bytes))
 
 // ————————————————————————————————————————————————
 // 四、只读：不写盘、不建会话

@@ -72,7 +72,14 @@ check('client.js 里有个口子判断（canDelete：未开 + 没 sessionId 才�
 check('client.js 里有排序键（STATUS_ORDER 五档）',
   /const STATUS_ORDER = \['doing', 'review', 'blocked', 'todo', 'done'\]/.test(clientSource))
 check('client.js 里有筛选档位键（dsh-butler:status）', /dsh-butler:status/.test(clientSource))
-check('client.js 里打回走 prompt(打回原因)', /window\.prompt\('打回原因'\)/.test(clientSource))
+// t47：宿主 Electron 把 prompt 换成了直接抛异常的桩，面板一个 window.prompt 都不许有——
+// 「打回」「发消息」改成卡内联输入条，就地摊开、填完才发。
+check('client.js 全文件一个 window.prompt 都没有',
+  !/window\s*\.\s*prompt/.test(clientSource), 'got=' + (clientSource.match(/window\s*\.\s*prompt/g) ?? []).length)
+check('client.js 里打回先摊输入条（openInline reject），不再直接发 post', (() => {
+  const at = clientSource.indexOf("onClick: () => openInline(card, 'reject')")
+  return at > 0
+})())
 check('client.js 里验收走 post(review)', /post\('review'/.test(clientSource))
 check('client.js 里归档走 call(archive)', /call\('archive'/.test(clientSource))
 check('client.js 里恢复走 call(unarchive)', /call\('unarchive'/.test(clientSource))
@@ -147,7 +154,7 @@ const react = {
 }
 
 // ————————————————————————————————————————————————
-// 四、假 document / localStorage / location / fetch / prompt
+// 四、假 document / localStorage / location / fetch / confirm
 // ————————————————————————————————————————————————
 // 记下挂到元素/文档上的监听器：右键封口那段要真调一次才验得出 preventDefault。
 const listeners = []
@@ -194,7 +201,12 @@ const board = {
     // c2：review + 有会话。验收闸正主，编辑条里要有「已收」。
     { id: 'c2', title: '待验收的卡', status: 'review', phase: '1', sessionId: 'session-rev00001', note: '等你点通过' },
     // c3：todo 账本卡（没 sessionId，有 plain）。验「账本卡随时能标已收」+ 说人话。
-    { id: 'c3', title: '没白话的老卡', status: 'todo', plain: '派出去的活能在面板里看见' },
+    // 它也是「卡上没写正文」和「只有只读参考、没有 scope」这两种空态的正主：
+    // 只读参考给了 readScope 却没给 scope，正好验 scopeBlockOf 第二段单独出现。
+    {
+      id: 'c3', title: '没白话的老卡', status: 'todo', plain: '派出去的活能在面板里看见',
+      readScope: ['project.md'],
+    },
     // c4：blocked 账本卡。验「卡住」档 + 空态以外的计数。
     { id: 'c4', title: '卡住的卡', status: 'blocked' },
     // c5：done 没归档。验 canArchive 只认 done：卡面和编辑条都该有「归档」。
@@ -216,10 +228,18 @@ const ARCH = board.cards.filter((card) => card.archivedAt)
 const RULES_STUB = '# 工人守则（面板桩）\n\n只做卡上那件事。'
 const fallbackBodyOf = (card) => `任务卡 ${card.id}：${card.title}\n\n目标是把这个活干完，干完写交接：干完什么、还剩什么、下一步是什么。`
 const scopeBlockOf = (card) => {
-  const list = Array.isArray(card.scope) ? card.scope.map((item) => String(item).trim()).filter(Boolean) : []
-  if (list.length === 0) return ''
-  return ['## 范围', '', '这张卡**只允许改动**下面这些路径：', '',
-    ...list.map((item) => '- `' + item + '`')].join('\n')
+  const listOf = (raw) => (Array.isArray(raw) ? raw.map((item) => String(item).trim()).filter(Boolean) : [])
+  const writeList = listOf(card.scope)
+  const readList = listOf(card.readScope)
+  if (writeList.length === 0 && readList.length === 0) return ''
+  const sections = []
+  if (writeList.length) {
+    sections.push(['这张卡**只允许改动**下面这些路径：', '', ...writeList.map((item) => '- `' + item + '`')].join('\n'))
+  }
+  if (readList.length) {
+    sections.push(['下面这些是**只读参考**，可以读，但一个字节都不许改：', '', ...readList.map((item) => '- `' + item + '`')].join('\n'))
+  }
+  return ['## 范围', '', sections.join('\n\n')].join('\n')
 }
 const previewPayload = (cardId) => {
   const card = board.cards.find((item) => item.id === cardId)
@@ -234,6 +254,8 @@ const previewPayload = (cardId) => {
     ok: true, cardId: card.id, title: card.title, status: card.status ?? 'todo',
     permission: String(card.permission || 'danger-full-access'),
     fromCardPrompt: Boolean(card.prompt),
+    // 跟 index.js 的 previewDispatch 同口径：卡正文空着就不能派。
+    canDispatch: String(card.prompt ?? '').trim().length > 0,
     bytes: Buffer.byteLength(full, 'utf8'),
     segments,
     text: full,
@@ -258,9 +280,7 @@ globalThis.fetch = async (url, init) => {
   return { json: async () => ({ ok: true, board, sessions: [] }) }
 }
 
-const promptCalls = []
-let promptReply = '原因写这里'
-globalThis.prompt = (message) => { promptCalls.push(String(message)); return promptReply }
+// confirm 桩留着：删卡 / 叫停两处的原生确认框没改（t47 只给它们各包了一层 try/catch）。
 let confirmReply = true
 // 记下每次 confirm 的文案：t46 之后卡面上也能删卡，两处都得是同一句问话。
 const confirmCalls = []
@@ -477,32 +497,85 @@ check('通过 body 只发 cardId + verdict', Object.keys(approveReq?.body ?? {})
 check('通过后给了一句回执（toast = 好了）', nodes().some((n) => text(n) === '好了'),
   JSON.stringify(nodes().filter((n) => text(n) === '好了').map(text)))
 
-// —— 点「打回」→ prompt('打回原因') → 拿返回值当 reason ——
+// —— t47：点「打回」不再弹窗，只就地摊开这一张卡的输入条 ——
+// 病根：宿主 Electron 把 prompt 换成抛异常的桩，「取返回值当原因」那一行一进去就抛，
+// 整个 onClick 断在那儿——一个请求都不发、一句 toast 都不弹，用户只看到「点了没反应」。
+// 现在：点「打回」= 只摊输入条；填好点「确认打回」才发一条 review。
+const rejectRowEl = () => rowOfTitle('待验收的卡')
+const textareasOf = (node) => (node ? walk(node).filter((n) => n.type === 'textarea') : [])
 await paint()
-promptCalls.length = 0
-promptReply = '跑偏了，重做'
 requests.length = 0
 await act(() => buttonOf('打回').props.onClick())
-const rejectReq = lastPost('review')
-check('点打回先问了 prompt', promptCalls.length === 1, JSON.stringify(promptCalls))
-check('prompt 的问法是「打回原因」', promptCalls[0] === '打回原因', String(promptCalls[0]))
-check('打回发了 POST api/review', rejectReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
+check('点打回不发任何 POST（先摊输入条，不直接发）',
+  requests.filter((r) => r.method === 'POST').length === 0,
+  JSON.stringify(requests.map((r) => r.method + ' ' + r.url)))
+const rejectArea1 = textareasOf(rejectRowEl())
+check('点打回后卡下面出现输入条（1 个输入框）', rejectArea1.length === 1, 'got=' + rejectArea1.length)
+check('输入条初值是空的', rejectArea1[0]?.props?.value === '',
+  JSON.stringify(rejectArea1[0]?.props?.value))
+check('输入条只说打回该说的一句话（提示里有「打回」）', text(rejectRowEl()).includes('写一句为什么打回'),
+  text(rejectRowEl()).slice(0, 200))
+check('输入条里就有「确认打回」「取消」两颗按钮',
+  buttonOf('确认打回') !== undefined && buttonOf('取消') !== undefined)
+check('同一时间只摊一张卡的输入条（别的卡底下没有输入框）',
+  textareasOf(rowOfTitle('带会话的在做卡')).length === 0
+  && textareasOf(rowOfTitle('没白话的老卡')).length === 0)
+check('输入条不挤进验收闸那个容器（那儿还是就「通过」「打回」两颗）',
+  buttonsOf(parentOf(buttonOf('通过'))).length === 2,
+  'got=' + buttonsOf(parentOf(buttonOf('通过'))).length)
+
+// —— 原因为空点「确认打回」：一个请求都不发，但得说一句（不许静默 return） ——
+requests.length = 0
+await act(() => buttonOf('确认打回').props.onClick())
+check('原因为空点确认打回：一个请求都不发',
+  requests.filter((r) => r.method === 'POST').length === 0,
+  JSON.stringify(requests.map((r) => r.method + ' ' + r.url)))
+check('原因为空点确认打回：toast 有字（打回得写一句原因）',
+  nodes().some((n) => text(n) === '打回得写一句原因'),
+  JSON.stringify(nodes().map(text).filter((t) => t.includes('打回')).slice(0, 4)))
+check('原因为空：输入条还开着（写过的字别跟着丢）', textareasOf(rejectRowEl()).length === 1)
+
+// —— 只填空白：也不发（trim 过再判空），同样留一句 toast ——
+await act(() => textareasOf(rejectRowEl())[0].props.onChange({ target: { value: '   ' } }))
+requests.length = 0
+await act(() => buttonOf('确认打回').props.onClick())
+check('原因只有空白：一个请求都不发',
+  requests.filter((r) => r.method === 'POST').length === 0,
+  JSON.stringify(requests.map((r) => r.method + ' ' + r.url)))
+check('原因只有空白：toast 也说「打回得写一句原因」',
+  nodes().some((n) => text(n) === '打回得写一句原因'))
+
+// —— 填上原因再点「确认打回」：发一条 POST review，body 就是填的那句 ——
+await act(() => textareasOf(rejectRowEl())[0].props.onChange({ target: { value: '跑偏了，重做' } }))
+check('输入条的值跟得上（改完再画还是那句）',
+  textareasOf(rejectRowEl())[0]?.props?.value === '跑偏了，重做',
+  JSON.stringify(textareasOf(rejectRowEl())[0]?.props?.value))
+requests.length = 0
+await act(() => buttonOf('确认打回').props.onClick())
+const rejectPosts = postTo('review')
+const rejectReq = rejectPosts[rejectPosts.length - 1]
+check('填完点确认打回：只发一条 POST', rejectPosts.length === 1, 'got=' + rejectPosts.length)
+check('打回打到 butler/api/review', String(rejectReq?.url ?? '').includes('butler/api/review'), rejectReq?.url)
 check('打回 body 带 cardId=c2', rejectReq?.body?.cardId === 'c2', String(rejectReq?.body?.cardId))
 check('打回 body 的 verdict=reject', rejectReq?.body?.verdict === 'reject', String(rejectReq?.body?.verdict))
-check('打回 body 带 prompt 里的原因', rejectReq?.body?.reason === '跑偏了，重做', String(rejectReq?.body?.reason))
+check('打回 body 的 reason 就是输入条里填的那句', rejectReq?.body?.reason === '跑偏了，重做',
+  String(rejectReq?.body?.reason))
+check('打回 body 只发 cardId + verdict + reason',
+  Object.keys(rejectReq?.body ?? {}).sort().join(',') === 'cardId,reason,verdict',
+  JSON.stringify(rejectReq?.body))
+check('打回成功后输入条收起', textareasOf(rejectRowEl()).length === 0)
 
-// prompt 返回 null：什么都不发
-await paint()
-promptReply = null
-requests.length = 0
+// —— 点「取消」：输入条收起，一个请求都不发 ——
 await act(() => buttonOf('打回').props.onClick())
-check('打回 prompt 返回 null：一个请求都不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
-// prompt 只回空白：也不发（代码里 trim 过再判空）
-promptReply = '   '
+await act(() => textareasOf(rejectRowEl())[0].props.onChange({ target: { value: '这句不要了' } }))
+check('取消前输入条是开着的', textareasOf(rejectRowEl()).length === 1)
 requests.length = 0
-await act(() => buttonOf('打回').props.onClick())
-check('打回只回空白：一个请求都不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
-promptReply = '原因写这里'
+await act(() => buttonOf('取消').props.onClick())
+check('点取消：一个请求都不发',
+  requests.filter((r) => r.method === 'POST').length === 0,
+  JSON.stringify(requests.map((r) => r.method + ' ' + r.url)))
+check('点取消：输入条收起', textareasOf(rejectRowEl()).length === 0)
+check('点取消：卡面「打回」还在（随时能再摊开）', buttonOf('打回') !== undefined)
 
 // ————————————————————————————————————————————————
 // 十、canMarkDone：编辑条按「有没有 sessionId / 是不是 review|done」给状态按钮
@@ -598,8 +671,8 @@ check('点「派出去」不发 dispatch（派前先看一眼，还没真派）'
 
 // —— 审阅区：摊开工人实际会收到的那段话 ——
 const c3PreviewRow = rowOfTitle('没白话的老卡')
-const c3Areas = previewAreasOf(c3PreviewRow)
-check('审阅区里有正文和范围两个输入框', c3Areas.length === 2, 'got=' + c3Areas.length)
+const c3Areas = textareasOf(c3PreviewRow)
+check('审阅区里有正文、范围、只读参考三个输入框', c3Areas.length === 3, 'got=' + c3Areas.length)
 check('正文框是多行（rows 9 左右）', Number(c3Areas[0]?.props?.rows) >= 8, String(c3Areas[0]?.props?.rows))
 check('正文框初值是卡上的 prompt（c3 没写，空着）', c3Areas[0]?.props?.value === '',
   JSON.stringify(c3Areas[0]?.props?.value))
@@ -609,13 +682,31 @@ check('兜底正文原文摊出来了（任务卡 c3：没白话的老卡…）'
   text(c3PreviewRow).includes('任务卡 c3：没白话的老卡'))
 check('范围框初值是卡的 scope（c3 没有，空着）', c3Areas[1]?.props?.value === '',
   JSON.stringify(c3Areas[1]?.props?.value))
-check('范围下面说清楚「改完会存进卡里」', text(c3PreviewRow).includes('这是卡的 scope，改完会存进卡里'))
+check('只读参考框初值是卡的 readScope（c3 是 project.md）',
+  c3Areas[2]?.props?.value === 'project.md', JSON.stringify(c3Areas[2]?.props?.value))
+check('只读参考框是多行但比正文矮（rows 3~5）',
+  Number(c3Areas[2]?.props?.rows) >= 2 && Number(c3Areas[2]?.props?.rows) <= 6,
+  String(c3Areas[2]?.props?.rows))
+check('范围下面说清楚「只许改、改完会存进卡里」',
+  text(c3PreviewRow).includes('这是卡的 scope（只许改这些），改完会存进卡里'))
+check('只读参考下面说清楚「可以读但不许改」',
+  text(c3PreviewRow).includes('这是卡的 readScope（只读参考），改完会存进卡里'))
 check('审阅区把守则段单独标出来', text(c3PreviewRow).includes('工人守则.md（通用，改它会影响所有卡）'))
 check('守则全文摊出来了', text(c3PreviewRow).includes('只做卡上那件事。'))
 check('审阅区显示工人会收到多少字', /工人会收到 \d+ 字/.test(text(c3PreviewRow)), text(c3PreviewRow).slice(0, 120))
 check('审阅区显示这次用的权限档', text(c3PreviewRow).includes('权限 danger-full-access'))
 check('审阅区里有「通过并派出去」和「取消」',
   previewGoBtn() !== undefined && buttonOf('取消') !== undefined)
+
+// —— 闸门：卡没写正文时，「通过并派出去」是灰的 + 一行红字 ——
+// 后端 dispatch 也会拒（同一个 canDispatch），面板先挡住省一趟白跑。
+// 放在「取消」之前测：那时候审阅区还开着，按钮还在树里。
+check('正文空着时「通过并派出去」是禁用的', previewGoBtn()?.props?.disabled === true,
+  JSON.stringify(previewGoBtn()?.props?.disabled))
+check('正文空着时给了一行红字说清怎么办',
+  text(c3PreviewRow).includes('这张卡没写正文，工人收到的只有一行标题。先把要做的事写进卡里再派。'))
+check('正文空着时一次 dispatch 都没发', postTo('dispatch').length === 0,
+  JSON.stringify(requests.map((r) => r.url)))
 
 // —— 审阅区还开着的时候，卡面上那颗「派出去」不重复渲染 ——
 check('审阅区开着时卡面上不再有「派出去」（要派点审阅区里那颗）',
@@ -626,18 +717,26 @@ check('审阅区开着时卡面上不再有「派出去」（要派点审阅区�
 requests.length = 0
 await act(() => buttonOf('取消').props.onClick())
 check('点「取消」不发任何请求', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
-check('点「取消」审阅区收起', previewAreasOf(rowOfTitle('没白话的老卡')).length === 0)
+check('点「取消」审阅区收起', textareasOf(rowOfTitle('没白话的老卡')).length === 0)
 check('取消后卡面「派出去」回来了', dispatchBtnOf(rowOfTitle('没白话的老卡')) !== undefined)
 
 // —— 回来重新打开，改正文和范围，点「通过并派出去」→ 先 board 再 dispatch ——
 await act(() => dispatchBtnOf(rowOfTitle('没白话的老卡')).props.onClick())
-const editAreas = previewAreasOf(rowOfTitle('没白话的老卡'))
+const editAreas = textareasOf(rowOfTitle('没白话的老卡'))
 await act(() => editAreas[0].props.onChange({ target: { value: '改过的卡正文' } }))
-await act(() => previewAreasOf(rowOfTitle('没白话的老卡'))[1].props.onChange({ target: { value: 'src/a.js\nstate_tmp/' } }))
-const typedAreas = previewAreasOf(rowOfTitle('没白话的老卡'))
+check('正文填上之后「通过并派出去」不再是禁用',
+  previewGoBtn()?.props?.disabled === false || previewGoBtn()?.props?.disabled === undefined,
+  JSON.stringify(previewGoBtn()?.props?.disabled))
+check('正文填上之后那行红字消失',
+  !text(rowOfTitle('没白话的老卡')).includes('工人收到的只有一行标题'))
+await act(() => textareasOf(rowOfTitle('没白话的老卡'))[1].props.onChange({ target: { value: 'src/a.js\nstate_tmp/' } }))
+await act(() => textareasOf(rowOfTitle('没白话的老卡'))[2].props.onChange({ target: { value: 'project.md\ndocs/\n' } }))
+const typedAreas = textareasOf(rowOfTitle('没白话的老卡'))
 check('正文框改完值跟上了', typedAreas[0]?.props?.value === '改过的卡正文', JSON.stringify(typedAreas[0]?.props?.value))
 check('范围框改完值跟上了', typedAreas[1]?.props?.value === 'src/a.js\nstate_tmp/',
   JSON.stringify(typedAreas[1]?.props?.value))
+check('只读参考框改完值跟上了', typedAreas[2]?.props?.value === 'project.md\ndocs/\n',
+  JSON.stringify(typedAreas[2]?.props?.value))
 requests.length = 0
 await act(() => previewGoBtn().props.onClick())
 const goBoard = lastPost('board')
@@ -653,6 +752,12 @@ check('存卡的 body 里 c3 的 prompt 是改过的正文',
 check('存卡的 body 里 c3 的 scope 按行拆回数组',
   JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.scope) === '["src/a.js","state_tmp/"]',
   JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.scope))
+check('存卡的 body 里 c3 的 readScope 也按行拆回数组（空行被丢掉）',
+  JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.readScope) === '["project.md","docs/"]',
+  JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.readScope))
+check('存卡的 body 里 scope 和 readScope 是两份，没糊在一起',
+  JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.scope) !==
+    JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.readScope), '')
 check('存卡不带 replaceCards（局部更新，别的卡原样留着）', goBoard?.body?.replaceCards === undefined,
   String(goBoard?.body?.replaceCards))
 check('dispatch body 只带 cardId=c3', (() => {
@@ -660,7 +765,7 @@ check('dispatch body 只带 cardId=c3', (() => {
   return keys.join(',') === 'cardId' && goDispatch?.body?.cardId === 'c3'
 })(), JSON.stringify(goDispatch?.body))
 check('派完给了一句回执（toast = 好了）', nodes().some((n) => text(n) === '好了'))
-check('派完审阅区收起', previewAreasOf(rowOfTitle('没白话的老卡')).length === 0)
+check('派完审阅区收起', textareasOf(rowOfTitle('没白话的老卡')).length === 0)
 
 // ————————————————————————————————————————————————
 // 十一、canArchive 只认 done；isArchived 认 archivedAt

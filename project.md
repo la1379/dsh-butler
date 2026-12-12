@@ -483,6 +483,17 @@ c88 把 Host 白名单加进了 `fenced()`，只封了写侧；`/butler/panel-da
 
 ## 更新记录
 
+- 2026-12-12：**空正文的卡不许派 + scope 分「可改 / 只读参考」两段（c106）**。病灶：`workerFallbackBody` 在 `card.prompt` 为空时造「任务卡 X：标题 / 目标是把活干完」，工人拿到一行标题就跑到别的目录翻材料（实测有工人跑了 186 次目录枚举，撞上一张同名作业的图就照着干）。
+  - 硬闸门 `src/dsh-butler/index.js:2921-2928`：`dispatch` 拼正文之前先 trim，空就直接 `return { ok: false, cardId, error: '这张卡没写正文，工人收到的只有一行标题。先把要做的事写进卡里再派。' }`，**一个会话都不建**。`workerFallbackBody` / `composeWorkerText` 里那句兜底保留，但只服务预览（预览要能显示空态）；`composeWorkerText` 新增 `canDispatch: fromCardPrompt`，面板据此禁用「通过并派出去」并给一行红字。
+  - `scopeBlockOf` `src/dsh-butler/index.js:4455-4493`：新字段 `card.readScope`（数组，与 `scope` 同构）。两段都空仍返回空串（不长空标题）；只有只读段时第二段单独出现，且**不追加**「回到上面这些路径继续」那句（加了就自相矛盾）。`composeWorkerText` 的 `bytes` / `segments.scope` 仍按拼出来的整段算。
+  - 面板 `src/dsh-butler/client.js`：派前审阅区 scopeBox 下面加 `readScopeBox`（只读参考，一行一个路径），`openPreview` / `confirmDispatch` 一起读写 `readScopeText`。
+  - CLI 两份逐字相同（`scripts/butler.mjs` 与 `src/dsh-butler/butler-cli.mjs`，SHA256 都是 `F5731C09FD5418124AD881C2EB13494C6DA9FC7FCC8E44714DDDF7BFE7CA5534`）加 `add --read-scope`：可重复给多次，也可逗号分隔；`--help` 里写清了两种写法。
+  - 测试：dispatch-preview 56 / card-permission 36 / workspace-cwd 27 / watch-alert 120 / settle 141 / cli-permission 48 / panel-html 491 / cli-portable 30 / preset 42。`node test/all.mjs` → **45 套全绿，共 3074 条断言**（改前 45 套 2996 条）。夹具补 `prompt` 的：card-permission / workspace-cwd / watch-alert / settle / cli-permission / preset。
+  - **反向验证（卡里要求的那一次）**：把 `src/dsh-butler/index.js:2922` 的 `if (!cardPromptText.trim())` 改成 `if (false && !cardPromptText.trim())` → `node test/dispatch-preview.mjs` 红 4 条（dispatch 返回 `ok:true` 且真建了会话、error `undefined`、`sessionController.create` 调了 1 次）。改回后 56 条全绿，`index.js` SHA256 回到 `92C13F5143B97666920EACA1B35B1477CD00F18F14889DA36D24E94E89A010FC`。
+  - 手工验收（卡里第 2 条）：不能打正在跑的 DSH（那边的 `index.js` 还是旧代码），改用 `state_tmp/_probe_dispatch_gate.mjs` 把真 `board.json` 拷到临时目录、`apply({ boardPath, workspaceCwd, dispatchDefaultPermission:'danger-full-access', settleIntervalMs:0 })` 起真 handler 打 `POST /butler/api/dispatch {cardId:'t8'}`。真板 32 张卡里 **30 张没有 prompt**，`t8` 实测返回 `HTTP 200 {"ok":false,"cardId":"t8","error":"这张卡没写正文，工人收到的只有一行标题。先把要做的事写进卡里再派。"}`，`sessionController.create` 调用次数 0，board 一个字节没写。
+  - **`index.js` 是服务端，必须整进程重启 DSH 才生效**（touch 文件不算）；`client.js` 刷新页面就行。同步已跑：`sync-plugin.ps1` 13 个文件哈希全一致，`check-install.mjs --profile desktop` 四处包名一致。
+  - 遗留（不是 bug，是闸门的直接后果）：真板上那 30 张没 prompt 的老卡现在派不出去，得人补正文；按卡里要求没有批量补。
+  - 已知偶发：`test/board-lock.mjs` 的「对照：不加锁确实会丢卡」是竞态对照项（不是验收项）。实测（2026-12-12）在 c106 之前的 `8aaaf70` 上单跑三次是「红、红、全绿」，本轮改动同样红过；不是本次回归，但「单跑必全绿」这个经验结论不成立——它本来就是靠调度抖动证明一件事的实验，红不红取决于机器当时忙不忙。
 - 2026-10-29：开工。骨架 + 锁定口径 + 侦察结论；`src/dsh-butler` 四文件写完，离线冒烟全绿；git 首提交。
 - 2026-10-29 晚：确认插件热重载对宿主半边有效（改完 index.js 后 /butler/panel 与 /butler/panel-data 在运行中的 63275 上实测 200，没重启）；但桌面壳吃掉 Ctrl+R，前端那半刷不了。结论：**独立窗口 /butler/panel 当主界面**，浏览器里刷新随便按，还能拖出 DSH。
 - 2026-10-29：管家 CLI 落地（写卡/改状态/交接档），看板改成真实状态；独立窗口 /butler/panel 在运行中的 63275 上可用

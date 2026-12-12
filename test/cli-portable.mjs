@@ -161,6 +161,39 @@ const legacy = cliHash(LEGACY_COPY)
 check('插件包那份与 scripts/butler.mjs 逐字相同', packaged === legacy,
   packaged.slice(0, 12) + ' vs ' + legacy.slice(0, 12) + '（改了一边，另一边也要改）')
 
+// —— 10. add --read-scope：真跑一次，写进卡的是 readScope 数组 ——
+// 只验「帮助里写了」不算数：选项名拼错、值被当成标题吃掉，都是那种
+// 「跑起来不报错但卡上什么都没有」的错法，只有读回 board.json 才看得见。
+const readScopeBoard = () => JSON.parse(readFileSync(join(wsA, 'board.json'), 'utf8'))
+const beforeWsA = readScopeBoard().cards.length
+// ① 可重复给
+const addRepeat = runCli(CLI_SRC, ['add', '带只读参考的卡', '--read-scope', 'project.md', '--read-scope', 'docs/'], { cwd: wsA })
+check('add --read-scope 重复给：退出码 0', addRepeat.status === 0, 'exit=' + String(addRepeat.status) + ' ' + out(addRepeat).slice(0, 200))
+check('add --read-scope 重复给：加了一张卡', readScopeBoard().cards.length === beforeWsA + 1, String(readScopeBoard().cards.length))
+const newCard = readScopeBoard().cards.at(-1)
+check('add --read-scope 重复给：卡上是 readScope 数组，两项都在',
+  JSON.stringify(newCard?.readScope) === '["project.md","docs/"]', JSON.stringify(newCard?.readScope))
+check('add --read-scope：标题没被选项吃掉', newCard?.title === '带只读参考的卡', String(newCard?.title))
+check('add --read-scope：没顺手往 scope 里塞东西', newCard?.scope === undefined, JSON.stringify(newCard?.scope))
+// ② 逗号分隔一次给
+const addComma = runCli(CLI_SRC, ['add', '逗号分隔的卡', '--read-scope', 'a.md,b/, c.txt'], { cwd: wsA })
+check('add --read-scope 逗号分隔：退出码 0', addComma.status === 0, 'exit=' + String(addComma.status))
+check('add --read-scope 逗号分隔：拆成三项（含空格也去掉）',
+  JSON.stringify(readScopeBoard().cards.at(-1)?.readScope) === '["a.md","b/","c.txt"]',
+  JSON.stringify(readScopeBoard().cards.at(-1)?.readScope))
+// ③ 不给这个选项：卡上不该长出空数组（没有这个键 = 没有只读参考）
+const addPlain = runCli(CLI_SRC, ['add', '没有只读参考的卡'], { cwd: wsA })
+check('add 不给 --read-scope：卡上不长 readScope 字段',
+  addPlain.status === 0 && readScopeBoard().cards.at(-1)?.readScope === undefined,
+  JSON.stringify(readScopeBoard().cards.at(-1)?.readScope))
+// ④ 帮助里得写清楚怎么用（可重复 / 逗号都行，且说清它跟 scope 不是一回事）
+const helpText = out(runCli(CLI_SRC, ['--help'], { cwd: wsA }))
+check('--help 里写了 --read-scope', helpText.includes('--read-scope'), '')
+check('--help 说清 --read-scope 可重复或逗号分隔',
+  /可重复/.test(helpText) && /逗号/.test(helpText), '')
+check('--help 说清 --read-scope 是「能读、不许改」',
+  helpText.includes('一个字节都不许改'), '')
+
 // 收尾：临时目录整棵删掉（scratch 下面全是这次造的，不碰别处）。
 try {
   rmSync(scratch, { recursive: true, force: true })

@@ -2907,6 +2907,26 @@ export function apply(ctx, rawConfig = {}) {
         }
       }
 
+      // 硬闸门（2026-12-12）：**卡正文为空就不许派。**
+      //
+      // 病根实测：以前这里 `card.prompt || workerFallbackBody(card)` 会兜一句
+      // 「任务卡 c12：标题 / 目标是把这个活干完」，工人收到一行标题加一句废话，
+      // 自然会跑到外面去找输入——有一次为了找一个不存在的作业要求跑了 186 次
+      // 目录枚举，最后在别的文件夹里撞上一张同名作业的图就照着干了。
+      // 兜底不是「让派卡不至于失败」，是**把一张没写完的卡伪装成写完了的卡**。
+      //
+      // 位置：放在建会话之前，且在任何写盘之后（提议转卡已经落盘，那张卡
+      // 确实存在了，只是不能派——这没问题，人要的是「卡在板上，补完正文再派」）。
+      // 一句话说清怎么办，别只说「不能派」。
+      const cardPromptText = typeof card.prompt === 'string' ? card.prompt : ''
+      if (!cardPromptText.trim()) {
+        return {
+          ok: false,
+          cardId: card.id,
+          error: '这张卡没写正文，工人收到的只有一行标题。先把要做的事写进卡里再派。',
+        }
+      }
+
       // 派出去的会话拿到的是「卡的正文 + 范围 + 工人守则」。
       //
       // 拼法抽在 composeWorkerText 里（和 POST butler/api/preview 共用一个实现）：
@@ -3079,7 +3099,7 @@ export function apply(ctx, rawConfig = {}) {
     if (!card) return { ok: false, error: '板上没有这张卡：' + cardId }
 
     const rules = await readWorkerRules(boardPath).catch(() => '')
-    const { text, bytes, fromCardPrompt, segments } = composeWorkerText(card, rules)
+    const { text, bytes, fromCardPrompt, canDispatch, segments } = composeWorkerText(card, rules)
 
     // clean() 就是模块顶上那个（跟 dispatch 里判权限用的是同一个），
     // 别再在函数里定义一个同名局部的——两份清洗规则迟早会飘。
@@ -3097,6 +3117,10 @@ export function apply(ctx, rawConfig = {}) {
       permission,
       agentPreset,
       fromCardPrompt,
+      // canDispatch：这张卡现在能不能真派出去（跟 dispatch 的硬闸门同源）。
+      // 面板拿它禁用「通过并派出去」并显红字，不用自己再判一遍 prompt 空不空——
+      // 两处各判一遍迟早飘，那时按钮能点、点了被后端拒，人只会觉得「面板坏了」。
+      canDispatch,
       bytes,
       segments,
       text,
@@ -4429,20 +4453,43 @@ export function apply(ctx, rawConfig = {}) {
    * 「那这个算不算」，拿到白名单就知道边界在哪。
    */
   const scopeBlockOf = (card) => {
-    const raw = card?.scope
-    if (!Array.isArray(raw)) return ''
-    const list = raw.map((item) => String(item ?? '').trim()).filter(Boolean)
-    if (!list.length) return ''
-    return [
-      '## 范围',
-      '',
-      '这张卡**只允许改动**下面这些路径：',
-      '',
-      ...list.map((item) => '- `' + item + '`'),
-      '',
-      '别的文件可以读（不看代码没法干活），但**读到就够了**——需要改的话先停下，',
-      '在交接里写一句「这里也有问题」，然后回到上面这些路径继续。',
-    ].join('\n')
+    const listOf = (raw) => {
+      if (!Array.isArray(raw)) return []
+      return raw.map((item) => String(item ?? '').trim()).filter(Boolean)
+    }
+    const writeList = listOf(card?.scope)
+    // 只读参考（readScope）：跟 scope 同构的一份路径清单，但语义相反——
+    // 这些路径**可以读、一个字节都不许改**。为什么要单列：以前只有一份
+    // 「只允许改动」清单，卡上想点名「这几个文件是参考，读它们别动它们」
+    // 时无处可写，只能在正文里用嘴说，工人拿到的是散文不是边界。
+    const readList = listOf(card?.readScope)
+    // 两份都空就一个字都不拼：不能凭空给老卡长出范围和标题。
+    if (!writeList.length && !readList.length) return ''
+    const bullet = (item) => '- `' + item + '`'
+    const sections = []
+    if (writeList.length) {
+      sections.push(
+        '这张卡**只允许改动**下面这些路径：\n\n' + writeList.map(bullet).join('\n'),
+      )
+    }
+    // 只有 readScope 时这一段单独出现（上面那段不出现），标题照旧是 `## 范围`。
+    if (readList.length) {
+      sections.push(
+        '下面这些是**只读参考**，可以读，但一个字节都不许改：\n\n' + readList.map(bullet).join('\n'),
+      )
+    }
+    const lines = ['## 范围', '', sections.join('\n\n')]
+    // 收尾这两行是写白名单的补充说明（「白名单之外的可以读、读到就够了」），
+    // 只有在写了可改路径时才说得通：只有只读段时「回到上面这些路径继续」
+    // 指的就是不许改的那批，拼上去会自相矛盾。
+    if (writeList.length) {
+      lines.push(
+        '',
+        '别的文件可以读（不看代码没法干活），但**读到就够了**——需要改的话先停下，',
+        '在交接里写一句「这里也有问题」，然后回到上面这些路径继续。',
+      )
+    }
+    return lines.join('\n')
   }
 
   /**
@@ -4467,10 +4514,17 @@ export function apply(ctx, rawConfig = {}) {
    * preview 路由也用它，不再自己拼一遍。
    */
   const composeWorkerText = (card, rules) => {
-    // 这里保持 dispatch 原来的判定（`card.prompt || 兜底`），空串照旧走兜底，
-    // 不改成 trim 后再判——那会让「卡上写了一堆空格」的老行为变掉。
-    const fromCardPrompt = Boolean(card.prompt)
-    const cardBody = card.prompt || workerFallbackBody(card)
+    // 判定口径跟 dispatch 的硬闸门**必须同一把尺子**：去掉首尾空白之后还有东西
+    // 才算「写了正文」。写一串空格跟一个字没写对工人是一回事——他收到的都是一行
+    // 空行。所以这里也按 trim 判，`fromCardPrompt` 同时就是 `canDispatch`：
+    // 面板拿它决定那颗「通过并派出去」按钮能不能点，后端拿同一处判定拦派卡。
+    //
+    // 兜底正文（workerFallbackBody）保留，但**只在预览里出现**：预览要能显式告诉人
+    // 「你现在什么都没写，工人会收到下面这句废话」，空态才有意义。真派卡那条路
+    // 在 dispatch 里已经被闸门挡住，走不到这里。
+    const promptText = String(card.prompt ?? '')
+    const fromCardPrompt = promptText.trim().length > 0
+    const cardBody = fromCardPrompt ? promptText : workerFallbackBody(card)
     const scopeText = scopeBlockOf(card)
     const rulesText = String(rules ?? '')
     const segments = { card: cardBody, scope: scopeText, rules: rulesText }
@@ -4481,6 +4535,8 @@ export function apply(ctx, rawConfig = {}) {
       text,
       bytes: Buffer.byteLength(text, 'utf8'),
       fromCardPrompt,
+      // 能不能派：跟 dispatch 闸门同源，面板据此禁用「通过并派出去」。
+      canDispatch: fromCardPrompt,
       segments,
     }
   }

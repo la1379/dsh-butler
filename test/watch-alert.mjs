@@ -184,7 +184,7 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
     toolCall('edit', { file_path: WS + '\\src\\dsh-butler\\index.js', old_string: 'a', new_string: 'b' }),
     toolCall('write', { file_path: WS + '\\scripts\\butler.mjs', content: 'x' }),
   ])
-  const box = makeSandbox([{ id: 'c1', title: '跑偏的活', status: 'doing', sessionId: 'session-watch1', scope: IN_SCOPE }], { log })
+  const box = makeSandbox([{ id: 'c1', title: '跑偏的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1', scope: IN_SCOPE }], { log })
   const host = makeHost(box)
   const r = await host.hit('settle')
   check('越界：路由返回 ok', r.data?.ok === true, JSON.stringify(r.data?.error))
@@ -230,7 +230,7 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
     toolCall('read', { file_path: WS + '\\test\\watch.mjs' }),
     toolCall('edit', { file_path: WS + '\\src\\dsh-butler\\index.js', old_string: 'a', new_string: 'b' }),
   ])
-  const box = makeSandbox([{ id: 'c1', title: '干得好好的', status: 'doing', sessionId: 'session-watch1', scope: IN_SCOPE }], { log })
+  const box = makeSandbox([{ id: 'c1', title: '干得好好的', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1', scope: IN_SCOPE }], { log })
   const host = makeHost(box)
   const r = await host.hit('settle')
   check('正常：watch.level 是 ok', cardOf(box.boardPath, 'c1').watch?.level === 'ok',
@@ -417,7 +417,7 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
 // —— 5. 没有管家：不推，但说清为什么 ——
 {
   const log = runningLog([toolCall('write', { file_path: WS + '\\别的\\地方.mjs', content: 'x' })])
-  const box = makeSandbox([{ id: 'c1', title: '没有管家的工区', status: 'doing', sessionId: 'session-watch1', scope: IN_SCOPE }], { log, butler: null })
+  const box = makeSandbox([{ id: 'c1', title: '没有管家的工区', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1', scope: IN_SCOPE }], { log, butler: null })
   const host = makeHost(box)
   const r = await host.hit('settle')
   check('没管家：仍然算出一条 alert', (r.data?.alerts ?? []).length === 1, JSON.stringify(r.data?.alerts))
@@ -432,7 +432,7 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
 // —— 6. 宿主没提供 sessionController：不推，也不许崩 ——
 {
   const log = runningLog([toolCall('write', { file_path: WS + '\\别的\\地方.mjs', content: 'x' })])
-  const box = makeSandbox([{ id: 'c1', title: '宿主没控制器', status: 'doing', sessionId: 'session-watch1', scope: IN_SCOPE }], { log })
+  const box = makeSandbox([{ id: 'c1', title: '宿主没控制器', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1', scope: IN_SCOPE }], { log })
   const host = makeHost(box, { withController: false })
   const r = await host.hit('settle')
   check('没控制器：路由不崩（ok:true）', r.data?.ok === true, JSON.stringify(r.data?.error))
@@ -445,10 +445,10 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
 // —— 7. 并发上限：派满 3 张，第 4 张被拒 ——
 {
   const cards = [
-    { id: 'c1', title: '在跑的活一', status: 'doing', sessionId: 's1' },
-    { id: 'c2', title: '在跑的活二', status: 'doing', sessionId: 's2' },
-    { id: 'c3', title: '在跑的活三', status: 'doing', sessionId: 's3' },
-    { id: 'c4', title: '排队想派的活', status: 'todo' },
+    { id: 'c1', title: '在跑的活一', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 's1' },
+    { id: 'c2', title: '在跑的活二', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 's2' },
+    { id: 'c3', title: '在跑的活三', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 's3' },
+    { id: 'c4', title: '排队想派的活', status: 'todo', prompt: '把这件事干完，干完写交接。' },
   ]
   const box = makeSandbox(cards)
   const host = makeHost(box)
@@ -468,9 +468,9 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
 // —— 8. 重新派一张正在做的卡，不算自己占名额 ——
 {
   const cards = [
-    { id: 'c1', title: '在跑的活一', status: 'doing', sessionId: 's1' },
-    { id: 'c2', title: '在跑的活二', status: 'doing', sessionId: 's2' },
-    { id: 'c3', title: '要重派的活', status: 'doing', sessionId: 's3' },
+    { id: 'c1', title: '在跑的活一', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 's1' },
+    { id: 'c2', title: '在跑的活二', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 's2' },
+    { id: 'c3', title: '要重派的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 's3' },
   ]
   const box = makeSandbox(cards)
   const host = makeHost(box)
@@ -485,10 +485,10 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
 // —— 9. maxConcurrentDoing = 0 → 不限（老行为） ——
 {
   const cards = [
-    { id: 'c1', title: '在跑的活一', status: 'doing', sessionId: 's1' },
-    { id: 'c2', title: '在跑的活二', status: 'doing', sessionId: 's2' },
-    { id: 'c3', title: '在跑的活三', status: 'doing', sessionId: 's3' },
-    { id: 'c4', title: '第四张', status: 'todo' },
+    { id: 'c1', title: '在跑的活一', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 's1' },
+    { id: 'c2', title: '在跑的活二', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 's2' },
+    { id: 'c3', title: '在跑的活三', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 's3' },
+    { id: 'c4', title: '第四张', status: 'todo', prompt: '把这件事干完，干完写交接。' },
   ]
   const box = makeSandbox(cards)
   const host = makeHost(box, { extraConfig: { maxConcurrentDoing: 0 } })
@@ -503,7 +503,7 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
 // 这是最大的缺口：settle 把卡从 doing 结算成 review 的那一刻，管家会话收不到
 // 任何消息，只能人肉轮询 board 或者等人来问。
 {
-  const box = makeSandbox([{ id: 'c76', title: '加主动提醒', status: 'doing', sessionId: 'session-watch1' }], {
+  const box = makeSandbox([{ id: 'c76', title: '加主动提醒', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1' }], {
     log: turnRecords('completed'),
   })
   const host = makeHost(box)
@@ -549,8 +549,8 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
 // —— 11. 第 0 类：一次结算两张卡 → 只发一条，两个卡号都在里面 ——
 {
   const box = makeSandbox([
-    { id: 'c1', title: '活一', status: 'doing', sessionId: 'session-watch1' },
-    { id: 'c2', title: '活二', status: 'doing', sessionId: 'session-watch2' },
+    { id: 'c1', title: '活一', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1' },
+    { id: 'c2', title: '活二', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch2' },
   ], { log: turnRecords('completed') })
   writeSessionLog(box, 'session-watch2', turnRecords('completed'))
   const host = makeHost(box)
@@ -564,7 +564,7 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
 
 // —— 12. 第 0 类：结算成 todo / blocked 也要发，不只是 review ——
 for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
-  const box = makeSandbox([{ id: 'c9', title: '没干完的活', status: 'doing', sessionId: 'session-watch1' }], {
+  const box = makeSandbox([{ id: 'c9', title: '没干完的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1' }], {
     log: turnRecords(kind),
   })
   const host = makeHost(box)
@@ -581,8 +581,8 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
 {
   // 25 小时：该说。板上有 todo 卡，压住第 3 类，专心验第 1 类。
   const box = makeSandbox([
-    { id: 'c70', title: '等点通过的活', status: 'review', updatedAt: new Date(msAgo(25 * 60)).toISOString() },
-    { id: 'c71', title: '排队的活', status: 'todo' },
+    { id: 'c70', title: '等点通过的活', status: 'review', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(25 * 60)).toISOString() },
+    { id: 'c71', title: '排队的活', status: 'todo', prompt: '把这件事干完，干完写交接。' },
   ])
   const host = makeHost(box)
   await host.hit('settle')
@@ -595,8 +595,8 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
 {
   // 2 小时：不该说
   const box = makeSandbox([
-    { id: 'c70', title: '刚放上的活', status: 'review', updatedAt: new Date(msAgo(2 * 60)).toISOString() },
-    { id: 'c71', title: '排队的活', status: 'todo' },
+    { id: 'c70', title: '刚放上的活', status: 'review', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(2 * 60)).toISOString() },
+    { id: 'c71', title: '排队的活', status: 'todo', prompt: '把这件事干完，干完写交接。' },
   ])
   const host = makeHost(box)
   await host.hit('settle')
@@ -607,8 +607,8 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
 // —— 14. 第 2 类：blocked 挂 4 天该催，挂 1 天不许吵 ——
 {
   const box = makeSandbox([
-    { id: 'c25', title: '挂住的活', status: 'blocked', updatedAt: new Date(msAgo(4 * 24 * 60)).toISOString() },
-    { id: 'c26', title: '排队的活', status: 'todo' },
+    { id: 'c25', title: '挂住的活', status: 'blocked', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(4 * 24 * 60)).toISOString() },
+    { id: 'c26', title: '排队的活', status: 'todo', prompt: '把这件事干完，干完写交接。' },
   ])
   const host = makeHost(box)
   await host.hit('settle')
@@ -620,8 +620,8 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
 }
 {
   const box = makeSandbox([
-    { id: 'c25', title: '刚卡住的活', status: 'blocked', updatedAt: new Date(msAgo(24 * 60)).toISOString() },
-    { id: 'c26', title: '排队的活', status: 'todo' },
+    { id: 'c25', title: '刚卡住的活', status: 'blocked', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(24 * 60)).toISOString() },
+    { id: 'c26', title: '排队的活', status: 'todo', prompt: '把这件事干完，干完写交接。' },
   ])
   const host = makeHost(box)
   await host.hit('settle')
@@ -632,10 +632,10 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
 // —— 15. 三类同时命中 → 只发一条，三个数字都在 ——
 {
   const box = makeSandbox([
-    { id: 'c1', title: '等点通过一', status: 'review', updatedAt: new Date(msAgo(25 * 60)).toISOString() },
-    { id: 'c2', title: '等点通过二', status: 'review', updatedAt: new Date(msAgo(30 * 60)).toISOString() },
-    { id: 'c3', title: '挂住的活', status: 'blocked', updatedAt: new Date(msAgo(4 * 24 * 60)).toISOString() },
-    { id: 'c4', title: '已收的活', status: 'done' },
+    { id: 'c1', title: '等点通过一', status: 'review', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(25 * 60)).toISOString() },
+    { id: 'c2', title: '等点通过二', status: 'review', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(30 * 60)).toISOString() },
+    { id: 'c3', title: '挂住的活', status: 'blocked', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(4 * 24 * 60)).toISOString() },
+    { id: 'c4', title: '已收的活', status: 'done', prompt: '把这件事干完，干完写交接。' },
   ])
   const host = makeHost(box)
   await host.hit('settle')
@@ -652,7 +652,7 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
 // —— 16. 同状态第二轮跑：不重复发（每类各自节流）——
 {
   const box = makeSandbox([
-    { id: 'c1', title: '等点通过的活', status: 'review', updatedAt: new Date(msAgo(25 * 60)).toISOString() },
+    { id: 'c1', title: '等点通过的活', status: 'review', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(25 * 60)).toISOString() },
   ])
   const host = makeHost(box)
   await host.hit('settle')
@@ -668,8 +668,8 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
 // —— 17. 状态变了（review 被点通过）→ 新状态能重新提醒 ——
 {
   const box = makeSandbox([
-    { id: 'c1', title: '第一张', status: 'review', updatedAt: new Date(msAgo(25 * 60)).toISOString() },
-    { id: 'c2', title: '排队的活', status: 'todo' },
+    { id: 'c1', title: '第一张', status: 'review', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(25 * 60)).toISOString() },
+    { id: 'c2', title: '排队的活', status: 'todo', prompt: '把这件事干完，干完写交接。' },
   ])
   const host = makeHost(box)
   await host.hit('settle')
@@ -683,7 +683,7 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
     JSON.stringify(readBoard(box.boardPath).reminders))
   // 再来一张过期的 review 卡 → 必须能重新提醒
   const board = readBoard(box.boardPath)
-  board.cards.push({ id: 'c3', title: '新来的过期卡', status: 'review', updatedAt: new Date(msAgo(26 * 60)).toISOString() })
+  board.cards.push({ id: 'c3', title: '新来的过期卡', status: 'review', prompt: '把这件事干完，干完写交接。', updatedAt: new Date(msAgo(26 * 60)).toISOString() })
   writeFileSync(box.boardPath, JSON.stringify(board, null, 2) + '\n', 'utf8')
   await host.hit('settle')
   check('状态变化：新卡能重新提醒', host.prompts.length === 2, 'got=' + host.prompts.length)
@@ -693,7 +693,7 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
 
 // —— 18. 没有管家 → 不发、不崩，卡上照样记账 ——
 {
-  const box = makeSandbox([{ id: 'c1', title: '干完的活', status: 'doing', sessionId: 'session-watch1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '干完的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1' }], {
     log: turnRecords('completed'),
     butler: null,
   })

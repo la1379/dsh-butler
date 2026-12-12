@@ -154,7 +154,7 @@ function makeHost(cards, options = {}) {
 // 这条是「一个字都不变」的硬证明：不是「值等于 undefined」，而是**这个键根本不在**。
 // 用 Object.prototype.hasOwnProperty 判，因为 `'agentPreset' in arg` 对 undefined 也成立。
 {
-  const host = makeHost([{ id: 'c1', title: '没写预设的活', status: 'todo' }])
+  const host = makeHost([{ id: 'c1', title: '没写预设的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   try {
     const r = await host.post({ cardId: 'c1' })
     check('不传 preset：派卡成功', r.data?.ok === true, JSON.stringify(r.data))
@@ -177,7 +177,7 @@ function makeHost(cards, options = {}) {
 // 二、卡上有 agentPreset：原样透传
 // ————————————————————————————————————————————————
 {
-  const host = makeHost([{ id: 'c1', title: '插件活', status: 'todo', agentPreset: 'cordis' }])
+  const host = makeHost([{ id: 'c1', title: '插件活', status: 'todo', prompt: '把这件事干完，干完写交接。', agentPreset: 'cordis' }])
   try {
     const r = await host.post({ cardId: 'c1' })
     check('卡上有预设：派卡成功', r.data?.ok === true, JSON.stringify(r.data))
@@ -198,7 +198,7 @@ function makeHost(cards, options = {}) {
 // 三、请求带的 preset 覆盖卡上的
 // ————————————————————————————————————————————————
 {
-  const host = makeHost([{ id: 'c1', title: '换预派的活', status: 'todo', agentPreset: 'standard' }])
+  const host = makeHost([{ id: 'c1', title: '换预派的活', status: 'todo', prompt: '把这件事干完，干完写交接。', agentPreset: 'standard' }])
   try {
     const r = await host.post({ cardId: 'c1', agentPreset: 'ptc' })
     check('--preset 覆盖：派卡成功', r.data?.ok === true, JSON.stringify(r.data))
@@ -215,7 +215,7 @@ function makeHost(cards, options = {}) {
 // 四、非法值：建会话之前就报错，不留野会话
 // ————————————————————————————————————————————————
 {
-  const host = makeHost([{ id: 'c1', title: '传错的活', status: 'todo' }])
+  const host = makeHost([{ id: 'c1', title: '传错的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   try {
     const r = await host.post({ cardId: 'c1', agentPreset: 'no-such-preset' })
     check('请求带非法预设：ok:false', r.data?.ok === false, JSON.stringify(r.data))
@@ -236,7 +236,7 @@ function makeHost(cards, options = {}) {
 
 // 卡上写了非法值：错误要说是「卡上的」，同样不建会话。
 {
-  const host = makeHost([{ id: 'c1', title: '卡上写错的活', status: 'todo', agentPreset: 'no-such' }])
+  const host = makeHost([{ id: 'c1', title: '卡上写错的活', status: 'todo', prompt: '把这件事干完，干完写交接。', agentPreset: 'no-such' }])
   try {
     const r = await host.post({ cardId: 'c1' })
     check('卡上非法预设：ok:false', r.data?.ok === false, JSON.stringify(r.data))
@@ -255,7 +255,7 @@ function makeHost(cards, options = {}) {
 // 这条是「老宿主不能因此派不出去」的硬证明。卡上带着预设、宿主没这个服务，
 // 派卡必须成功，且建会话时不带 agentPreset（带了也没人认）。
 {
-  const host = makeHost([{ id: 'c1', title: '老宿主上的活', status: 'todo', agentPreset: 'cordis' }],
+  const host = makeHost([{ id: 'c1', title: '老宿主上的活', status: 'todo', prompt: '把这件事干完，干完写交接。', agentPreset: 'cordis' }],
     { presets: null })
   try {
     const r = await host.post({ cardId: 'c1' })
@@ -277,7 +277,7 @@ function makeHost(cards, options = {}) {
 // 六、清单本身：order 排序 + broken 如实带出 + state 里也有一份
 // ————————————————————————————————————————————————
 {
-  const host = makeHost([{ id: 'c1', title: '看清单的活', status: 'todo' }])
+  const host = makeHost([{ id: 'c1', title: '看清单的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   try {
     const st = await host.stateGet()
     const list = Array.isArray(st?.agentPresets) ? st.agentPresets : []
@@ -330,7 +330,7 @@ function makeHost(cards, options = {}) {
 // 卡上原有的预设必须活下来——不然「预览里改个正文」会顺手把预设抹了。
 // 这条不用 dispatch，因为问题出在写板那条路上，不是派卡那条路上。
 {
-  const host = makeHost([{ id: 'c1', title: '要保字段的活', status: 'todo', agentPreset: 'ptc' }])
+  const host = makeHost([{ id: 'c1', title: '要保字段的活', status: 'todo', prompt: '把这件事干完，干完写交接。', agentPreset: 'ptc' }])
   try {
     const r = await host.postBoard({
       cards: [{ id: 'c1', title: '要保字段的活', status: 'todo', prompt: '新正文' }],

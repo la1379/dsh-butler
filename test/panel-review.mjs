@@ -92,8 +92,6 @@ globalThis.location = { origin: 'http://127.0.0.1:60578' }
 globalThis.window = globalThis
 
 const requests = []
-let promptReply = null
-globalThis.prompt = () => promptReply
 globalThis.fetch = async (url, init) => {
   requests.push({
     url: String(url),
@@ -213,29 +211,48 @@ if (HAS_REAL_BOARD) {
   check('通过 body 带卡号', approveReq?.body?.cardId === REVIEW_CARD, JSON.stringify(approveReq?.body))
   check('通过 body verdict=approve', approveReq?.body?.verdict === 'approve', JSON.stringify(approveReq?.body))
 
-  // —— 3. 打回：prompt 空 → 什么都不发；非空 → post('review', {verdict:'reject', reason}) ——
+  // —— 3. 打回：t47 起不再弹窗。点「打回」只摊本卡输入条，不发请求；
+  //       填好点「确认打回」才 post('review', {verdict:'reject', reason})；留空要说一句。
+  //       病根：宿主 Electron 的 prompt 是抛异常的桩，原来取返回值那一行一抛，onClick 就断在那儿。
+  const textareas = () => walk(tree).filter((n) => n.type === 'textarea')
   await render()
   requests.length = 0
-  promptReply = ''
   button('打回').props.onClick()
   await settle()
-  check('打回原因留空则一个请求都不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+  await render()
+  check('点打回不发任何请求（先摊输入条）', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+  check('点打回后摊出 1 个输入框', textareas().length === 1, 'got=' + textareas().length)
+  check('输入条里就有「确认打回」「取消」', button('确认打回') !== undefined && button('取消') !== undefined, '')
 
+  // 留空点确认：不发，toast 有字
   requests.length = 0
-  promptReply = '   '
-  button('打回').props.onClick()
+  button('确认打回').props.onClick()
   await settle()
+  await render()
+  check('打回原因留空则一个请求都不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
+  check('打回原因留空时 toast 有字', text(tree).includes('打回得写一句原因'), '')
+
+  // 只有空白：也不发
+  textareas()[0].props.onChange({ target: { value: '   ' } })
+  await render()
+  requests.length = 0
+  button('确认打回').props.onClick()
+  await settle()
+  await render()
   check('打回原因只有空白也不发', requests.length === 0, JSON.stringify(requests.map((r) => r.url)))
 
+  // 填一句再确认：发一条 POST review
+  textareas()[0].props.onChange({ target: { value: '跑偏了，重做' } })
+  await render()
   requests.length = 0
-  promptReply = '跑偏了，重做'
-  button('打回').props.onClick()
+  button('确认打回').props.onClick()
   await settle()
+  await render()
   const rejectReq = requests.find((r) => r.method === 'POST')
   check('打回发了 POST', rejectReq !== undefined, JSON.stringify(requests.map((r) => r.url)))
   check('打回打到 review 动作', String(rejectReq?.url ?? '').includes('butler/api/review'), rejectReq?.url)
   check('打回 body verdict=reject', rejectReq?.body?.verdict === 'reject', JSON.stringify(rejectReq?.body))
-  check('打回 body 带原因', rejectReq?.body?.reason === '跑偏了，重做', JSON.stringify(rejectReq?.body))
+  check('打回 body 带输入条里的原因', rejectReq?.body?.reason === '跑偏了，重做', JSON.stringify(rejectReq?.body))
 } else {
   skip('面板渲染那半（真板当输入）', '本机没有 board.json，示例板里没有可当 review 卡的真卡，也造不出 review/doing 的真实分布')
 }

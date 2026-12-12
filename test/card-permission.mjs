@@ -123,7 +123,7 @@ check('inject 仍是 webServer + connection', inject.includes('webServer') && in
 {
   const executed = []
   const c = makeCase({
-    cards: [{ id: 'c1', title: '没写权限档的活', status: 'todo' }],
+    cards: [{ id: 'c1', title: '没写权限档的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }],
     commands: true,
     execute: async (...args) => {
       executed.push(args)
@@ -146,7 +146,7 @@ check('inject 仍是 webServer + connection', inject.includes('webServer') && in
 // 兜底是「没人指定时给个合理值」，不是谁的明确要求。为它把整张卡堵死是本末倒置。
 {
   const c = makeCase({
-    cards: [{ id: 'c1b', title: '宿主没 commands 的活', status: 'todo' }],
+    cards: [{ id: 'c1b', title: '宿主没 commands 的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }],
     commands: false,
   })
   try {
@@ -169,7 +169,7 @@ check('inject 仍是 webServer + connection', inject.includes('webServer') && in
 {
   const executed = []
   const c = makeCase({
-    cards: [{ id: 'c2', title: '要最高权限的活', status: 'todo', permission: 'danger-full-access' }],
+    cards: [{ id: 'c2', title: '要最高权限的活', status: 'todo', prompt: '把这件事干完，干完写交接。', permission: 'danger-full-access' }],
     commands: true,
     execute: async (...args) => {
       executed.push(args)
@@ -196,7 +196,7 @@ check('inject 仍是 webServer + connection', inject.includes('webServer') && in
 // —— 3. execute 返回 kind='failed'：dispatch ok:false 且带错误原因 ——
 {
   const c = makeCase({
-    cards: [{ id: 'c3', title: '权限设不上的活', status: 'todo', permission: 'read-only' }],
+    cards: [{ id: 'c3', title: '权限设不上的活', status: 'todo', prompt: '把这件事干完，干完写交接。', permission: 'read-only' }],
     commands: true,
     execute: async () => ({ result: { kind: 'failed', text: 'preset 被宿主拒绝' } }),
   })
@@ -214,7 +214,7 @@ check('inject 仍是 webServer + connection', inject.includes('webServer') && in
 // —— 4. commands 服务没装：ok:false 带「不可用」，不抛 ——
 {
   const c = makeCase({
-    cards: [{ id: 'c4', title: '宿主没装 commands 的活', status: 'todo', permission: 'workspace-write' }],
+    cards: [{ id: 'c4', title: '宿主没装 commands 的活', status: 'todo', prompt: '把这件事干完，干完写交接。', permission: 'workspace-write' }],
     commands: false,
   })
   try {
@@ -237,7 +237,7 @@ check('inject 仍是 webServer + connection', inject.includes('webServer') && in
 {
   const executed = []
   const c = makeCase({
-    cards: [{ id: 'c5', title: '写错权限档的活', status: 'todo', permission: 'full-access' }],
+    cards: [{ id: 'c5', title: '写错权限档的活', status: 'todo', prompt: '把这件事干完，干完写交接。', permission: 'full-access' }],
     commands: true,
     execute: async (...args) => {
       executed.push(args)
@@ -262,7 +262,7 @@ check('inject 仍是 webServer + connection', inject.includes('webServer') && in
 // —— 6. 设置权限失败时会话没被 prompt 过（顺序正确）——
 {
   const c = makeCase({
-    cards: [{ id: 'c6', title: '顺序要对的活', status: 'todo', permission: 'workspace-write' }],
+    cards: [{ id: 'c6', title: '顺序要对的活', status: 'todo', prompt: '把这件事干完，干完写交接。', permission: 'workspace-write' }],
     commands: true,
     execute: async () => { throw new Error('执行炸了') },
   })
@@ -282,7 +282,7 @@ check('inject 仍是 webServer + connection', inject.includes('webServer') && in
 // —— 7. 成功路径的顺序：create → 权限 → prompt ——
 {
   const c = makeCase({
-    cards: [{ id: 'c7', title: '成功顺序', status: 'todo', permission: 'read-only' }],
+    cards: [{ id: 'c7', title: '成功顺序', status: 'todo', prompt: '把这件事干完，干完写交接。', permission: 'read-only' }],
     commands: true,
     execute: async () => {
       c.calls.push({ call: 'execute' })

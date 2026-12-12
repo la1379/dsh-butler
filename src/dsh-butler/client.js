@@ -692,6 +692,15 @@ const settleText = (card) => {
       return { fontSize: 12, lineHeight: 1.5, color: theme.muted }
     }
 
+    // 卡内联输入条（t47）：打回原因 / 发给会话的一句话就在这儿写。
+    // 跟审阅区一个做法——一道虚线跟卡面分开，读起来像「这张卡临时摊开的一层」。
+    function inlineWrapStyle(theme) {
+      return {
+        marginTop: 6, paddingTop: 6, borderTop: '1px dashed ' + theme.border,
+        display: 'flex', flexDirection: 'column', gap: 5,
+      }
+    }
+
     // —— 展开看全文 ——
     // 卡面平时只有两行摘要：note 被 clamp 掉，prompt 连摘要都只取前 100 字。
     // 想知道「这张卡到底要工人干什么」，以前只能去终端跑 butler.mjs。
@@ -806,6 +815,15 @@ const settleText = (card) => {
       // 后两个是正文/范围的草稿：改了不立刻写盘，点通过才存进卡里。
       const [preview, setPreview] = react.useState(null)
       const [previewLoading, setPreviewLoading] = react.useState('')
+
+      // 卡内联输入条（t47）：宿主 Electron 里的 prompt 是个直接抛
+      // 「prompt() is not supported.」的桩，于是「打回」「发消息」两处
+      // 取返回值的写法一进去就抛，整个 onClick 断在那儿——一个请求都不发、
+      // 一句 toast 都不弹，用户只看到「点了没反应」。
+      // 改成在卡下面就地摊一行输入条：形状 `{ cardId, action, text }`，
+      // action 只有 'say' / 'reject' 两种；null = 没摊开。
+      // 同一时间只摊一张卡的一条：换卡/换动作都是整块替换，不并存。
+      const [inlineInput, setInlineInput] = react.useState(null)
 
       // 空板填主线：edit 是那一行有没有摊成输入框，draft 是输入框里的草稿。
       // 只在「板读到了、主线是空」时用得上，草稿不落 localStorage——它是动作，不是设置。
@@ -1104,8 +1122,12 @@ const settleText = (card) => {
           })
           setToast(res?.ok ? '好了' : (res?.error || '失败了'))
           if (res?.ok) setData(await call('state'))
+          // 返回值给「卡内联输入条」用：点「确认打回」后只有真成功了才收起那一行，
+          // 失败（卡已不在待验收之类）就留着，写过的原因别跟着丢。
+          return res?.ok === true
         } catch (error) {
           setToast(String(error))
+          return false
         } finally {
           setBusy('')
         }
@@ -1269,6 +1291,9 @@ const settleText = (card) => {
           }
           const draftBody = String(card.prompt ?? '')
           const draftScope = Array.isArray(card.scope) ? card.scope.join('\n') : ''
+          // 只读参考（readScope）：跟 scope 同构的路径清单，一行一个。
+          // 单独一份草稿，不跟 scope 混：混在一起存回去就变成了「这些也能改」。
+          const draftReadScope = Array.isArray(card.readScope) ? card.readScope.join('\n') : ''
           setPreview({
             cardId: card.id,
             text: String(res.text ?? ''),
@@ -1280,14 +1305,19 @@ const settleText = (card) => {
             agentPreset: String(res.agentPreset ?? ''),
             origAgentPreset: String(res.agentPreset ?? ''),
             fromCardPrompt: res.fromCardPrompt === true,
+            // 能不能派：后端给的（跟 dispatch 的硬闸门同源）。false 时那颗按钮禁掉，
+            // 面板不自己再判一遍 prompt 空不空——两处各判一遍迟早飘。
+            canDispatch: res.canDispatch === true,
             bytes: Number(res.bytes ?? 0),
             // 草稿初值取卡上现在写的：卡上没有就空着，顺手把那句兜底正文标出来，
             // 让人知道「空着不等于工人什么都不收到」。
             body: draftBody,
             scopeText: draftScope,
+            readScopeText: draftReadScope,
             // 初值留一份，用来判断「改没改」——只影响那行提示，不影响发什么。
             origBody: draftBody,
             origScope: draftScope,
+            origReadScope: draftReadScope,
           })
         } catch (error) {
           setToast(String(error))
@@ -1308,7 +1338,19 @@ const settleText = (card) => {
         if (!preview || previewLoading) return
         const cardId = preview.cardId
         const promptText = String(preview.body ?? '')
+        // 正文空着不许派（跟后端 dispatch 的硬闸门同一把尺子：trim 之后得有东西）。
+        // 面板这一步只是挡在前面说实话，真正拦得住的是后端那三行；两处都拦，
+        // 是因为「按钮点了没反应」和「点了报错」给人的感受差很多。
+        if (!promptText.trim()) {
+          setToast('这张卡没写正文，工人收到的只有一行标题。先把要做的事写进正文框再派。')
+          return
+        }
         const scopeList = String(preview.scopeText ?? '')
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+        // 只读参考：跟 scope 一样一行一个路径，但存进卡里的是 readScope 字段。
+        const readScopeList = String(preview.readScopeText ?? '')
           .split('\n')
           .map((line) => line.trim())
           .filter(Boolean)
@@ -1321,8 +1363,13 @@ const settleText = (card) => {
         setPreviewLoading(cardId)
         try {
           const saved = await patchCards(
-            (cards) => patchCard(cards, cardId, { prompt: promptText, scope: scopeList, ...presetPatch }),
-            '正文和范围存好了',
+            (cards) => patchCard(cards, cardId, {
+              prompt: promptText,
+              scope: scopeList,
+              readScope: readScopeList,
+              ...presetPatch,
+            }),
+            '正文、范围和只读参考存好了',
           )
           if (!saved) return
           await post('dispatch', { cardId })
@@ -1379,9 +1426,17 @@ const settleText = (card) => {
       // 删卡：必须二次确认。sessionId 跟着卡一起没了，但会话本身不动。
       // 后端默认是「按 id 合并」，少发一张不等于删掉一张——这里必须显式带
       // replaceCards: true 走整表替换，删卡才真的落盘。
+      // confirm 在宿主里是正常的，保持原生弹窗；但万一哪天它也被换成抛异常的桩，
+      // 不能让异常把按钮整个吞掉——包一层，炸了就明说，什么都不做。
       const removeCard = async (card) => {
-        const yes = window.confirm('删掉这张卡？\n' + (card.title ?? card.id) + '\n\n会话不会被删，只是不再挂在管家板上。')
-        if (!yes) return
+        let yes = false
+        try {
+          yes = window.confirm('删掉这张卡？\n' + (card.title ?? card.id) + '\n\n会话不会被删，只是不再挂在管家板上。')
+        } catch {
+          setToast('这儿弹不出确认框，没删成')
+          return false
+        }
+        if (!yes) return false
         const ok = await patchCards(
           (cards) => cards.filter((item) => item.id !== card.id),
           '卡删了',
@@ -1445,32 +1500,63 @@ const settleText = (card) => {
         }
       }
 
+      // —— 卡内联输入条（t47）——
+      // 「打回」「发消息」两处原来靠宿主弹框拿文字。宿主把那个弹框换成了抛异常的桩，
+      // 一点就断，所以改成就地摊一行：点按钮只摊输入条（不发请求），
+      // 填完点「确认打回」/「发出去」才走 post / call。同一时间只摊一张卡的一条。
+      // 摊开/收起/改草稿都只动这一个 state，不发任何请求。
+      const openInline = (card, action) => {
+        setInlineInput({ cardId: String(card?.id ?? ''), action, text: '' })
+      }
+      const closeInline = () => setInlineInput(null)
+      const inlineFor = (card) => (inlineInput && inlineInput.cardId === String(card?.id ?? '')
+        ? inlineInput
+        : null)
+
+      // 「确认打回」：原因空着不静默 —— 说一句，输入条留着，写过的字别跟着丢。
+      const confirmReject = async (card) => {
+        const current = inlineFor(card)
+        const reason = String(current?.text ?? '').trim()
+        if (!reason) {
+          setToast('打回得写一句原因')
+          return false
+        }
+        const ok = await post('review', { cardId: card.id, verdict: 'reject', reason })
+        // 只有真成功了才收起：失败（卡已不在待验收之类）时原因留着，改改能再试。
+        if (ok) closeInline()
+        return ok
+      }
+
       // —— 给派出去的会话发一句话 / 叫停（t42）——
       // dispatch 建出来的是**真实会话**，不是子代理：`send_message` 到不了它
       // （实测报 `subagent "xxx" is unavailable`），改卡的 note 又要等它下次读卡。
       // 走 POST api/say 直接把话递进那个会话的输入队列，默认 mode=steer
       // （插到下一步边界，当前这一步跑完就带上——这才是「中途纠方向」）。
-      const sayToCard = async (card) => {
+      const sayToCard = async (card, text) => {
         const sessionId = String(card?.sessionId ?? '')
         if (!sessionId) {
           setToast('这张卡还没有会话，先派卡')
           return false
         }
-        const text = String(window.prompt('要对这个会话说什么？\n（默认插话，它在下一步就看得到）') ?? '').trim()
-        if (!text) return false
+        const body = String(text ?? '').trim()
+        if (!body) {
+          setToast('说点什么呢？空消息没发出去')
+          return false
+        }
         setBusy('say')
         setToast('')
         try {
           const res = await call('say', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ cardId: card.id, text }),
+            body: JSON.stringify({ cardId: card.id, text: body }),
           })
           if (!res?.ok) {
             setToast(res?.error || '没发出去')
             return false
           }
           setToast('已发给会话 ' + sessionId.slice(0, 8))
+          closeInline()
           return true
         } catch (error) {
           setToast(String(error))
@@ -1488,7 +1574,13 @@ const settleText = (card) => {
           setToast('这张卡还没有会话')
           return false
         }
-        const yes = window.confirm('叫停这个会话？\n' + (card.title ?? card.id) + '\n\n它会停在这一步，卡等下一轮结算退回「未开」可重派。')
+        let yes = false
+        try {
+          yes = window.confirm('叫停这个会话？\n' + (card.title ?? card.id) + '\n\n它会停在这一步，卡等下一轮结算退回「未开」可重派。')
+        } catch {
+          setToast('这儿弹不出确认框，没叫停成')
+          return false
+        }
         if (!yes) return false
         setBusy('abort')
         setToast('')
@@ -2057,8 +2149,8 @@ const settleText = (card) => {
             // 别的时候没意义：还没派（没 sessionId）、跑完了（review/done）都没人听。
             canSay(card) && h('button', {
               key: 'say',
-              title: '给这个会话补一句话（默认插话：它当前这一步跑完就看得到）',
-              onClick: () => sayToCard(card),
+              title: '给这个会话补一句话（点了先展开输入条，填完点「发出去」才真发）',
+              onClick: () => openInline(card, 'say'),
               style: plainBtnStyle(theme, theme.doing),
             }, '发消息'),
             canSay(card) && h('button', {
@@ -2103,21 +2195,76 @@ const settleText = (card) => {
                 background: 'transparent', color: theme.muted,
                 border: '1px solid ' + theme.border, fontFamily: SANS,
               },
-              title: '退回 todo，要写一句原因',
-              onClick: () => {
-                const reason = String(window.prompt('打回原因') ?? '').trim()
-                if (!reason) return
-                post('review', { cardId: card.id, verdict: 'reject', reason })
-              },
+              title: '退回 todo，要写一句原因（点了先展开输入条，不发请求）',
+              onClick: () => openInline(card, 'reject'),
             }, '打回'),
           ),
+          // 卡内联输入条（t47）：跟编辑条、审阅区同一层级——卡片下方、卡壳之内。
+          // 打回要一句原因、发消息要一段话，都在这儿就地写，不弹窗：
+          // 点按钮只摊开这一行（不发请求），填完点右边那颗才真发。
+          // 放在验收闸**外面**：验收闸那个容器是「通过 / 打回」两颗按钮的位置，
+          // 输入条挤进去会把「容器里就那两颗」这条版式判据搞乱。
+          inlineFor(card) && (() => {
+            const current = inlineFor(card)
+            const rejecting = current.action === 'reject'
+            const sending = current.action === 'say'
+            const hint = rejecting
+              ? '写一句为什么打回（会记进卡的备注，工人下次能看见）'
+              : '要对这个会话说什么（默认插话：它当前这一步跑完就看得到）'
+            const goLabel = rejecting ? '确认打回' : (busy === 'say' ? '发着…' : '发出去')
+            return h('div', { key: 'inlineInput', style: inlineWrapStyle(theme) },
+              h('div', { style: previewHintStyle(theme) }, hint),
+              h('textarea', {
+                rows: 2,
+                value: current.text,
+                placeholder: rejecting ? '比如：跑偏了，第三条验收没跑' : '比如：登录那条路别动，只改导出',
+                autoFocus: true,
+                style: previewInputStyle(theme),
+                onChange: (event) => setInlineInput({
+                  ...current, text: String(event.target.value ?? ''),
+                }),
+              }),
+              h('div', {
+                style: { display: 'flex', gap: 6, alignItems: 'center' },
+              },
+                h('button', {
+                  key: 'inlineGo',
+                  title: rejecting ? '把这张卡退回「未开」，并把这句原因记进备注' : '把这句话插进那个会话（它的下一步就看得到）',
+                  onClick: () => (rejecting ? confirmReject(card) : sayToCard(card, current.text)),
+                  style: {
+                    padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 12,
+                    fontFamily: SANS, fontWeight: 700,
+                    background: rejecting ? theme.blocked : theme.doing,
+                    color: onAccent(theme),
+                    border: '1px solid ' + (rejecting ? theme.blocked : theme.doing),
+                  },
+                }, goLabel),
+                h('button', {
+                  key: 'inlineCancel',
+                  title: '收起这一段，什么都不发',
+                  onClick: closeInline,
+                  style: plainBtnStyle(theme, theme.muted),
+                }, '取消'),
+              ),
+            )
+          })(),
           // 派卡前审阅区（t45）：跟编辑条同一层级——卡片下方、卡壳之内。
           // 摊开的是工人**实际会收到的那段话**（卡正文 + 范围 + 守则，后端拼好的原文），
           // 不是面板自己再拼一遍：两处各拼一次，迟早拼出不一样的东西。
           preview && preview.cardId === card.id && (() => {
-            const edited = preview.body !== preview.origBody || preview.scopeText !== preview.origScope
+            const edited = preview.body !== preview.origBody
+              || preview.scopeText !== preview.origScope
+              || preview.readScopeText !== preview.origReadScope
             const rulesText = String(preview.segments?.rules ?? '')
             const fallbackText = String(preview.segments?.card ?? '')
+            // 能不能派：后端说了算（跟 dispatch 闸门同源）。false 时按钮禁掉 + 一行红字。
+            //
+            // 但正文框里现写的东西也算数：点「通过并派出去」会**先把改过的正文存回卡里**
+            // 再派，所以只要草稿里有正文，存完那一趟就过得去闸门。只看后端的
+            // canDispatch 会让「空卡→当场补正文→按钮还是灰的」变成死路（人只能先取消、
+            // 去别的入口改卡、再回来）。两处都看，语义是「存完这一下能不能派」。
+            const canGo = preview.canDispatch === true || String(preview.body ?? '').trim().length > 0
+            const emptyBody = String(preview.body ?? '').trim().length === 0
             return h('div', { key: 'preview', style: previewWrapStyle(theme) },
               // 顶部一行：字数 + 权限档 + 两颗按钮，一眼看完「这次派出去是什么规格」。
               h('div', {
@@ -2132,14 +2279,18 @@ const settleText = (card) => {
                 }, preview.permission ? '权限 ' + preview.permission : '权限 不设'),
                 h('button', {
                   key: 'previewGo',
-                  title: '先把正文和范围存回卡里，再建会话派出去',
-                  disabled: previewLoading === card.id,
+                  title: canGo
+                    ? '先把正文和范围存回卡里，再建会话派出去'
+                    : '这张卡没写正文，派不出去——先把要做的事写进正文框',
+                  disabled: !canGo || previewLoading === card.id,
                   onClick: () => confirmDispatch(),
                   style: {
-                    marginLeft: 'auto', padding: '2px 9px', borderRadius: 3, cursor: 'pointer',
+                    marginLeft: 'auto', padding: '2px 9px', borderRadius: 3,
+                    cursor: canGo ? 'pointer' : 'not-allowed',
                     fontSize: 12, fontFamily: SANS, fontWeight: 700,
-                    background: theme.accent, color: onAccent(theme),
-                    border: '1px solid ' + theme.accent,
+                    background: canGo ? theme.accent : theme.alt,
+                    color: canGo ? onAccent(theme) : theme.muted,
+                    border: '1px solid ' + (canGo ? theme.accent : theme.border),
                   },
                 }, previewLoading === card.id ? '派着…' : '通过并派出去'),
                 h('button', {
@@ -2212,6 +2363,12 @@ const settleText = (card) => {
                 }),
                 !preview.fromCardPrompt && h('div', { style: previewHintStyle(theme) },
                   '这张卡没写正文，现在用的是兜底：' + fallbackText),
+                // 闸门对应的那行红字：正文框空着就出现（填一个字就消失）。
+                // 文案要跟后端 dispatch 报的同一句话——两处说法不一样，人会以为
+                // 「面板说 A、点了报 B」是两个不同的毛病。
+                emptyBody && h('div', {
+                  style: { fontSize: 12, fontFamily: SANS, color: theme.blocked },
+                }, '这张卡没写正文，工人收到的只有一行标题。先把要做的事写进卡里再派。'),
               ),
               // 范围：一行一个路径，改完会随正文一起存回卡里。
               h('div', {
@@ -2226,7 +2383,23 @@ const settleText = (card) => {
                   onChange: (event) => setPreview({ ...preview, scopeText: String(event.target.value ?? '') }),
                 }),
                 h('div', { style: previewHintStyle(theme) },
-                  '这是卡的 scope，改完会存进卡里'),
+                  '这是卡的 scope（只许改这些），改完会存进卡里'),
+              ),
+              // 只读参考（readScope）：可以读、一个字节都不许改。跟 scope 分开两个框——
+              // 混在一个框里存回去就变成「这些也能改」了，那正是这张卡要修的东西。
+              h('div', {
+                key: 'readScopeBox',
+                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+              },
+                h('textarea', {
+                  rows: 3,
+                  value: preview.readScopeText,
+                  placeholder: '只读参考，一行一个路径：可以读，但不许改',
+                  style: previewInputStyle(theme),
+                  onChange: (event) => setPreview({ ...preview, readScopeText: String(event.target.value ?? '') }),
+                }),
+                h('div', { style: previewHintStyle(theme) },
+                  '这是卡的 readScope（只读参考），改完会存进卡里'),
               ),
               // 守则：只读。改它会影响所有卡，所以面板上只给看、给滚。
               h('div', {

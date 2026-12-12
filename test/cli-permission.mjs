@@ -49,7 +49,7 @@ const boardPath = join(cliRoot, 'board.json')
 writeFileSync(boardPath, JSON.stringify({
   project: 'CLI --permission 测试',
   mainline: '派卡时临时指定权限档',
-  cards: [{ id: 'c1', title: '要跑测试的活', status: 'todo' }],
+  cards: [{ id: 'c1', title: '要跑测试的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }],
   proposals: [],
 }, null, 2) + '\n', 'utf8')
 
@@ -255,7 +255,7 @@ function makeHost(cards, configOverrides = {}) {
 // —— 5. 请求带的 permission 优先于卡上的 ——
 // 卡上写 read-only（合法但弱），请求说 danger-full-access，最终必须用后者。
 {
-  const host = makeHost([{ id: 'c1', title: '要跑测试的活', status: 'todo', permission: 'read-only' }])
+  const host = makeHost([{ id: 'c1', title: '要跑测试的活', status: 'todo', prompt: '把这件事干完，干完写交接。', permission: 'read-only' }])
   try {
     const r = await host.post({ cardId: 'c1', permission: 'danger-full-access' })
     check('宿主侧：请求带权限档时派卡成功', r?.ok === true, JSON.stringify(r))
@@ -277,7 +277,7 @@ function makeHost(cards, configOverrides = {}) {
 
 // —— 5b. 回归：请求不带 permission 时，照旧用卡上的 ——
 {
-  const host = makeHost([{ id: 'c1', title: '照卡走的活', status: 'todo', permission: 'workspace-write' }])
+  const host = makeHost([{ id: 'c1', title: '照卡走的活', status: 'todo', prompt: '把这件事干完，干完写交接。', permission: 'workspace-write' }])
   try {
     const r = await host.post({ cardId: 'c1' })
     check('宿主侧回归：不带请求权限时派卡成功', r?.ok === true, JSON.stringify(r))
@@ -293,7 +293,7 @@ function makeHost(cards, configOverrides = {}) {
 // 每张卡都要人点两次 allowed-once：写 board.json（锁是 tmp+rename）和跑
 // test/all.mjs（管道 stdio、src 下 rename）在 workspace-write 下全被挡。
 {
-  const host = makeHost([{ id: 'c1', title: '没写权限的活', status: 'todo' }])
+  const host = makeHost([{ id: 'c1', title: '没写权限的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   try {
     const r = await host.post({ cardId: 'c1' })
     check('宿主侧：两边都没权限档时派卡成功', r?.ok === true, JSON.stringify(r))
@@ -307,7 +307,7 @@ function makeHost(cards, configOverrides = {}) {
 
 // —— 5d. 默认档配成空串：退回老行为，一个 execute 都不调 ——
 {
-  const host = makeHost([{ id: 'c1', title: '没写权限的活', status: 'todo' }], {
+  const host = makeHost([{ id: 'c1', title: '没写权限的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }], {
     dispatchDefaultPermission: '',
   })
   try {
@@ -323,7 +323,7 @@ function makeHost(cards, configOverrides = {}) {
 
 // —— 5e. 默认档配置非法：报错点名是配置的问题，不到会话那一步 ——
 {
-  const host = makeHost([{ id: 'c1', title: '没写权限的活', status: 'todo' }], {
+  const host = makeHost([{ id: 'c1', title: '没写权限的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }], {
     dispatchDefaultPermission: 'full-access',
   })
   try {
@@ -339,7 +339,7 @@ function makeHost(cards, configOverrides = {}) {
 
 // —— 6. 请求带的非法值：报错说清来源，不建会话不调 execute ——
 {
-  const host = makeHost([{ id: 'c1', title: '传错的活', status: 'todo' }])
+  const host = makeHost([{ id: 'c1', title: '传错的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   try {
     const r = await host.post({ cardId: 'c1', permission: 'full-access' })
     check('宿主侧非法值：ok:false', r?.ok === false, JSON.stringify(r))

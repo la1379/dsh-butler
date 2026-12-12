@@ -88,7 +88,7 @@ const cardOf = (path, id) => readBoard(path).cards.find((card) => card.id === id
 
 // —— 1. dispatch 后卡上记了 workspaceCwd，值等于 dispatchCwd（config 工作区）——
 {
-  const c = makeCase({ cards: [{ id: 'c1', title: '要记工作区的活', status: 'todo' }] })
+  const c = makeCase({ cards: [{ id: 'c1', title: '要记工作区的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }] })
   try {
     const r = await c.hit('dispatch', { cardId: 'c1' })
     check('派卡成功', r?.ok === true, JSON.stringify(r))
@@ -107,7 +107,7 @@ const cardOf = (path, id) => readBoard(path).cards.find((card) => card.id === id
 // 卡上记的必须是 A（建会话用的 cwd），否则以后折 scope 会拿错基准。
 {
   const c = makeCase({
-    cards: [{ id: 'c2', title: '挪到别的工作区去干', status: 'todo' }],
+    cards: [{ id: 'c2', title: '挪到别的工作区去干', status: 'todo', prompt: '把这件事干完，干完写交接。' }],
     boardDir: 'ws-other',
     configWs: WS,
   })
@@ -125,8 +125,8 @@ const cardOf = (path, id) => readBoard(path).cards.find((card) => card.id === id
 
 // —— 3. 老卡没有 workspaceCwd：读进来不崩，也不被补写 ——
 {
-  const OLD = { id: 'c0', title: 't32 之前派出去的老卡', status: 'doing', sessionId: 'session-old', scope: ['src/a.js'] }
-  const c = makeCase({ cards: [OLD, { id: 'c1', title: '新派一张', status: 'todo' }] })
+  const OLD = { id: 'c0', title: 't32 之前派出去的老卡', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-old', scope: ['src/a.js'] }
+  const c = makeCase({ cards: [OLD, { id: 'c1', title: '新派一张', status: 'todo', prompt: '把这件事干完，干完写交接。' }] })
   try {
     const r = await c.hit('dispatch', { cardId: 'c1' })
     check('老卡在板上时照样能派新卡', r?.ok === true, JSON.stringify(r))

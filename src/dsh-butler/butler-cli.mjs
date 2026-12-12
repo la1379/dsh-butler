@@ -644,12 +644,19 @@ function duplicateNumbers(list) {
   return out.sort((a, b) => a.number - b.number)
 }
 
-export function addCard(board, { title, prompt = '', note = '', status = 'todo', agentPreset = '' }) {
+export function addCard(board, { title, prompt = '', note = '', status = 'todo', agentPreset = '', readScope = [] }) {
   if (!title) throw new Error('卡要有标题')
   if (!STATUS.has(status)) throw new Error(STATUS_TEXT)
   const card = { id: nextId(board.cards ?? [], 'c'), title, status }
   if (prompt) card.prompt = prompt
   if (note) card.note = note
+  // 只读参考（readScope）：跟 scope 同构的数组，语义是「能读、不许改」。
+  // 空数组不写字段——没有这个键就是「没有只读参考」，写个 [] 会在 scopeBlockOf
+  // 里被当成「给了但空着」，跟没给长得一样，不如让字段缺省。
+  const readList = (Array.isArray(readScope) ? readScope : [])
+    .map((item) => String(item ?? '').trim())
+    .filter(Boolean)
+  if (readList.length) card.readScope = readList
   // 预设不在这里校验：合法清单在宿主手里（agentPresets.list()），CLI 只负责记下来，
   // 真派卡时由插件对清单核一次。空值不写字段——没有这个键就是「用宿主默认预设」，
   // 写个空串反而让人以为卡上指定了点什么。
@@ -1204,6 +1211,11 @@ export async function appendLog(line, projectPath = PROJECT_PATH) {
   return text
 }
 
+// 可重复的选项：给过的每个值都收进数组（--read-scope a --read-scope b 等于 a,b）。
+// 别的选项重复了就是后者覆盖前者，只有这一类是「多值」，所以单列一张表，
+// 不把 parseArgs 改成全员数组——那会让几十处 flags.xxx 全变成数组。
+const REPEATABLE_FLAGS = new Set(['read-scope'])
+
 function parseArgs(argv) {
   const positional = []
   const flags = {}
@@ -1212,17 +1224,33 @@ function parseArgs(argv) {
     if (token.startsWith('--')) {
       const key = token.slice(2)
       const next = argv[i + 1]
-      if (next === undefined || next.startsWith('--')) {
-        flags[key] = true
+      const value = (next === undefined || next.startsWith('--')) ? true : next
+      if (value !== true) i += 1
+      if (REPEATABLE_FLAGS.has(key)) {
+        if (!Array.isArray(flags[key])) flags[key] = []
+        flags[key].push(value)
       } else {
-        flags[key] = next
-        i += 1
+        flags[key] = value
       }
     } else {
       positional.push(token)
     }
   }
   return { positional, flags }
+}
+
+/**
+ * 把 --read-scope 收成一个路径数组：可重复给，也可以一次给一串逗号分隔的。
+ * 空的（`--read-scope` 后面没值、或只写了逗号）当没给，不往卡里塞空字符串——
+ * 空串会渲染成一行 `- ` 的空子弹，比不写更糟。
+ */
+export function readScopeFromFlags(raw) {
+  if (raw === undefined) return []
+  const items = Array.isArray(raw) ? raw : [raw]
+  return items
+    .flatMap((item) => (item === true ? [] : String(item ?? '').split(',')))
+    .map((item) => item.trim())
+    .filter(Boolean)
 }
 
 /**
@@ -1511,9 +1539,13 @@ const USAGE = [
   '  node {{CLI}} butler [<会话id>]         认领/查看管家会话（无参=查看）',
   '         认领必须带 --caller root（只有人能认领，防工人会话盖掉管家身份）',
   '  node {{CLI}} mainline <一句话>           改主线',
-  '  node {{CLI}} add <标题> [--prompt X] [--note X] [--status doing] [--preset <预设id>]',
+  '  node {{CLI}} add <标题> [--prompt X] [--note X] [--status doing] [--preset <预设id>] [--read-scope 路径]',
   '                                                     加卡（默认 todo）',
   '                                                     --preset 记下这张卡该用哪个 agent 预设建会话（不写就是宿主默认预设）',
+  '                                                     --read-scope 只读参考路径：工人可以读、一个字节都不许改。',
+  '                                                       可重复给（--read-scope a --read-scope b），也可一次给逗号分隔的',
+  '                                                       （--read-scope a,b）。跟 --prompt 里写的「范围」是两回事：',
+  '                                                       范围（scope）是只许改、它是只许读。',
   '  node {{CLI}} move <卡id> <status>        改卡状态（带会话的卡 move done 会被拒，只能 move review）',
   '  node {{CLI}} review <卡id> approve|reject [原因]  验收待验收的卡（approve → done；reject → 退回 todo + 记原因）',
   '  node {{CLI}} archive <卡id>              归档一张卡（只有 done 能归档；卡留在 board.json 里）',
@@ -1679,6 +1711,7 @@ async function main() {
           note: flags.note ?? '',
           status: flags.status ?? 'todo',
           agentPreset: addPreset,
+          readScope: readScopeFromFlags(flags['read-scope']),
         }),
       }))
       console.log('加了 ' + card.id + '：' + card.title)

@@ -130,7 +130,7 @@ const turnRecords = (kind, turn = 1) => [
 
 // —— 1. completed → review ——
 {
-  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: turnRecords('completed'),
   })
   const host = makeHost(box)
@@ -147,7 +147,7 @@ const turnRecords = (kind, turn = 1) => [
 
 // —— 2. error / aborted / interrupted → todo ——
 for (const kind of ['error', 'aborted', 'interrupted']) {
-  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: turnRecords(kind),
   })
   const host = makeHost(box)
@@ -160,7 +160,7 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
 
 // —— 3. blocked（实测多出来的第五种）→ blocked ——
 {
-  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: turnRecords('blocked'),
   })
   const host = makeHost(box)
@@ -173,7 +173,7 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
 
 // —— 4. 判活闸门：最后一条是 turn/start（没配对 turn/end）→ 不结算 ——
 {
-  const box = makeSandbox([{ id: 'c1', title: '还在跑', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '还在跑', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [
       ...turnRecords('completed', 1),
       // 第二轮开始了但没结束：这一轮还在跑
@@ -193,7 +193,7 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
 
 // —— 5. 日志文件不存在 → 不崩、不结算 ——
 {
-  const box = makeSandbox([{ id: 'c1', title: '会话没了', status: 'doing', sessionId: 'session-settle1' }])
+  const box = makeSandbox([{ id: 'c1', title: '会话没了', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }])
   const host = makeHost(box)
   const r = await host.hit('settle')
   const card = cardOf(box.boardPath, 'c1')
@@ -205,7 +205,7 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
 
 // —— 6. 日志损坏（乱码）→ 不崩、不结算 ——
 {
-  const box = makeSandbox([{ id: 'c1', title: '日志坏了', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '日志坏了', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     logBytes: Buffer.from('这不是 zstd，是一堆乱码'.repeat(50), 'utf8'),
   })
   const host = makeHost(box)
@@ -218,7 +218,7 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
 
 // —— 7. 没有 sessionId 的 doing 卡 → 不管 ——
 {
-  const box = makeSandbox([{ id: 'c1', title: '台账卡', status: 'doing' }], { log: turnRecords('completed') })
+  const box = makeSandbox([{ id: 'c1', title: '台账卡', status: 'doing', prompt: '把这件事干完，干完写交接。' }], { log: turnRecords('completed') })
   const host = makeHost(box)
   const r = await host.hit('settle')
   const card = cardOf(box.boardPath, 'c1')
@@ -231,10 +231,10 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
 // —— 8. 不是 doing 状态的卡 → 不管（review/todo/done/blocked 一律不摸）——
 {
   const box = makeSandbox([
-    { id: 'c1', title: '待验收', status: 'review', sessionId: 'session-settle1' },
-    { id: 'c2', title: '未开', status: 'todo', sessionId: 'session-settle1' },
-    { id: 'c3', title: '已收', status: 'done', sessionId: 'session-settle1', approvedAt: '2026-01-01T00:00:00.000Z' },
-    { id: 'c4', title: '卡住', status: 'blocked', sessionId: 'session-settle1' },
+    { id: 'c1', title: '待验收', status: 'review', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' },
+    { id: 'c2', title: '未开', status: 'todo', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' },
+    { id: 'c3', title: '已收', status: 'done', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1', approvedAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'c4', title: '卡住', status: 'blocked', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' },
   ], { log: turnRecords('completed') })
   const host = makeHost(box)
   await host.hit('settle')
@@ -256,13 +256,13 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
   const oldUpdatedAt = '2026-01-02T03:04:05.000Z'
   const box = makeSandbox([
     // 矛盾卡：interrupted + review → 应纠成 todo
-    { id: 'c1', title: '被中断却挂在待验收', status: 'review', sessionId: 'session-settle1', settleReason: 'interrupted', settledAt: '2026-01-02T06:17:00.000Z', updatedAt: oldUpdatedAt },
+    { id: 'c1', title: '被中断却挂在待验收', status: 'review', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1', settleReason: 'interrupted', settledAt: '2026-01-02T06:17:00.000Z', updatedAt: oldUpdatedAt },
     // completed + review 本来就是对的 → 不动
-    { id: 'c2', title: '正常待验收', status: 'review', sessionId: 'session-settle1', settleReason: 'completed', settledAt: '2026-01-02T06:17:00.000Z' },
+    { id: 'c2', title: '正常待验收', status: 'review', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1', settleReason: 'completed', settledAt: '2026-01-02T06:17:00.000Z' },
     // 人工设的 blocked → 不动（blocked 是报警态，结算不许改）
-    { id: 'c3', title: '人工标了卡住', status: 'blocked', sessionId: 'session-settle1', settleReason: 'interrupted' },
+    { id: 'c3', title: '人工标了卡住', status: 'blocked', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1', settleReason: 'interrupted' },
     // 没有 settleReason 的 review → 不动（人工推到待验收的卡）
-    { id: 'c4', title: '人工推到待验收', status: 'review', sessionId: 'session-settle1' },
+    { id: 'c4', title: '人工推到待验收', status: 'review', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' },
   ])
   const host = makeHost(box)
   const r = await host.hit('settle')
@@ -286,7 +286,7 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
 
 // 默认阈值（30 分钟）下，刚写出来的日志绝不能被判中断——这条是「宁严勿松」的底线。
 {
-  const box = makeSandbox([{ id: 'c1', title: '跑没影了', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '跑没影了', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [...turnRecords(null), { type: 'turn/start', seq: 20, time: 1, data: { turn: 2 } }],
   })
   const host = makeHost(box)
@@ -308,7 +308,7 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
 //（第一次跑这套就撞上了）。留 1 秒余量，这个方向再飘也不会翻。
 const STALE_MS_ALL = -1000
 {
-  const box = makeSandbox([{ id: 'c1', title: '跑没影了', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '跑没影了', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [...turnRecords(null), { type: 'turn/start', seq: 20, time: 1, data: { turn: 2 } }],
   })
   const verdict = await readSessionVerdict(box.logFile, { staleMs: STALE_MS_ALL })
@@ -326,7 +326,7 @@ const STALE_MS_ALL = -1000
 
 // —— 10. 一段 turn 事件都没有（空日志 / 只有 header）→ 不猜 ——
 {
-  const box = makeSandbox([{ id: 'c1', title: '啥也没写', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '啥也没写', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [{ type: 'session', seq: 0, data: { origin: 'main' } }],
   })
   const host = makeHost(box)
@@ -338,7 +338,7 @@ const STALE_MS_ALL = -1000
 
 // —— 11. 认不出的 reason.kind → 不猜，保持 doing ——
 {
-  const box = makeSandbox([{ id: 'c1', title: '新原因', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '新原因', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: turnRecords('teleported'),
   })
   const host = makeHost(box)
@@ -356,7 +356,7 @@ const STALE_MS_ALL = -1000
   for (let i = 0; i < 400; i += 1) {
     filler.push({ type: 'tool/result', seq: 100 + i, time: 1792828000000 + i, data: { text: 'x'.repeat(200) } })
   }
-  const box = makeSandbox([{ id: 'c1', title: '尾巴上的结算', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '尾巴上的结算', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [...turnRecords(null), ...filler, { type: 'turn/end', seq: 999, time: 1792828669580, data: { turn: 1, reason: { kind: 'completed' } } }],
     frames: 20,
   })
@@ -387,7 +387,7 @@ const STALE_MS_ALL = -1000
 // rename 也记下来：派卡之后要把会话改名成「卡id · 卡标题」（t43）。
 {
   const box = makeSandbox([
-    { id: 'c1', title: '要重派的活', status: 'todo', sessionId: 'session-settle1', settledAt: '2026-01-01T00:00:00.000Z', settleReason: 'completed' },
+    { id: 'c1', title: '要重派的活', status: 'todo', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1', settledAt: '2026-01-01T00:00:00.000Z', settleReason: 'completed' },
   ], { log: turnRecords('completed') })
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = box.home
@@ -436,7 +436,7 @@ const STALE_MS_ALL = -1000
 // —— 14c. rename 抛错不影响派卡：会话已经建好、任务已经发出去，
 // 标题没改成只是列表不好看，不能让一次成功的派卡变成失败（t43）——
 {
-  const box = makeSandbox([{ id: 'c2', title: '改标题会炸的活', status: 'todo' }])
+  const box = makeSandbox([{ id: 'c2', title: '改标题会炸的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = box.home
   const routes = []
@@ -484,7 +484,7 @@ const STALE_MS_ALL = -1000
 // 59B 以内（跟交接轴同一个预算），保证最终落进宿主的限制里。
 {
   const longTitle = '这是一张标题特别特别长的卡'.repeat(4)
-  const box = makeSandbox([{ id: 'c9', title: longTitle, status: 'todo' }])
+  const box = makeSandbox([{ id: 'c9', title: longTitle, status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = box.home
   const routes = []
@@ -551,7 +551,7 @@ const spliced = (target, seq = 10) => ({
 
 // a. turn/end{completed} → spliced{next-turn}，没有新的 turn/start → running
 {
-  const box = makeSandbox([{ id: 'c1', title: '马上接着干', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '马上接着干', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [...turnRecords('completed'), spliced('next-turn', 10)],
   })
   const verdict = await readSessionVerdict(box.logFile)
@@ -575,7 +575,7 @@ const spliced = (target, seq = 10) => ({
 
 // b. 同样形状但 target 是 next-step（steer）→ 也必须 running
 {
-  const box = makeSandbox([{ id: 'c1', title: '中途纠方向', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '中途纠方向', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [...turnRecords('completed'), spliced('next-step', 11)],
   })
   const verdict = await readSessionVerdict(box.logFile)
@@ -589,7 +589,7 @@ const spliced = (target, seq = 10) => ({
 
 // c. turn/end{completed}，之后什么都没有 → 仍然 ended，别把正常结算弄坏
 {
-  const box = makeSandbox([{ id: 'c1', title: '真干完了', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '真干完了', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: turnRecords('completed'),
   })
   const verdict = await readSessionVerdict(box.logFile)
@@ -604,7 +604,7 @@ const spliced = (target, seq = 10) => ({
 
 // d. turn/end → spliced → 新的 turn/start → 老逻辑就是 running（最后一条是 start），回归保护
 {
-  const box = makeSandbox([{ id: 'c1', title: '下一轮已经起来了', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '下一轮已经起来了', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [...turnRecords('completed'), spliced('next-turn', 10), { type: 'turn/start', seq: 12, time: 1792829000000, data: { turn: 2 } }],
   })
   const verdict = await readSessionVerdict(box.logFile)
@@ -615,7 +615,7 @@ const spliced = (target, seq = 10) => ({
 
 // e. 只有 turn/end，spliced 在它**之前** → 不算排队（那属于上一段的历史，不是现在的活）
 {
-  const box = makeSandbox([{ id: 'c1', title: '排过但又干完了', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '排过但又干完了', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [
       { type: 'session', seq: 0, data: { origin: 'main' } },
       { type: 'turn/start', seq: 4, time: 1792828504889, data: { turn: 1 } },
@@ -630,7 +630,7 @@ const spliced = (target, seq = 10) => ({
 
 // f. 空 inserted = 队列里的东西被取走了（真日志里带 removedCount），不能当成「还有活」
 {
-  const box = makeSandbox([{ id: 'c1', title: '取走了就该结束', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '取走了就该结束', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: [...turnRecords('completed'), { type: 'agent/inbox/spliced', seq: 13, time: 1792828671000, data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } }],
   })
   const verdict = await readSessionVerdict(box.logFile)
@@ -703,7 +703,7 @@ function dispatchHost(sandbox, ids) {
 
 // a. 派一次：追加一条，startedAt 跟 dispatchedAt 同一个时间串，result 还是空串
 {
-  const box = makeSandbox([{ id: 'c1', title: '第一次派', status: 'todo' }])
+  const box = makeSandbox([{ id: 'c1', title: '第一次派', status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   const host = dispatchHost(box, ['session-settle1'])
   const r = await host.hitDispatch('c1')
   check('执行历史：派卡成功', r?.ok === true, JSON.stringify(r))
@@ -719,7 +719,7 @@ function dispatchHost(sandbox, ids) {
 
 // b. 结算完成：那条被回填 result='review' / settleReason='completed' / settledAt 有值
 {
-  const box = makeSandbox([{ id: 'c1', title: '跑完的活', status: 'todo' }], { log: turnRecords('completed') })
+  const box = makeSandbox([{ id: 'c1', title: '跑完的活', status: 'todo', prompt: '把这件事干完，干完写交接。' }], { log: turnRecords('completed') })
   const dispatch = dispatchHost(box, ['session-settle1'])
   await dispatch.hitDispatch('c1')
   dispatch.restore()
@@ -736,7 +736,7 @@ function dispatchHost(sandbox, ids) {
 
 // c. 同一张卡派第二次：长度 2，第一条内容没被第二次覆盖
 {
-  const box = makeSandbox([{ id: 'c1', title: '修两轮', status: 'todo' }])
+  const box = makeSandbox([{ id: 'c1', title: '修两轮', status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   const host = dispatchHost(box, ['session-first', 'session-second'])
   await host.hitDispatch('c1')
   const first = cardOf(box.boardPath, 'c1').executions?.[0]
@@ -754,7 +754,7 @@ function dispatchHost(sandbox, ids) {
 // d. 派 22 次：只留最近 20 条，最旧两条没了
 {
   const ids = Array.from({ length: 22 }, (_, i) => 'session-n' + (i + 1))
-  const box = makeSandbox([{ id: 'c1', title: '派了 22 次', status: 'todo' }])
+  const box = makeSandbox([{ id: 'c1', title: '派了 22 次', status: 'todo', prompt: '把这件事干完，干完写交接。' }])
   const host = dispatchHost(box, ids)
   for (let i = 0; i < 22; i += 1) await host.hitDispatch('c1')
   const card = cardOf(box.boardPath, 'c1')
@@ -767,7 +767,7 @@ function dispatchHost(sandbox, ids) {
 
 // e. 老卡（不带 executions）结算：不崩、不凭空生成空数组
 {
-  const box = makeSandbox([{ id: 'c1', title: '老卡', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '老卡', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: turnRecords('completed'),
   })
   const host = makeHost(box)
@@ -782,8 +782,8 @@ function dispatchHost(sandbox, ids) {
 // —— 14. 结算后的板能被 state 正常读出来（不破坏已有结构）——
 {
   const box = makeSandbox([
-    { id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1', note: '用户写的备注' },
-    { id: 'c2', title: '别的卡', status: 'todo' },
+    { id: 'c1', title: '派出去的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1', note: '用户写的备注' },
+    { id: 'c2', title: '别的卡', status: 'todo', prompt: '把这件事干完，干完写交接。' },
   ], { log: turnRecords('completed') })
   const host = makeHost(box)
   await host.hit('settle')
@@ -800,7 +800,7 @@ function dispatchHost(sandbox, ids) {
 
 // —— 15. 定时器能卸载：ctx.effect 的 dispose 真把 interval 清掉 ——
 {
-  const box = makeSandbox([{ id: 'c1', title: 'x', status: 'doing', sessionId: 'session-settle1' }])
+  const box = makeSandbox([{ id: 'c1', title: 'x', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }])
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = box.home
   const disposers = []
@@ -869,7 +869,7 @@ function readBoardSafe(path) {
 //   a) 宿主没有 schedule 服务（settle.mjs 的假 ctx 就没有）：结算照旧，patrol 里留一条 skipped
 //   b) 有 schedule：结算照旧，patrol 里 action 是 created，两个字段同时在响应里
 {
-  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }], {
+  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
     log: turnRecords('completed'),
   })
   // makeSandbox 的板默认不带 butler；补上，才能真的走到「没有 schedule 服务」那条路
@@ -898,7 +898,7 @@ function readBoardSafe(path) {
   writeFileSync(boardPath, JSON.stringify({
     project: '结算+巡卡',
     butler: { sessionId: 'session-butler1' },
-    cards: [{ id: 'c1', title: '派出去的活', status: 'doing', sessionId: 'session-settle1' }],
+    cards: [{ id: 'c1', title: '派出去的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }],
   }, null, 2) + '\n', 'utf8')
   const created = []
   const prev = process.env.DSH_HOME

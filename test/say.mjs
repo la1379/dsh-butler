@@ -516,7 +516,6 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
   const prevLocalStorage = globalThis.localStorage
   const prevLocation = globalThis.location
   const prevFetch = globalThis.fetch
-  const prevPrompt = globalThis.prompt
   const prevConfirm = globalThis.confirm
   const storageMap = new Map()
   globalThis.document = {
@@ -545,7 +544,6 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
     })
     return { json: async () => ({ ok: true, board: fakeBoard, sessions: [] }) }
   }
-  globalThis.prompt = () => '把登录页那条路砍掉'
   globalThis.confirm = () => true
 
   let capturedMod = null
@@ -625,24 +623,68 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
   check('前端：已收的卡没有「发消息」', buttonOf('发消息') === undefined, '')
   check('前端：已收的卡没有「叫停」', buttonOf('叫停') === undefined, '')
 
-  // 点 c1 的「发消息」→ POST api/say { cardId, text }
+  // 点 c1 的「发消息」→ t47 起先摊输入条，不发请求；填好点「发出去」才 POST api/say { cardId, text }
+  // 病根：宿主 Electron 的 prompt 是抛异常的桩，原来「取 prompt 返回值当正文」那一行一进就抛，
+  // onClick 断在半路——请求不发、toast 不弹，用户只看到「点了没反应」。
   pencils()[0].props.onClick()
   await renderPanel()
   frontRequests.length = 0
   buttonOf('发消息').props.onClick()
   await new Promise((res) => setTimeout(res, 60))
   await renderPanel()
+  const textareasOf = () => nodes().filter((n) => n.type === 'textarea')
+  check('前端：点「发消息」不发 POST（先摊输入条）',
+    frontRequests.filter((req) => req.method === 'POST').length === 0,
+    JSON.stringify(frontRequests.map((req) => req.method + ' ' + req.url)))
+  check('前端：点「发消息」后摊出 1 个输入框', textareasOf().length === 1, 'got=' + textareasOf().length)
+  check('前端：输入条里就有「发出去」「取消」两颗按钮',
+    buttonOf('发出去') !== undefined && buttonOf('取消') !== undefined)
+
+  // 空正文点「发出去」：一个请求都不发，但要说一句
+  frontRequests.length = 0
+  buttonOf('发出去').props.onClick()
+  await new Promise((res) => setTimeout(res, 60))
+  await renderPanel()
+  check('前端：空正文点「发出去」一个请求都不发',
+    frontRequests.filter((req) => req.method === 'POST').length === 0,
+    JSON.stringify(frontRequests.map((req) => req.method + ' ' + req.url)))
+  check('前端：空正文点「发出去」toast 有字',
+    nodes().some((n) => text(n) === '说点什么呢？空消息没发出去'),
+    JSON.stringify(nodes().map(text).filter((t) => t.includes('空消息')).slice(0, 3)))
+
+  // 填一句再发
+  textareasOf()[0].props.onChange({ target: { value: '把登录页那条路砍掉' } })
+  await renderPanel()
+  frontRequests.length = 0
+  buttonOf('发出去').props.onClick()
+  await new Promise((res) => setTimeout(res, 60))
+  await renderPanel()
   const sayPost = frontRequests.find((req) => req.method === 'POST' && req.url.includes('butler/api/say'))
-  check('前端：点「发消息」发了 POST api/say', sayPost !== undefined,
+  check('前端：填完点「发出去」发了 POST api/say', sayPost !== undefined,
     JSON.stringify(frontRequests.map((req) => req.url)))
   check('前端：发消息 body 带 cardId=c1', sayPost?.body?.cardId === 'c1', String(sayPost?.body?.cardId))
-  check('前端：发消息 body 带 prompt 里输入的文字',
+  check('前端：发消息 body 带输入条里填的文字',
     sayPost?.body?.text === '把登录页那条路砍掉', JSON.stringify(sayPost?.body?.text))
   check('前端：发消息 body 不带 sessionId（后端按卡反查）',
     sayPost?.body?.sessionId === undefined, String(sayPost?.body?.sessionId))
   check('前端：发消息 toast 带会话代号（前 8 位）',
     nodes().some((n) => text(n).includes('已发给会话 session-')), JSON.stringify(
       nodes().filter((n) => text(n).includes('已发给')).map(text).slice(0, 3)))
+  check('前端：发出去之后输入条收起', textareasOf().length === 0, 'got=' + textareasOf().length)
+
+  // 摊开再点「取消」：收起，一个请求都不发
+  buttonOf('发消息').props.onClick()
+  await renderPanel()
+  check('前端：再点「发消息」又能摊开', textareasOf().length === 1, 'got=' + textareasOf().length)
+  frontRequests.length = 0
+  buttonOf('取消').props.onClick()
+  await new Promise((res) => setTimeout(res, 60))
+  await renderPanel()
+  check('前端：点「取消」一个请求都不发',
+    frontRequests.filter((req) => req.method === 'POST').length === 0,
+    JSON.stringify(frontRequests.map((req) => req.method + ' ' + req.url)))
+  check('前端：点「取消」输入条收起', textareasOf().length === 0, 'got=' + textareasOf().length)
+  check('前端：取消后「发消息」还在', buttonOf('发消息') !== undefined)
 
   // 点 c1 的「叫停」→ POST api/abort { cardId }
   frontRequests.length = 0
@@ -660,7 +702,6 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
   globalThis.localStorage = prevLocalStorage
   globalThis.location = prevLocation
   globalThis.fetch = prevFetch
-  globalThis.prompt = prevPrompt
   globalThis.confirm = prevConfirm
 }
 
