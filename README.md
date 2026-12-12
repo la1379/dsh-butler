@@ -1,8 +1,8 @@
 # dsh-butler（管家）
 
-npm 包名是 `dsh-butler-board`（npm 上的 `dsh-butler` 已被无关项目占用），仓库仍叫 `dsh-butler`。
+包名和仓库名都是 `dsh-butler`。
 
-DSH web 插件，v0.1.1。在 DSH 界面右下角挂一个小窗，告诉你这个项目做到哪、哪张卡在谁手里、哪些会话该交接了。配套一个命令行工具，用来写卡、改状态、生成交接档。
+DSH web 插件，v0.1.2。在 DSH 界面右下角挂一个小窗，告诉你这个项目做到哪、哪张卡在谁手里、哪些会话该交接了。配套一个命令行工具，用来写卡、改状态、生成交接档。
 
 ## 它是什么 / 不是什么
 
@@ -58,39 +58,39 @@ dsh plugin --profile desktop add file:<项目目录>/src/dsh-butler
 <DSH 安装目录>/resources/runtime/cli/bin/dsh.cmd plugin --profile desktop add file:<项目目录>/src/dsh-butler
 ```
 
-还没发 npm，所以上面都是本地 `file:` 路径装法（profile 里的包键名就是目录名，全新装是 `dsh-butler-board`，见下面的升级说明）。将来发布后可以直接按包名装：
+还没发 npm，所以上面都是本地 `file:` 路径装法（profile 里的包键名就是目录名，全新装是 `dsh-butler`）。将来发布后可以直接按包名装：
 
 ```
-dsh plugin --profile desktop add dsh-butler-board
+dsh plugin --profile desktop add dsh-butler
 ```
 
 **重启 DSH。** 装完不重启不生效。
 
 装之前备份 `~/.dsh/profiles/desktop/package.json`。这个文件被写出 UTF-8 BOM 会让 DSH 启动直接崩；要改就用 Node 或 Python 写，别用 PowerShell 的 `ConvertTo-Json` / `Out-File`。
 
-重启后右下角没有小窗，先查 profile 的 `package.json` 里 `dsh.profile.bundles` 有没有这个插件包名——本地 `file:` 装法下键名就是目录名 `dsh-butler`（npm 包名 `dsh-butler-board` 是另一回事），没有就补一行再重启。
+重启后右下角没有小窗，先查 profile 的 `package.json` 里 `dsh.profile.bundles` 有没有这个插件包名——本地 `file:` 装法下键名就是目录名 `dsh-butler`，没有就补一行再重启。
 
-### 从旧版升级（会崩，必须先做这一步）
+### 从 0.1.0 / 0.1.1 升级（会崩，必须先做这一步）
 
-v0.1.0 起包名是 `dsh-butler-board`。如果你之前装过老版本（包名 `dsh-butler`），profile 里会留着老目录 `node_modules/dsh-butler`。`file:` 安装**不会**按新包名给旧目录改名，而宿主是按 `cordis.patch.yml` 里 `insert.name`（也就是包名 `dsh-butler-board`）去 `node_modules` 里找模块的——找不到，启动就崩：
+2026-12-03 到 12-07 之间包名曾经叫 `dsh-butler-board`（v0.1.0 和 v0.1.1 就是这么发的），那会儿装出来的目录叫 `node_modules/dsh-butler-board`。从 0.1.2 起包名统一回 `dsh-butler`，而 `file:` 安装**不会**按新包名给旧目录改名，宿主又是按 `cordis.patch.yml` 里 `insert.name`（也就是包名 `dsh-butler`）去 `node_modules` 里找模块的——找不到，启动就崩：
 
 ```
 web boot: 1 entry did not activate
-dsh-butler-board: import failed (see console for the import error)
+dsh-butler: import failed (see console for the import error)
 ```
 
 界面上只弹一句「应用无法启动或已意外停止」，诊断日志落在 `<DSH 数据目录>\logs\crash-<时间>-web-boot.log`。
 
-所以升级前**必须先删掉老目录再装**。Windows PowerShell：
+所以升级前**必须先删掉旧目录再装**。Windows PowerShell：
 
 ```
-Remove-Item "$HOME\.dsh\profiles\desktop\node_modules\dsh-butler" -Recurse -Force
+Remove-Item "$HOME\.dsh\profiles\desktop\node_modules\dsh-butler-board" -Recurse -Force
 dsh plugin --profile desktop add file:<clone 下来的目录>/src/dsh-butler
 ```
 
 profile 不是 `desktop` 就换成你自己的名字；`dsh` 不在 PATH 里就用完整路径（见上面的装法）。
 
-全新装（profile 里从没有过这个插件）不会有这个问题——直接 `add` 装出来就是 `node_modules/dsh-butler-board`，跟 patch 一致，能用。坏的只有「profile 里还留着老目录」这一种情况。
+全新装（profile 里从没有过这个插件）不会有这个问题——直接 `add` 装出来就是 `node_modules/dsh-butler`，跟 patch 一致，能用。坏的只有「profile 里还留着旧目录」这一种情况。
 
 装完想确认，跑这条只读检查（不改任何文件）：
 

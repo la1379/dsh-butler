@@ -6,6 +6,38 @@
 
 （以后的新改动写这里，发布时整段搬到按版本号命名的小节下。）
 
+## [0.1.2] - 2026-12-12
+
+这一版改的都是**派卡链路上真踩出来的坑**：工人点了没反应的按钮、工人跑飞去找替代材料、工人有 skill 却一次不用。
+
+### 新增
+
+- **卡上点名 skill**（`card.skills`）。工人会话里本来就有完整 skill 清单、也有 `skill` 工具，但卡上不点名它不会主动去读——实测 c107 那张卡的会话日志 135 帧，`skill` 调用是 0 次。现在写进卡的 `skills` 数组，派卡时 `skillsBlockOf` 拼成独立一段下发「动手前先用 `skill` 工具读一遍，它不会自己加载」。CLI 是 `add "标题" --prompt ... --skill coding-skill --skill docx`（也能 `--skill a,b`），面板是派前审阅区最下面那个 skill 框。没写这个字段的卡不拼这段，老卡不受影响。
+- **卡上的 `readScope`：只读参考清单**。原来 `scope` 只有一个语义（只允许改哪些路径），想让工人去读别的目录里的参考资料只能写进 `scope`，那就变成「允许改」了。现在 `scopeBlockOf` 渲染两段：`scope` 是「这张卡**只允许改动**下面这些路径」，`readScope` 是「下面这些是**只读参考**，可以读，但一个字节都不许改」。两个都空仍然返回空串。CLI `add --read-scope`（可重复或逗号分隔），面板审阅区多一个只读参考框。
+- **`reminder` CLI 子命令**：`reminder [list]` / `reminder set <提醒id> <间隔>` / `reminder rm <提醒id>`。走 `/butler/local/reminders`（`/butler/api/reminders` 过 connection fence，CLI 裸打 403）。`formatEvery(seconds)` 与 `parseEvery(raw)` 两个纯函数都 export：`parseEvery` 认四种写法（`900` / `900s` / `900秒` / `30m` / `2h`），看不懂返回 0 而不是猜。间隔短于 60 秒、看不懂、缺 id 都在本地就退，用户看到的是「间隔不能小于 60 秒」，不是宿主那句 `frequency_too_high`。
+
+### 修复
+
+- **面板「打回」点了没反应**。`client.js` 里打回和发消息都走 `window.prompt`，而 Electron 的渲染进程把它整个拆了——`DeepSeek Harness.exe` 里 `windowSetup` 是 `window.prompt=function(){throw new Error("prompt() is not supported.")}`，**无条件**（`confirm`/`alert` 没被改，所以「通过」能用、「打回」必挂）。更糟的是当时 `const reason = String(window.prompt(...) ?? '').trim(); if (!reason) return` —— 抛错和空返回两条路都是静默 return，一个请求都不发、一个 toast 都不弹。现在打回和发消息都改成卡内联输入条（textarea + 确认/取消）：原因为空 `setToast('打回得写一句原因')`，空消息 `setToast('说点什么呢？空消息没发出去')`。两处 `window.confirm`（删卡、叫停）保留原生，加了 try/catch 兜底。`window.prompt` 在这份 client.js 里现在是 0 次。
+- **空正文的卡不许派**。以前 `card.prompt || workerFallbackBody(card)` 会给没写正文的卡编一句「目标是把这个活干完」，看起来像张正常的卡。真实后果：一张卡没写要求，工人为找一个不存在的作业要求跑了 **186 次文件系统枚举**，最后在别的文件夹里撞上一个同名作业的图，照着那个干完了——全程没说过一句。现在 `dispatch` 在建会话之前拦：`ok:false` + 「这张卡没写正文，工人收到的只有一行标题。先把要做的事写进卡里再派。」兜底正文只在预览里用，`canDispatch` 一并透给面板，让「通过并派出去」在空卡上就是禁用的（当场补正文能解禁）。
+- **派卡时写 board.json 失败会重试**。Windows 上杀毒和索引器会短暂占住目标文件，`rename` 抛 `EPERM`/`EACCES`/`EBUSY`。`writeJsonAtomic` 现在按 `[20, 40, 80, 160, 320]` 毫秒重试，只重试 rename，别的错误照旧抛。
+- **`board.json` 读盘分层容错**。文件不存在 / 内容不是合法 JSON / 结构不对，三种情况分开返回，读错不再全靠异常传递；**读降级、写拒绝**：读的时候尽量降级成空白板并报明原因，写的时候宁可失败也不拿半份数据覆盖。
+- **定时巡卡落到插件执行层**。以前「到点回来看板」只是开机词里的一句话，写不写全看管家记不记得。现在结算每轮调一次 `ensurePatrolReminder`：有 doing 卡且没提醒就建、有卡有提醒不动、没 doing 卡就删、都没有就什么都不做。放锁外、`create`/`list` 全 try/catch。宿主 `workspace/session-stop` 会清掉该会话全部提醒，所以靠每轮自愈重建，不能建一次管一辈子。
+- **`test/smoke.mjs` 一条从来没跑过的断言**。它还在找工作区根目录的 `titles.json`，但标题缓存早搬到 `~/.dsh/butler/workspaces/<工作区编码>/session-titles.json` 了。以前本机没有 `board.json`，这段整体 skip，所以一直是假绿。改成用 `resolveDataDir()` 算路径，同时保留老路径兼容。
+
+### 变更
+
+- **包名统一回 `dsh-butler`**（去掉 `-board` 后缀）。2026-12-03 那次改名是为了避开 npm 上的重名，但本插件从没发过 npm，改名只换来「目录名与包名不一致」的一串坑：doctor 报 bundle-identity-drift 高危、宿主重扫 `node_modules` 时 import failed、`sync-plugin.ps1` 的硬编码目录名与包名对不上。现在源码目录、仓库名、`insert.id`、导出 `name`、`package.json` 的 `name` 五处完全一致。**装过 0.1.0 / 0.1.1 的人注意**：`node_modules` 里的目录名如果还叫 `dsh-butler-board`，先删掉再装，否则启动崩（`node scripts/check-install.mjs` 会告诉你哪几处对不上）。
+- **工人守则拆两层**。通用层（`工人守则.md`，跟着包发给任何项目，压到 1500 字符以内）只写通用边界；项目专属内容放板目录的 `工人守则.local.md`。起因是有 71 张卡带 prompt、平均正文 3460 字节，而守则 3576 字符里 1653 字节（22%）是本机专属的目录清单，那些路径在别的项目一个都不存在，还要求工人「动手前先读 `工作区布局规范.md`」（那份文件也没有）。
+- **派卡支持按 agent 预设建会话**。`sessionController.create` 的 `agentPreset` 字段以前从没传过，所有工人都跑 profile 默认的 `standard`，跟卡的用途无关。现在 `--preset` > 卡上 `agentPreset`，校验不在清单里会报「可用预设：…」，空值时**一个键都不带**（行为与改前逐字节相同）。面板有下拉，broken 的预设禁用并标注。
+- **收起胶囊的数字改成「正在跑的工人数」**。原来数的是「在板上 + 有会话的卡」，待验收的卡会话还挂着但活已经停了，数进去回答不了「现在有没有人在干活」。现在口径是「在板上 + 在做 + 真有会话」，0 的时候写「空闲」。展开后的卡片区标题同源同数。
+- **工人守则新增两条**：缺关键输入时停在卡上留 note 请人补，不许自己出去找替代品顶上；动手前先读卡上点名的 skill。同时把「权限由建卡的人定，不由你申请」补回沙箱那节。
+- **管家开机词的定时巡卡落成 `schedule_create` 真提醒**，并加了一段「这张卡要用哪个 skill，派卡时点名」。根目录那份通用模板也同步加了。
+
+### 验证
+
+`node test/all.mjs` → 45 套全绿，3111 条断言。这几张卡各带一套新测试：`test/patrol.mjs`（62 条，巡卡）、`test/fs-atomic.mjs`（32 条，原子写重试）、`test/board-tolerance.mjs`（48 条，读板容错）、`test/cli-reminder.mjs`（31 条，reminder 子命令）。每张卡的闸门都做过反向验证（把闸门拆掉看断言会不会红）。
+
 ## [0.1.1] - 2026-12-03
 
 修的是**升级路径**，不是功能：从旧版装上来会直接崩在 web boot。
@@ -59,5 +91,6 @@
 - `board` 撞号提示按前缀分组：同前缀标「真撞号」，跨前缀标「历史遗留」。
 - 读板的读路径永不建文件：`readBoardOrBlank` 遇到 ENOENT 只回空板 + `missing: true`。
 
+[0.1.2]: https://github.com/la1379/dsh-butler/releases/tag/v0.1.2
 [0.1.1]: https://github.com/la1379/dsh-butler/releases/tag/v0.1.1
 [0.1.0]: https://github.com/la1379/dsh-butler/releases/tag/v0.1.0
