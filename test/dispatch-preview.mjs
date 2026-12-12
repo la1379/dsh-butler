@@ -41,6 +41,7 @@ const RULES_HEAD = '# 工人守则（预览桩）'
 const RULES_TEXT = RULES_HEAD + '\n\n> 派卡时随 prompt 一起下发，所有工人会话共用。\n\n## 只做卡上那件事\n\n做到就停。\n'
 const LOCAL_HEAD = '# 工人守则·本仓库层（预览桩）'
 const LOCAL_TEXT = LOCAL_HEAD + '\n\n只有这个仓库成立的规则。\n'
+const SKILLS_HEAD = '## 这张卡点名的 skill'
 
 const root = mkdtempSync(join(tmpdir(), 'butler-preview-'))
 const boardPath = join(root, 'board.json')
@@ -76,6 +77,13 @@ const CARDS = [
   },
   // c8：两段都空：一个字都不该长出来。
   { id: 'c8', title: '两段都空', status: 'todo', prompt: '两段都空。' },
+  // c9：卡上点名了 skill：工人正文里要多一段「这张卡点名的 skill」。
+  {
+    id: 'c9', title: '点名 skill 的活', status: 'todo', prompt: '先读 skill 再动手。',
+    skills: ['coding-skill', 'docx'],
+  },
+  // c10：skills 是空数组：等于没点名，一个字都不该长出来（老卡行为不变）。
+  { id: 'c10', title: 'skills 空数组', status: 'todo', prompt: '没有点名任何 skill。', skills: [] },
 ]
 const writeBoard = (cards = CARDS) =>
   writeFileSync(boardPath, JSON.stringify({ project: '预览测试', mainline: '派卡前先看一眼', cards }, null, 2) + '\n', 'utf8')
@@ -159,8 +167,10 @@ check('segments 三段齐全（都非空）',
   && typeof seg.scope === 'string' && seg.scope.length > 0
   && typeof seg.rules === 'string' && seg.rules.length > 0,
   JSON.stringify({ card: seg.card?.length, scope: seg.scope?.length, rules: seg.rules?.length }))
-check('segments 用两个分隔符拼起来正好等于 text',
-  [seg.card, seg.scope, seg.rules].filter(Boolean).join(SEP) === pv1.text,
+// skills 键一定在（c1 没点名 skill，所以是空串）：老卡多一个空键不算变化，少一个键才是。
+check('c1 没点名 skill：segments.skills 键在，值是空串', seg.skills === '', JSON.stringify(seg.skills))
+check('segments 按顺序拼起来正好等于 text',
+  [seg.card, seg.scope, seg.skills, seg.rules].filter(Boolean).join(SEP) === pv1.text,
   JSON.stringify(String(pv1.text ?? '').slice(0, 60)))
 check('segments.card 就是卡上写的那句正文', seg.card === cardOf('c1').prompt, JSON.stringify(seg.card))
 check('segments.scope 带上了卡上的路径',
@@ -223,7 +233,8 @@ const pv3 = r.data ?? {}
 check('没写范围的卡：segments.scope 是空串', pv3.segments?.scope === '', JSON.stringify(pv3.segments?.scope))
 check('没写范围的卡：text 里没有 `## 范围`',
   !String(pv3.text ?? '').includes('## 范围'), String(pv3.text ?? '').slice(0, 60))
-check('没写范围的卡：text 仍然由两段拼成', [pv3.segments?.card, pv3.segments?.rules].filter(Boolean).join(SEP) === pv3.text, '')
+check('没写范围的卡：text 仍然由两段拼成',
+  [pv3.segments?.card, pv3.segments?.scope, pv3.segments?.skills, pv3.segments?.rules].filter(Boolean).join(SEP) === pv3.text, '')
 
 // ————————————————————————————————————————————————
 // 三之二、scope / readScope 四种组合的渲染
@@ -276,9 +287,37 @@ check('两段都空：text 里没有 `## 范围`',
 // 这条对 c7（两段都在）也断一次，防止「scope 段拼进 text 时被再包一层」。
 const pv7 = (await preview('c7')).data ?? {}
 check('两段都有时：segments 拼回去还是正好等于 text',
-  [pv7.segments?.card, pv7.segments?.scope, pv7.segments?.rules].filter(Boolean).join(SEP) === pv7.text, '')
+  [pv7.segments?.card, pv7.segments?.scope, pv7.segments?.skills, pv7.segments?.rules].filter(Boolean).join(SEP) === pv7.text, '')
 check('两段都有时：bytes 是 text 的 utf8 字节数',
   pv7.bytes === Buffer.byteLength(String(pv7.text ?? ''), 'utf8'), String(pv7.bytes))
+
+// ————————————————————————————————————————————————
+// 三之三、卡上点名的 skill（skills）：多一段，顺序在范围之后、守则之前
+// ————————————————————————————————————————————————
+// 起因：工人会话里有 skill 清单也有 skill 工具，但卡上不点名它就不主动去读（c107：135 帧 0 次 skill 调用）。
+// 卡上写了 skills 就在正文里点名，并明说「不会自己加载」；没写就一个字都不长。
+const pv9 = (await preview('c9')).data ?? {}
+check('点名 skill 的卡：segments.skills 非空', typeof pv9.segments?.skills === 'string' && pv9.segments.skills.length > 0, '')
+check('点名 skill 的卡：段落带标题', String(pv9.segments?.skills ?? '').startsWith(SKILLS_HEAD),
+  JSON.stringify(String(pv9.segments?.skills ?? '').slice(0, 60)))
+check('点名 skill 的卡：两个名字都在',
+  ['- `coding-skill`', '- `docx`'].every((item) => String(pv9.segments?.skills ?? '').includes(item)), '')
+check('点名 skill 的卡：段落里说了「不会自己加载」', String(pv9.segments?.skills ?? '').includes('不会自己加载'), '')
+check('点名 skill 的卡：text 里有这一段', String(pv9.text ?? '').includes(SKILLS_HEAD), '')
+check('点名 skill 的卡：顺序是 范围 → skill → 守则（skill 段紧挨守则）',
+  (() => {
+    const text = String(pv9.text ?? '')
+    return text.indexOf(SKILLS_HEAD) < text.indexOf('## 只做卡上那件事')
+  })(), '')
+check('点名 skill 的卡：segments 拼回去正好等于 text',
+  [pv9.segments?.card, pv9.segments?.skills, pv9.segments?.rules].filter(Boolean).join(SEP) === pv9.text, '')
+
+const pv10 = (await preview('c10')).data ?? {}
+check('skills 空数组的卡：segments.skills 是空串', pv10.segments?.skills === '', JSON.stringify(pv10.segments?.skills))
+check('skills 空数组的卡：text 里没有 skill 段',
+  !String(pv10.text ?? '').includes(SKILLS_HEAD), String(pv10.text ?? '').slice(0, 80))
+check('skills 空数组的卡：segments 拼回去正好等于 text',
+  [pv10.segments?.card, pv10.segments?.rules].filter(Boolean).join(SEP) === pv10.text, '')
 
 // ————————————————————————————————————————————————
 // 四、只读：不写盘、不建会话

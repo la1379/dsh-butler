@@ -194,6 +194,31 @@ check('--help 说清 --read-scope 可重复或逗号分隔',
 check('--help 说清 --read-scope 是「能读、不许改」',
   helpText.includes('一个字节都不许改'), '')
 
+// —— 11. add --skill：卡上点名的 skill，工人动手前会先用 skill 工具读一遍 ——
+// 跟第 10 条同一个路数：只验帮助不算数，要读回 board.json 看卡上存成了什么。
+const skillBoard = () => JSON.parse(readFileSync(join(wsA, 'board.json'), 'utf8'))
+// ① 可重复给
+const addSkillRepeat = runCli(CLI_SRC, ['add', '点名 skill 的卡', '--prompt', 'y', '--skill', 'coding-skill', '--skill', 'docx'], { cwd: wsA })
+check('add --skill 重复给：退出码 0', addSkillRepeat.status === 0, 'exit=' + String(addSkillRepeat.status) + ' ' + out(addSkillRepeat).slice(0, 200))
+check('add --skill 重复给：卡上是 skills 数组，两项都在',
+  JSON.stringify(skillBoard().cards.at(-1)?.skills) === '["coding-skill","docx"]', JSON.stringify(skillBoard().cards.at(-1)?.skills))
+check('add --skill：标题没被选项吃掉', skillBoard().cards.at(-1)?.title === '点名 skill 的卡', String(skillBoard().cards.at(-1)?.title))
+// ② 逗号分隔一次给
+const addSkillComma = runCli(CLI_SRC, ['add', '逗号分隔的 skill', '--skill', 'coding-skill, docx'], { cwd: wsA })
+check('add --skill 逗号分隔：退出码 0', addSkillComma.status === 0, 'exit=' + String(addSkillComma.status))
+check('add --skill 逗号分隔：拆成两项（含空格也去掉）',
+  JSON.stringify(skillBoard().cards.at(-1)?.skills) === '["coding-skill","docx"]',
+  JSON.stringify(skillBoard().cards.at(-1)?.skills))
+// ③ 不给这个选项：卡上不该长出空数组
+const addSkillPlain = runCli(CLI_SRC, ['add', '没点名 skill 的卡'], { cwd: wsA })
+check('add 不给 --skill：卡上不长 skills 字段',
+  addSkillPlain.status === 0 && skillBoard().cards.at(-1)?.skills === undefined,
+  JSON.stringify(skillBoard().cards.at(-1)?.skills))
+// ④ 帮助里得写清楚
+check('--help 里写了 --skill', helpText.includes('--skill'), '')
+check('--help 说清 --skill 的用途（工人动手前会先用 skill 工具读一遍）',
+  helpText.includes('卡上点名的 skill') && helpText.includes('先用 skill 工具读一遍'), '')
+
 // 收尾：临时目录整棵删掉（scratch 下面全是这次造的，不碰别处）。
 try {
   rmSync(scratch, { recursive: true, force: true })

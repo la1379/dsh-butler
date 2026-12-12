@@ -238,13 +238,14 @@ node <插件目录>/butler-cli.mjs propose "面板配色统一成四套" --why "
 - `claim` 要完整会话 id，不是面板上截断过的代号。完整 id 在 `~/.dsh/sessions/<工作区编码目录>/` 下的会话目录名里（一串 UUID，可能带 `session-` 前缀）。`claim` 不验证会话存不存在，绑错了小窗就不显示这个会话。
 - `propose` 出来的 `pN` 是提议；`accept pN` 才转成卡（`cN`），`drop pN` 划掉。
 
-### 卡上的 `prompt` 和 `scope`：这是给工人看的
+### 卡上的 `prompt` / `scope` / `skills`：这是给工人看的
 
-派卡（`dispatch`）时，下发给工人会话的正文是**三段拼起来**：
+派卡（`dispatch`）时，下发给工人会话的正文是**四段拼起来**：
 
 ```
 卡的 prompt        做什么 / 已知什么 / 走哪条路 / 怎么验收
-scope（可选）      只允许改哪些路径
+scope（可选）      只允许改哪些路径（readScope 另有一份只读参考清单）
+skills（可选）     这张卡点名的 skill，工人动手前先读一遍
 工人守则.md        通用边界（边界 / 算完 / 汇报 / 代码规矩）
 ```
 
@@ -280,6 +281,14 @@ fs.writeFileSync('board.json',JSON.stringify(b,null,2)+'\n');
 ```
 
 （改了先备份。`board.json` 是单一真相。）
+
+**`skills` 也是字符串数组**，卡上点名之后，工人动手前会先用 `skill` 工具把那几个 skill 读一遍：
+
+```json
+"skills": ["coding-skill", "docx"]
+```
+
+工人会话里**本来就有**完整 skill 清单，也有 `skill` 工具——但卡上不点名它不会主动去翻（c107 那张卡的会话日志 135 帧里 `skill` 调用是 0 次）。所以想让这张卡用某个 skill，写在这里，别指望它自己想起来。CLI 是 `add "标题" --prompt ... --skill coding-skill --skill docx`（也能 `--skill a,b` 逗号一次给），面板是派前审阅区最下面那个 skill 框。没写这个字段的卡不拼这段，不影响老卡。
 
 
 ## 交接档

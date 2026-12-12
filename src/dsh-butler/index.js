@@ -4504,13 +4504,36 @@ export function apply(ctx, rawConfig = {}) {
     `任务卡 ${card.id}：${card.title}\n\n目标是把这个活干完，干完写交接：干完什么、还剩什么、下一步是什么。`
 
   /**
-   * 拼出「工人会话真正收到的那段话」：卡正文 + 范围 + 工人守则，三段用分隔线隔开。
+   * 卡上点名的 skill → 工人正文里的「这张卡点名的 skill」一段。
    *
-   * 为什么三段而不是全塞卡里：卡只该写这一件事（做什么/已知/路径/验收），
+   * 为什么要单独一段而不是在守则里提一句：工人会话里**有** skill 清单也**有**
+   * `skill` 工具，但没人点名它不会主动去读（c107 的会话里 skill 调用是 0 次）。
+   * 卡上写了 `skills`，就把名字列在这里、叫它动手前先读；没写的一个字都不拼，
+   * 老卡行为不变。
+   */
+  const skillsBlockOf = (card) => {
+    const names = Array.isArray(card?.skills)
+      ? card.skills.map((item) => String(item ?? '').trim()).filter(Boolean)
+      : []
+    if (!names.length) return ''
+    return [
+      '## 这张卡点名的 skill',
+      '',
+      '动手前先用 `skill` 工具读一遍，**它不会自己加载**：',
+      '',
+      ...names.map((name) => '- `' + name + '`'),
+    ].join('\n')
+  }
+
+  /**
+   * 拼出「工人会话真正收到的那段话」：卡正文 + 范围 + 点名的 skill + 工人守则，
+   * 段与段之间用分隔线隔开。
+   *
+   * 为什么分段而不是全塞卡里：卡只该写这一件事（做什么/已知/路径/验收），
    * 守则是每张卡都要的通用边界，抄进卡里会让卡长到读不完，反而更容易跑偏。
    * 守则读不到就只有卡本身——它是加强项，不该因为它缺失就派不出去。
    *
-   * 返回里带 segments（三段分开给）：面板要能分段显示「哪一段是守则」，
+   * 返回里带 segments（各段分开给）：面板要能分段显示「哪一段是守则」，
    * preview 路由也用它，不再自己拼一遍。
    */
   const composeWorkerText = (card, rules) => {
@@ -4526,12 +4549,15 @@ export function apply(ctx, rawConfig = {}) {
     const fromCardPrompt = promptText.trim().length > 0
     const cardBody = fromCardPrompt ? promptText : workerFallbackBody(card)
     const scopeText = scopeBlockOf(card)
+    // skill 段紧挨着守则：两者都是「怎么干」的元信息。
+    const skillsText = skillsBlockOf(card)
     const rulesText = String(rules ?? '')
-    const segments = { card: cardBody, scope: scopeText, rules: rulesText }
-    const text = [cardBody, scopeText, rulesText].filter(Boolean).join('\n\n---\n\n')
+    const segments = { card: cardBody, scope: scopeText, skills: skillsText, rules: rulesText }
+    const text = [cardBody, scopeText, skillsText, rulesText].filter(Boolean).join('\n\n---\n\n')
     return {
       cardBody,
       scopeText,
+      skillsText,
       text,
       bytes: Buffer.byteLength(text, 'utf8'),
       fromCardPrompt,

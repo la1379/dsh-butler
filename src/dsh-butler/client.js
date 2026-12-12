@@ -1294,6 +1294,8 @@ const settleText = (card) => {
           // 只读参考（readScope）：跟 scope 同构的路径清单，一行一个。
           // 单独一份草稿，不跟 scope 混：混在一起存回去就变成了「这些也能改」。
           const draftReadScope = Array.isArray(card.readScope) ? card.readScope.join('\n') : ''
+          // 卡上点名的 skill：一行一个名字，存回卡里是 skills 字段。
+          const draftSkills = Array.isArray(card.skills) ? card.skills.join('\n') : ''
           setPreview({
             cardId: card.id,
             text: String(res.text ?? ''),
@@ -1318,6 +1320,8 @@ const settleText = (card) => {
             origBody: draftBody,
             origScope: draftScope,
             origReadScope: draftReadScope,
+            skillsText: draftSkills,
+            origSkills: draftSkills,
           })
         } catch (error) {
           setToast(String(error))
@@ -1354,6 +1358,11 @@ const settleText = (card) => {
           .split('\n')
           .map((line) => line.trim())
           .filter(Boolean)
+        // 卡上点名的 skill：一行一个名字，存回卡里是 skills 字段。
+        const skillsList = String(preview.skillsText ?? '')
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
         // 预设改动也一起存回卡里：它是这张卡的规格（跟 prompt/scope 同级），不是一次性覆盖。
         // 没改就不带这个字段——带上空的会让「卡上没有预设」跟「显式清成空」混成一样。
         const presetText = String(preview.agentPreset ?? '').trim()
@@ -1367,9 +1376,10 @@ const settleText = (card) => {
               prompt: promptText,
               scope: scopeList,
               readScope: readScopeList,
+              skills: skillsList,
               ...presetPatch,
             }),
-            '正文、范围和只读参考存好了',
+            '正文、范围、只读参考和点名的 skill 存好了',
           )
           if (!saved) return
           await post('dispatch', { cardId })
@@ -2255,6 +2265,7 @@ const settleText = (card) => {
             const edited = preview.body !== preview.origBody
               || preview.scopeText !== preview.origScope
               || preview.readScopeText !== preview.origReadScope
+              || preview.skillsText !== preview.origSkills
             const rulesText = String(preview.segments?.rules ?? '')
             const fallbackText = String(preview.segments?.card ?? '')
             // 能不能派：后端说了算（跟 dispatch 闸门同源）。false 时按钮禁掉 + 一行红字。
@@ -2400,6 +2411,22 @@ const settleText = (card) => {
                 }),
                 h('div', { style: previewHintStyle(theme) },
                   '这是卡的 readScope（只读参考），改完会存进卡里'),
+              ),
+              // 卡上点名的 skill：一行一个。工人会话里有 skill 清单也有 skill 工具，但没人点名
+              // 它不会主动去读——写在这里，派出去的正文里就会多一段叫它先读。
+              h('div', {
+                key: 'skillsBox',
+                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+              },
+                h('textarea', {
+                  rows: 3,
+                  value: preview.skillsText,
+                  placeholder: 'coding-skill',
+                  style: previewInputStyle(theme),
+                  onChange: (event) => setPreview({ ...preview, skillsText: String(event.target.value ?? '') }),
+                }),
+                h('div', { style: previewHintStyle(theme) },
+                  'skill（一行一个，卡上点名的会先被读一遍）'),
               ),
               // 守则：只读。改它会影响所有卡，所以面板上只给看、给滚。
               h('div', {

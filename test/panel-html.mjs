@@ -227,6 +227,11 @@ const ARCH = board.cards.filter((card) => card.archivedAt)
 // （卡正文 + 范围 + 守则，两个 \n\n---\n\n 分隔），这样面板那一侧的断言才验得到真东西。
 const RULES_STUB = '# 工人守则（面板桩）\n\n只做卡上那件事。'
 const fallbackBodyOf = (card) => `任务卡 ${card.id}：${card.title}\n\n目标是把这个活干完，干完写交接：干完什么、还剩什么、下一步是什么。`
+const skillsBlockOf = (card) => {
+  const list = Array.isArray(card.skills) ? card.skills.map((item) => String(item).trim()).filter(Boolean) : []
+  if (list.length === 0) return ''
+  return '## 这张卡点名的 skill\n\n动手前先用 `skill` 工具读一遍，**它不会自己加载**：\n\n' + list.map((item) => '- `' + item + '`').join('\n')
+}
 const scopeBlockOf = (card) => {
   const listOf = (raw) => (Array.isArray(raw) ? raw.map((item) => String(item).trim()).filter(Boolean) : [])
   const writeList = listOf(card.scope)
@@ -247,9 +252,10 @@ const previewPayload = (cardId) => {
   const segments = {
     card: String(card.prompt || fallbackBodyOf(card)),
     scope: scopeBlockOf(card),
+    skills: skillsBlockOf(card),
     rules: RULES_STUB,
   }
-  const full = [segments.card, segments.scope, segments.rules].filter(Boolean).join('\n\n---\n\n')
+  const full = [segments.card, segments.scope, segments.skills, segments.rules].filter(Boolean).join('\n\n---\n\n')
   return {
     ok: true, cardId: card.id, title: card.title, status: card.status ?? 'todo',
     permission: String(card.permission || 'danger-full-access'),
@@ -672,7 +678,13 @@ check('点「派出去」不发 dispatch（派前先看一眼，还没真派）'
 // —— 审阅区：摊开工人实际会收到的那段话 ——
 const c3PreviewRow = rowOfTitle('没白话的老卡')
 const c3Areas = textareasOf(c3PreviewRow)
-check('审阅区里有正文、范围、只读参考三个输入框', c3Areas.length === 3, 'got=' + c3Areas.length)
+check('审阅区里有正文、范围、只读参考、skill 四个输入框', c3Areas.length === 4, 'got=' + c3Areas.length)
+check('skill 框初值是卡的 skills（c3 没点名，空着）', c3Areas[3]?.props?.value === '',
+  JSON.stringify(c3Areas[3]?.props?.value))
+check('skill 框下面说清楚「卡上点名的会先被读一遍」',
+  text(c3PreviewRow).includes('skill（一行一个，卡上点名的会先被读一遍）'), '')
+check('skill 框 placeholder 点了个例子（coding-skill）', c3Areas[3]?.props?.placeholder === 'coding-skill',
+  JSON.stringify(c3Areas[3]?.props?.placeholder))
 check('正文框是多行（rows 9 左右）', Number(c3Areas[0]?.props?.rows) >= 8, String(c3Areas[0]?.props?.rows))
 check('正文框初值是卡上的 prompt（c3 没写，空着）', c3Areas[0]?.props?.value === '',
   JSON.stringify(c3Areas[0]?.props?.value))
@@ -731,12 +743,15 @@ check('正文填上之后那行红字消失',
   !text(rowOfTitle('没白话的老卡')).includes('工人收到的只有一行标题'))
 await act(() => textareasOf(rowOfTitle('没白话的老卡'))[1].props.onChange({ target: { value: 'src/a.js\nstate_tmp/' } }))
 await act(() => textareasOf(rowOfTitle('没白话的老卡'))[2].props.onChange({ target: { value: 'project.md\ndocs/\n' } }))
+await act(() => textareasOf(rowOfTitle('没白话的老卡'))[3].props.onChange({ target: { value: 'coding-skill\ndocx\n' } }))
 const typedAreas = textareasOf(rowOfTitle('没白话的老卡'))
 check('正文框改完值跟上了', typedAreas[0]?.props?.value === '改过的卡正文', JSON.stringify(typedAreas[0]?.props?.value))
 check('范围框改完值跟上了', typedAreas[1]?.props?.value === 'src/a.js\nstate_tmp/',
   JSON.stringify(typedAreas[1]?.props?.value))
 check('只读参考框改完值跟上了', typedAreas[2]?.props?.value === 'project.md\ndocs/\n',
   JSON.stringify(typedAreas[2]?.props?.value))
+check('skill 框改完值跟上了', typedAreas[3]?.props?.value === 'coding-skill\ndocx\n',
+  JSON.stringify(typedAreas[3]?.props?.value))
 requests.length = 0
 await act(() => previewGoBtn().props.onClick())
 const goBoard = lastPost('board')
@@ -758,6 +773,9 @@ check('存卡的 body 里 c3 的 readScope 也按行拆回数组（空行被丢�
 check('存卡的 body 里 scope 和 readScope 是两份，没糊在一起',
   JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.scope) !==
     JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.readScope), '')
+check('存卡的 body 里 c3 的 skills 按行拆回数组（空行被丢掉）',
+  JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.skills) === '["coding-skill","docx"]',
+  JSON.stringify(goBoard?.body?.cards?.find((card) => card.id === 'c3')?.skills))
 check('存卡不带 replaceCards（局部更新，别的卡原样留着）', goBoard?.body?.replaceCards === undefined,
   String(goBoard?.body?.replaceCards))
 check('dispatch body 只带 cardId=c3', (() => {

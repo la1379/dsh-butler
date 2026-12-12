@@ -483,6 +483,18 @@ c88 把 Host 白名单加进了 `fenced()`，只封了写侧；`/butler/panel-da
 
 ## 更新记录
 
+- 2026-12-12：**卡上点名 skill，工人就会去读（c108）**。病灶不是工人没能力：工人会话里**有**完整 skill 清单（36 个，`<system-reminder>` 里的 available_skills）、**也有** `skill` 工具（`{"name":"skill","description":"Load the full instructions for a skill..."}`），但 c107 那张卡的会话日志 135 帧里，工具调用是 `pwsh 89 / edit 53 / read 29 / grep 9 / write 9`，**`skill` 0 次**。卡上不点名、守则不提，它不会想到去翻。
+  - 卡上新字段 `card.skills`（字符串数组）。`skillsBlockOf(card)` 拼出「## 这张卡点名的 skill / 动手前先用 `skill` 工具读一遍，**它不会自己加载** / - 名字」；空数组或没这个字段返回空串，老卡一个字符都不长。
+  - `composeWorkerText` 现在是**四段**：卡正文 → 范围 → skill → 守则。`segments` 多了 `skills` 键、返回值多了 `skillsText`；`text` 由四段 filter+join 拼。skill 段紧挨守则，因为两者都是「怎么干」的元信息。dispatch 和 preview 仍共用这一个入口。
+  - `src/dsh-butler/工人守则.md` 新增一节「动手前先读卡上点名的 skill」，同时把 c107 为字数删掉的「**权限由建卡的人定，不由你申请。**」补回沙箱那节。**通用层从 1496 压到正好 1500 字符**（上限 `MAX_CHARS = 1500`，`test/worker-rules.mjs:29`）：删的是措辞不是规则（optional 档的举例压短、「判断错了会怎样」那句合并、汇报那两句合并）。**记账：以后再加规则必须先删出地方，不许改 MAX_CHARS。**
+  - 插件自带 `src/dsh-butler/管家开机词.md` 第 3 条里加一段：这张卡要用哪个 skill 派卡时点名（写卡的 `skills`、CLI `--skill`、面板审阅区的 skill 框），清单以会话下发的为准。**根目录那份独立模板 `管家开机词.md` 这次没跟着加——c107 两份都加了，这次不一致，是漏的，待补。**
+  - CLI 两份逐字相同（SHA256 `1C4DD89E85F9141F8D5184EF54ED48905A728C002E843CB8225EF01D9B709C46`）加 `add --skill`：可重复 / 逗号分隔，照 `--read-scope` 的路数（`REPEATABLE_FLAGS` 加一项、`skillsFromFlags` 与 `readScopeFromFlags` 共用 `listFromFlags`）；`addCard` 签名加 `skills = []`，非空才写字段。
+  - 面板 `src/dsh-butler/client.js`：照 readScope 那条路加 `skillsBox`（textarea rows 3，placeholder `coding-skill`，提示「skill（一行一个，卡上点名的会先被读一遍）」），`openPreview` / `confirmDispatch` 一起读写 `skillsText` / `origSkills`，草稿脏判断带上它。后端 `mergeCards` 是按 id 浅合并，不需要字段白名单。
+  - 测试：全量 **45 套 3111 条**（改前 3074）。dispatch-preview 67（+11，造 c9 带 skills、c10 空数组）、worker-rules 32（+5，含「不写死 skill 名和数量、不写机器绝对路径」）、panel-html 496（+…，审阅区四个输入框、skill 框初值/placeholder/提示语、改完值跟上、存卡 body 里 skills 按行拆回数组）、cli-portable 38（+5，`--skill` 重复给 / 逗号给 / 不给都不长字段 + 帮助文本）。
+  - 反向验证：把 `skillsBlockOf` 的判断临时改成 `if (true) return ''` → dispatch-preview 报 5 条红、`{"checks":67,"failures":5}` 退出码 1；改回来 67 条全绿。源码里 grep `if (true)` / `if (false &&` / `反向验证` 零残渣。
+  - 交接档 `~/.dsh/butler/workspaces/2f2cfed8-bro问我dsh管家插件/handoff/技能点名-2026-12-12.md`（8452 字节）。**文件名这次是派卡时写死的**：c106 那次工人拿 `board.mainline` 前 40 字拼档名，拼出个病句名，还被插件判成「越界碰了 handoff/」。**以后派卡 prompt 里写死交接档名。**
+  - 经验：**「工人不会用 skill」这类判断，先去会话日志数调用次数再下结论**。我一开始也只是猜「可能没注册 skill 工具」，数了一遍才发现清单和工具都在、调用是 0——「没能力」和「没想到」是两件事，修法完全不同。
+
 - 2026-12-12：**空正文的卡不许派 + scope 分「可改 / 只读参考」两段（c106）**。病灶：`workerFallbackBody` 在 `card.prompt` 为空时造「任务卡 X：标题 / 目标是把活干完」，工人拿到一行标题就跑到别的目录翻材料（实测有工人跑了 186 次目录枚举，撞上一张同名作业的图就照着干）。
   - 硬闸门 `src/dsh-butler/index.js:2921-2928`：`dispatch` 拼正文之前先 trim，空就直接 `return { ok: false, cardId, error: '这张卡没写正文，工人收到的只有一行标题。先把要做的事写进卡里再派。' }`，**一个会话都不建**。`workerFallbackBody` / `composeWorkerText` 里那句兜底保留，但只服务预览（预览要能显示空态）；`composeWorkerText` 新增 `canDispatch: fromCardPrompt`，面板据此禁用「通过并派出去」并给一行红字。
   - `scopeBlockOf` `src/dsh-butler/index.js:4455-4493`：新字段 `card.readScope`（数组，与 `scope` 同构）。两段都空仍返回空串（不长空标题）；只有只读段时第二段单独出现，且**不追加**「回到上面这些路径继续」那句（加了就自相矛盾）。`composeWorkerText` 的 `bytes` / `segments.scope` 仍按拼出来的整段算。

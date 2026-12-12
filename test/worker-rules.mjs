@@ -64,6 +64,18 @@ check('开机词要求派卡前先找这张卡的输入',
 check('开机词写明只在对话里的要求必须抄进 prompt',
   bootword.includes('抄进 prompt') && bootword.includes('工人看不到我们的聊天记录'), '')
 
+// 卡上点名 skill：工人会话里有 skill 清单也有 skill 工具，但没人点名它不会主动去翻
+// （c107 那张卡 135 帧里 skill 调用 0 次）。守则要教它「卡上点名了就先读」，开机词要教管家「派卡时点名」。
+// 不写死数量、不写死某几个 skill 名、不写机器绝对路径——清单会变，以会话下发的为准。
+check('通用层有「卡上点名了 skill 就先用 skill 工具读」规则',
+  general.includes('`skill` 工具') && general.includes('不会自己加载'), '')
+check('通用层说清卡上没点名的 skill 别乱加', general.includes('没点名的别乱加'), '')
+check('通用层补回「权限由建卡的人定」', general.includes('权限由建卡的人定，不由你申请。'), '')
+check('通用层 skill 规则不写死 skill 名和数量、不写机器绝对路径',
+  !/C:\\Users\\/.test(general) && !/skill`[^`\n]*`[\s\S]{0,40}\d+ 个/.test(general), '')
+check('开机词要求派卡时点名 skill',
+  bootword.includes('这张卡要用哪个 skill，派卡时点名') && bootword.includes('--skill'), '')
+
 // ————————————————————————————————————————————————
 // 二、本仓库层：文件在，且装的是搬过来的那些东西
 // ————————————————————————————————————————————————

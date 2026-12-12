@@ -644,7 +644,7 @@ function duplicateNumbers(list) {
   return out.sort((a, b) => a.number - b.number)
 }
 
-export function addCard(board, { title, prompt = '', note = '', status = 'todo', agentPreset = '', readScope = [] }) {
+export function addCard(board, { title, prompt = '', note = '', status = 'todo', agentPreset = '', readScope = [], skills = [] }) {
   if (!title) throw new Error('卡要有标题')
   if (!STATUS.has(status)) throw new Error(STATUS_TEXT)
   const card = { id: nextId(board.cards ?? [], 'c'), title, status }
@@ -657,6 +657,11 @@ export function addCard(board, { title, prompt = '', note = '', status = 'todo',
     .map((item) => String(item ?? '').trim())
     .filter(Boolean)
   if (readList.length) card.readScope = readList
+  // 卡上点名的 skill：非空才写字段，空数组不写（跟 readScope 同一个道理）。
+  const skillList = (Array.isArray(skills) ? skills : [])
+    .map((item) => String(item ?? '').trim())
+    .filter(Boolean)
+  if (skillList.length) card.skills = skillList
   // 预设不在这里校验：合法清单在宿主手里（agentPresets.list()），CLI 只负责记下来，
   // 真派卡时由插件对清单核一次。空值不写字段——没有这个键就是「用宿主默认预设」，
   // 写个空串反而让人以为卡上指定了点什么。
@@ -1214,7 +1219,7 @@ export async function appendLog(line, projectPath = PROJECT_PATH) {
 // 可重复的选项：给过的每个值都收进数组（--read-scope a --read-scope b 等于 a,b）。
 // 别的选项重复了就是后者覆盖前者，只有这一类是「多值」，所以单列一张表，
 // 不把 parseArgs 改成全员数组——那会让几十处 flags.xxx 全变成数组。
-const REPEATABLE_FLAGS = new Set(['read-scope'])
+const REPEATABLE_FLAGS = new Set(['read-scope', 'skill'])
 
 function parseArgs(argv) {
   const positional = []
@@ -1244,7 +1249,12 @@ function parseArgs(argv) {
  * 空的（`--read-scope` 后面没值、或只写了逗号）当没给，不往卡里塞空字符串——
  * 空串会渲染成一行 `- ` 的空子弹，比不写更糟。
  */
-export function readScopeFromFlags(raw) {
+export function readScopeFromFlags(raw) { return listFromFlags(raw) }
+
+/** 把 --skill 收成名字数组：规则同 --read-scope（可重复、可逗号分隔）。 */
+export function skillsFromFlags(raw) { return listFromFlags(raw) }
+
+function listFromFlags(raw) {
   if (raw === undefined) return []
   const items = Array.isArray(raw) ? raw : [raw]
   return items
@@ -1540,7 +1550,9 @@ const USAGE = [
   '         认领必须带 --caller root（只有人能认领，防工人会话盖掉管家身份）',
   '  node {{CLI}} mainline <一句话>           改主线',
   '  node {{CLI}} add <标题> [--prompt X] [--note X] [--status doing] [--preset <预设id>] [--read-scope 路径]',
-  '                                                     加卡（默认 todo）',
+  '                                                     [--skill 名字] 加卡（默认 todo）',
+  '                                                     --skill 卡上点名的 skill，工人动手前会先用 skill 工具读一遍。',
+  '                                                       可重复给，也可一次给逗号分隔的（--skill a,b）',
   '                                                     --preset 记下这张卡该用哪个 agent 预设建会话（不写就是宿主默认预设）',
   '                                                     --read-scope 只读参考路径：工人可以读、一个字节都不许改。',
   '                                                       可重复给（--read-scope a --read-scope b），也可一次给逗号分隔的',
@@ -1712,6 +1724,7 @@ async function main() {
           status: flags.status ?? 'todo',
           agentPreset: addPreset,
           readScope: readScopeFromFlags(flags['read-scope']),
+          skills: skillsFromFlags(flags.skill),
         }),
       }))
       console.log('加了 ' + card.id + '：' + card.title)
