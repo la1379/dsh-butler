@@ -45,6 +45,25 @@ for (const banned of ['工作区布局规范.md', 'sync-plugin.ps1', 'c42']) {
 }
 check('通用层不含工作区布局那一节', !general.includes('工作区布局'), '')
 
+// c107：缺输入时「停下来问，不自己找替代品」。起因是一次第三方试用：作业要求只贴在对话里、
+// 没进工作区，工人拿到一张只有标题的卡，一句话没问，翻了 186 次目录，撞到另一门课的作业
+// 要求就照着那份把活干完了。守则以前只管「别改别人的文件」（读到就该停），没管「别去别处
+// 找材料顶上」。这一条防的就是这个，三个缺口都要点到：文件不在、路径对不上、拿不准是不是同一份。
+for (const needed of ['替代品', '不许另找材料顶上', '不在工作区', '路径对不上', '拿不准是不是同一份']) {
+  check(`通用层有「缺输入就停」规则，含「${needed}」`, general.includes(needed), '')
+}
+check('通用层给缺输入留了出口：留 note 或推 review',
+  general.includes('note <卡id>') && general.includes('推 review 说明缺口'), '')
+
+// 开机词：派卡前先找输入。同一个事故的另一个原因——管家拿到了要求却没抄进卡。
+// 只在本对话里的东西，工人看不到，必须抄进 prompt。
+const BOOTWORD = join(PKG_DIR, '管家开机词.md')
+const bootword = readFileSync(BOOTWORD, 'utf8')
+check('开机词要求派卡前先找这张卡的输入',
+  bootword.includes('派卡前先找这张卡的输入') && bootword.includes('输入'), '')
+check('开机词写明只在对话里的要求必须抄进 prompt',
+  bootword.includes('抄进 prompt') && bootword.includes('工人看不到我们的聊天记录'), '')
+
 // ————————————————————————————————————————————————
 // 二、本仓库层：文件在，且装的是搬过来的那些东西
 // ————————————————————————————————————————————————
