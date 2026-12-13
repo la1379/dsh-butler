@@ -1,5 +1,7 @@
 # dsh-butler（管家）
 
+[![test](https://github.com/la1379/dsh-butler/actions/workflows/test.yml/badge.svg)](https://github.com/la1379/dsh-butler/actions/workflows/test.yml)
+
 包名和仓库名都是 `dsh-butler`。
 
 DSH web 插件，v0.1.2。在 DSH 界面右下角挂一个小窗，告诉你这个项目做到哪、哪张卡在谁手里、哪些会话该交接了。配套一个命令行工具，用来写卡、改状态、生成交接档。
