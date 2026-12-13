@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import zlib from 'node:zlib'
-import { apply, encodeCwd, findLastTurnEvent, parseQueuedInputAfterTurnEnd, readSessionVerdict } from '../src/dsh-butler/index.js'
+import { apply, encodeCwd, findLastTurnEvent, parseQueuedInputAfterTurnEnd, readSessionVerdict, setSettleRoundImplForTest } from '../src/dsh-butler/index.js'
 import { checkRealBoardUnchanged, loadRealBoard } from './_lib/real-board.mjs'
 
 const failures = []
@@ -946,6 +946,63 @@ function readBoardSafe(path) {
   if (prev === undefined) delete process.env.DSH_HOME
   else process.env.DSH_HOME = prev
   rmSync(box, { recursive: true, force: true })
+}
+
+// —— 18. 结算失败留痕（settle-health）：一轮失败在 settle/state 两边都看得见 ——
+// 定时器里以前是空 catch，板被锁住时连着几小时什么都不做而面板全绿。这里用
+// setSettleRoundImplForTest 把 settleRound 换成一个必抛的假实现，走真路由验接线：
+//   a) 失败那一轮：settleNow 的 settleHealth.consecutiveFailures 是 1、recent 里有那句错
+//   b) 同一份状态从 state() 也读得到（面板 10 秒轮询看的就是它）
+//   c) 撤掉假实现后再结算一次 → 计数归零，但 lastError / recent 留着
+{
+  const box = makeSandbox([{ id: 'c1', title: '派出去的活', status: 'doing', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' }], {
+    log: turnRecords('completed'),
+  })
+  const host = makeHost(box)
+  const BOOM = '这块板被别的进程锁住了'
+  const warns = []
+  const prevWarn = console.warn
+  console.warn = (...args) => { warns.push(args.join(' ')) }
+  let settleFailed = null
+  try {
+    setSettleRoundImplForTest(async () => { throw new Error(BOOM) })
+    settleFailed = await host.hit('settle')
+  } finally {
+    setSettleRoundImplForTest(null)
+    console.warn = prevWarn
+  }
+  check('留痕：失败那轮 settle 不抛（ok:false）', settleFailed?.data?.ok === false, JSON.stringify(settleFailed?.data?.error))
+  const health = settleFailed?.data?.settleHealth
+  check('留痕：settle 返回里带 settleHealth', health && typeof health === 'object', JSON.stringify(health))
+  check('留痕：consecutiveFailures 是 1', health?.consecutiveFailures === 1, String(health?.consecutiveFailures))
+  check('留痕：lastError 是造出来的那句', health?.lastError === BOOM, String(health?.lastError))
+  check('留痕：recent[0].message 是造出来的那句', health?.recent?.[0]?.message === BOOM,
+    JSON.stringify(health?.recent?.[0]))
+  check('留痕：失败那轮 console.warn 打了一行带 [butler] 的',
+    warns.some((line) => line.includes('[butler]') && line.includes(BOOM)), JSON.stringify(warns))
+  check('留痕：失败那轮卡没被结算（仍 doing）', cardOf(box.boardPath, 'c1').status === 'doing',
+    cardOf(box.boardPath, 'c1').status)
+
+  // state 那边：面板轮询走的就是这条（只读闭包里的现成值）
+  const s = await host.hit('state', undefined, 'GET')
+  check('留痕：state 返回里带 settleHealth', Boolean(s?.data?.settleHealth), JSON.stringify(s?.data?.settleHealth))
+  check('留痕：state 的 consecutiveFailures 也是 1', s?.data?.settleHealth?.consecutiveFailures === 1,
+    String(s?.data?.settleHealth?.consecutiveFailures))
+  check('留痕：state 的 recent[0].message 是造出来的那句', s?.data?.settleHealth?.recent?.[0]?.message === BOOM,
+    JSON.stringify(s?.data?.settleHealth?.recent?.[0]))
+
+  // 撤掉假实现，真结算一轮 → 计数归零，历史留着
+  const back = await host.hit('settle')
+  check('留痕：恢复后结算 ok', back?.data?.ok === true, JSON.stringify(back?.data?.error))
+  check('留痕：恢复后 consecutiveFailures 归零', back?.data?.settleHealth?.consecutiveFailures === 0,
+    String(back?.data?.settleHealth?.consecutiveFailures))
+  check('留痕：恢复后 lastError 还留着', back?.data?.settleHealth?.lastError === BOOM,
+    String(back?.data?.settleHealth?.lastError))
+  check('留痕：恢复后 recent 还有那条', back?.data?.settleHealth?.recent?.length === 1,
+    JSON.stringify(back?.data?.settleHealth?.recent))
+  check('留痕：恢复后卡照常落 review', cardOf(box.boardPath, 'c1').status === 'review',
+    cardOf(box.boardPath, 'c1').status)
+  done(host, box)
 }
 
 // —— 收尾：真实 board 一个字节没动 ——

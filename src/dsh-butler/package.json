@@ -27,6 +27,7 @@
     "client.js",
     "panel.html",
     "board-lock.js",
+    "settle-health.js",
     "data-dir.js",
     "audit-log.js",
     "card-ids.js",

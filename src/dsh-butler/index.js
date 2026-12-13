@@ -10,6 +10,7 @@ import { appendAutoApprove, appendOutOfScopeWriteOnce } from './audit-log.js'
 import { withFileLock } from './board-lock.js'
 import { isGeneratedId, nextId, usedNumbers } from './card-ids.js'
 import { resolveDataDir } from './data-dir.js'
+import { createSettleHealth, recordSettleFailure, recordSettleSuccess } from './settle-health.js'
 
 // 三者本来就可以不同：cordis.patch.yml 里 insert.name 是包名（宿主拿去解析模块），
 // insert.id 是补丁里的标签，这里导出的 name 是插件运行期身份。同机 dsh-see-screen
@@ -1255,6 +1256,16 @@ export function setRenameImplForTest(impl) {
   renameImpl = impl ?? rename
 }
 
+// settleRound 是 apply 闭包里的 const，外面够不着。要验证「一轮失败怎么记账」就得有个
+// 能把它替换掉的缝——照 renameImpl 的老套路，模块级引用 + 一个 setter，生产路径上保持
+// null，谁都不传就还是真的 settleRound。
+let settleRoundImplForTest = null
+
+/** 测试专用：传一个 async (options) => round 的假实现来制造失败；传 null 恢复。 */
+export function setSettleRoundImplForTest(impl) {
+  settleRoundImplForTest = typeof impl === 'function' ? impl : null
+}
+
 /** 最近一次原子写的重试情况（成功也记）：{attempts, retries, code, from, to} 或 null。 */
 export function lastRenameAttempt() {
   return lastRenameAttemptState
@@ -1889,6 +1900,23 @@ export function apply(ctx, rawConfig = {}) {
     derivedFrom: derivedPaths.derivedFrom,
   })
 
+  // 定时结算的失败记账（settle-health.js）。以前 tick 里 `catch { }` 把错吞了，板被锁住
+  // 或 workspace.json 坏了的时候会连续几小时什么都不做、面板上一个字都看不出异常。
+  //
+  // 存在闭包里、跨 tick 保留；只在内存里攒，绝不落盘——失败很可能正是写盘写不了，
+  // 再写一次只是再失败一次。state() 每 10 秒被轮询，所以那边只读这份现成值。
+  let settleHealth = createSettleHealth()
+
+  /**
+   * 给路由用的快照：浅拷一次，免得调用方拿到同一个对象把闭包里的状态改坏。
+   * 纯内存读取，不读盘、不算任何东西。
+   */
+  const settleHealthView = () => ({
+    consecutiveFailures: settleHealth.consecutiveFailures,
+    lastError: settleHealth.lastError,
+    recent: settleHealth.recent.slice(),
+  })
+
   // 软注入的 sessionController。宿主提供服务时由 ctx.inject 回调填进来，
   // 服务卸载（重启宿主/热重载）时清空。拿不到也不影响插件本体启动。
   let sessionCtl = null
@@ -2307,7 +2335,7 @@ export function apply(ctx, rawConfig = {}) {
     const { boardPath, workspaceCwd } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
     // config 摘要跟着每次 state 回：面板/CLI 据此显示「插件在读这份板」，
     // 推导来的（derived:true）尤其要说出来，别让用户猜。
-    const result = { ok: true, boardPath, workspaceCwd, config: configSummary() }
+    const result = { ok: true, boardPath, workspaceCwd, config: configSummary(), settleHealth: settleHealthView() }
     // 预设清单跟着 state 回（面板派卡下拉要用）。放这里而不是新开一条路由：
     // 面板每 10 秒已经在轮询 state，让它多打一次请求只为了一个下拉选项没必要，
     // 而且清单跟板一起到达，就不会出现「下拉有项但板已经换了工区」的错位。
@@ -4284,6 +4312,14 @@ export function apply(ctx, rawConfig = {}) {
     return out
   }
 
+  // 定时器 / 手动结算都走这一层：生产路径上就是 settleRound 本身，只有测试塞了
+  // setSettleRoundImplForTest 才会换掉。这样「一轮失败」不用等真的锁失败也能验。
+  const runSettleRound = async (options = {}) => (
+    typeof settleRoundImplForTest === 'function'
+      ? settleRoundImplForTest(options)
+      : settleRound(options)
+  )
+
   /**
    * 一轮扫描要看的板：默认板 + workspace.json 里登记过、目录里真有 board.json 的工作区。
    *
@@ -4338,11 +4374,26 @@ export function apply(ctx, rawConfig = {}) {
     const tick = async () => {
       if (stopped || running) return
       running = true
+      // 本轮试过哪些板：settleCandidateBoardPaths 自己抛错时这里还是空的，
+      // 那就如实记空数组，别编一个板名出来。
+      let attemptedBoards = []
       try {
-        const extraBoardPaths = (await settleCandidateBoardPaths()).filter((p) => p !== config.boardPath)
-        await settleRound({ extraBoardPaths })
-      } catch {
-        // 静默：这一轮没结算成，下一轮再来。
+        attemptedBoards = (await settleCandidateBoardPaths()).filter((p) => p !== config.boardPath)
+        await runSettleRound({ extraBoardPaths: attemptedBoards })
+        // 成功一轮：连续失败计数归零，lastError/recent 留着当历史。
+        settleHealth = recordSettleSuccess(settleHealth)
+      } catch (error) {
+        // 仍然静默：结算失败不该冒泡到宿主，更不能把插件带崩。但现在要留痕——
+        // 以前这里是个空 catch，板被锁住时能连续几小时什么都不做而面板全绿。
+        // 只记内存 + 打一行日志，绝不写盘（失败很可能正是写盘写不了）。
+        settleHealth = recordSettleFailure(settleHealth, {
+          ts: Date.now(),
+          message: error?.message ?? error,
+          boards: attemptedBoards,
+        })
+        console.warn(
+          `[butler] 定时结算失败（连续 ${settleHealth.consecutiveFailures} 轮）：${settleHealth.lastError}`,
+        )
       } finally {
         running = false
       }
@@ -4361,8 +4412,36 @@ export function apply(ctx, rawConfig = {}) {
    * 定时器已经自动做了，这条路由是给人「现在就看一眼」用的，返回这轮结算了哪几张。
    */
   const settleNow = async () => {
-    const extraBoardPaths = (await settleCandidateBoardPaths()).filter((p) => p !== config.boardPath)
-    const round = await settleRound({ extraBoardPaths })
+    let extraBoardPaths = []
+    try {
+      extraBoardPaths = (await settleCandidateBoardPaths()).filter((p) => p !== config.boardPath)
+    } catch (error) {
+      // 跟定时器同一套记法：抛错不外泄，留痕后照常回 200，settleHealth 里看原因。
+      settleHealth = recordSettleFailure(settleHealth, {
+        ts: Date.now(),
+        message: error?.message ?? error,
+        boards: extraBoardPaths,
+      })
+      console.warn(
+        `[butler] 手动结算失败（连续 ${settleHealth.consecutiveFailures} 轮）：${settleHealth.lastError}`,
+      )
+      return { ok: false, error: settleHealth.lastError, boardPathsError: true, settleHealth: settleHealthView() }
+    }
+    let round
+    try {
+      round = await runSettleRound({ extraBoardPaths })
+    } catch (error) {
+      settleHealth = recordSettleFailure(settleHealth, {
+        ts: Date.now(),
+        message: error?.message ?? error,
+        boards: extraBoardPaths,
+      })
+      console.warn(
+        `[butler] 手动结算失败（连续 ${settleHealth.consecutiveFailures} 轮）：${settleHealth.lastError}`,
+      )
+      return { ok: false, error: settleHealth.lastError, settleHealth: settleHealthView() }
+    }
+    settleHealth = recordSettleSuccess(settleHealth)
     // 默认板那块的明细单独摘出来，其余工作区的放 others，回给调用方看。
     const main = round.details.find((item) => item.boardPath === config.boardPath)
     return {
@@ -4386,6 +4465,10 @@ export function apply(ctx, rawConfig = {}) {
       //   everySeconds?, deleted?, why }。action 是 created / kept / deleted / none /
       //   off / skipped / failed —— off 是 patrolIntervalMs 设了 0（整机关掉）。
       patrol: round.patrol,
+      // 定时结算最近失败过几轮、卡在哪：{ consecutiveFailures, lastError,
+      //   recent: [{ts, message, boards}] }。只想看「现在是不是在卡着」就看
+      //   consecutiveFailures —— 它不是 0 就说明轮询一直在失败。
+      settleHealth: settleHealthView(),
     }
   }
 
