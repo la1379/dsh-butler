@@ -222,6 +222,9 @@ const board = {
     },
   ],
   proposals: [],
+  // 默认给个空数组（新板都有这个键）；「老板的老板没这个键」那种形状由 4a 显式 delete 出来测。
+  // 不给的话整个套件在第一次 paint 就崩在 notesOf 里，反向验证第二组连红都红不出来。
+  notes: [],
 }
 const LIVE = board.cards.filter((card) => !card.archivedAt)
 const ARCH = board.cards.filter((card) => card.archivedAt)
@@ -361,19 +364,35 @@ check('右键封口对残缺事件不抛错', menuGuards.every((guard) => guard.
 // 六、渲染工具
 // ————————————————————————————————————————————————
 let tree = null
+// 渲染炸了也要留证据：不接住的话一个 TypeError 会把整个套件的断言一起带走，
+// 红都红不出来（c119 反向验证第二组就栽在这上面——notes 兼容一删，首帧就抛）。
+// 接住之后：renderError 有值、tree 置空，后面的 check 照常跑、照常红。
+let renderError = null
 const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function paint() {
   for (let i = 0; i < 40; i += 1) {
     hookIdx = 0
     dirty = false
-    tree = Panel({ ctx: fakeCtx })
+    try {
+      tree = Panel({ ctx: fakeCtx })
+    } catch (err) {
+      renderError = err
+      tree = null
+      return
+    }
+    renderError = null
     if (!dirty) break
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
   await settle(40)
   hookIdx = 0
-  tree = Panel({ ctx: fakeCtx })
+  try {
+    tree = Panel({ ctx: fakeCtx })
+  } catch (err) {
+    renderError = err
+    tree = null
+  }
 }
 
 // 点/改一次再重画：client.js 的动作全是 async（post → 再拉 state），得给它时间。
@@ -2560,6 +2579,280 @@ await paint()
     JSON.stringify(walk(metaBox()).map((n) => n.props?.style?.fontVariantNumeric)))
 
   await act(() => buttonOf('取消').props.onClick())
+}
+
+// ————————————————————————————————————————————————
+// 二十三、主线条能改了 + 短期目标便签（c119）
+// ————————————————————————————————————————————————
+// 两个功能都只在前端，卡上说清了根因：
+//   ① 主线：老代码是「有主线就只读 return」，而 setMainlineEdit(true) 全文件只有一处调用，
+//      挂在「主线为空」那颗「填主线」上 —— 主线一写上，入口就没了，用户报「改不了，信息滞后」。
+//   ② 便签：后端 mergeBoard 白名单里早就有 notes，前端一次都没取过。数据用 board.notes
+//      （数组，一条一行），不是一整段文本。
+//
+// 这一节查的顺序是**从入口到落盘**：先有按钮 → 点了真摊开、真预填 → 存盘发的 body 对不对
+// → 便签三种形状都读得动 → 勾/删/加三条动作发出去的 notes 是不是完整数组。
+// 顺序断言故意走渲染树下标，不认文案（挪了块还能绿就等于没查）。
+{
+  // 上一节（二十二）把独立窗口标记关了、把卡换成了模型那套，这里先恢复成普通面板 + 原板。
+  globalThis.window.__BUTLER_STANDALONE__ = true
+  board.cards = savedCardsOwned
+  board.mainline = '把缺口补上'
+  delete board.notes
+  stateStub = null
+  storage.set('dsh-butler:status', 'all')
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+
+  const mainlineCard = () => nodes().find((n) => n.props?.key === 'mainlinecard')
+  const noteCard = () => nodes().find((n) => n.props?.key === 'notecard')
+  const mainlineInput = () => nodes().find((n) => n.type === 'input'
+    && n.props?.placeholder === '一句话说清这条线要往哪走')
+  const noteInput = () => nodes().find((n) => n.type === 'input'
+    && n.props?.placeholder === '下一条短期目标')
+  // 每条便签那一行：key 是 '__note' + 下标（底部的加一行是 '__addnote'，不以 '__note' 开头）。
+  const noteRows = () => walk(noteCard()).filter((n) => String(n.props?.key ?? '').startsWith('__note'))
+  const noteTextSpan = (row) => walk(row).find((n) => n.type === 'span')
+  const noteCheckbox = (row) => walk(row).find((n) => n.type === 'input' && n.props?.type === 'checkbox')
+  const noteDeleteBtn = (row) => walk(row).find((n) => n.type === 'button' && text(n) === '✕')
+  const FS_LABEL_C = Number((clientSource.match(/const FS_LABEL = (\d+)/) ?? [])[1])
+  // 点/改一个可能不存在的节点：找不到就什么都不做。
+  // 目的不是宽容，是让反向验证「只红不崩」——把只读 return 挪回去时「改」按钮不存在，
+  // 直接 .props.onClick() 会抛 TypeError 把后面一百多条断言一起带走，红得看不出是哪条坏了。
+  // 「在不在」由上面那些 check 断言，这里只负责别把整节炸掉。
+  const fire = (node, prop, arg) => (
+    node && typeof node.props?.[prop] === 'function' ? node.props[prop](arg) : undefined
+  )
+
+  // —— 1) 主线非空：右侧一颗「改」，点了摊开编辑态、预填当前主线 ——
+  // 这条就是 c119 的 bug 本体：老代码在 mainlineText 非空时直接 return 只读 div，
+  // 编辑态那段永远走不到，所以按钮不存在。
+  check('有主线：主线条里有一颗「改」（改不了的根因就是没有这个入口）',
+    walk(mainlineCard()).some((n) => n.type === 'button' && text(n) === '改'),
+    JSON.stringify(walk(mainlineCard()).filter((n) => n.type === 'button').map(text)))
+  check('有主线：「改」只有一颗（别在两处各挂一颗）', buttonCount('改') === 1, 'got=' + buttonCount('改'))
+  check('有主线：「改」和正文在同一个 flex 行里，正文排它前面', (() => {
+    const btn = buttonOf('改')
+    const row = btn ? parentOf(btn) : undefined
+    const kids = Array.isArray(row?.props?.children) ? row.props.children : []
+    return kids.length === 2 && text(kids[0]) === '把缺口补上' && kids[1] === btn
+  })(), JSON.stringify(((() => {
+    const btn = buttonOf('改')
+    const row = btn ? parentOf(btn) : undefined
+    return (Array.isArray(row?.props?.children) ? row.props.children : []).map((n) => text(n))
+  })())))
+
+  await act(() => fire(buttonOf('改'), 'onClick'))
+  check('点「改」摊出输入框（只读 return 不再挡住编辑态）', mainlineInput() !== undefined,
+    JSON.stringify(nodes().filter((n) => n.type === 'input').map((n) => n.props?.placeholder)))
+  check('点「改」后输入框预填当前主线（不是空串——空串等于每次都要重打一遍）',
+    mainlineInput()?.props?.value === '把缺口补上',
+    JSON.stringify(mainlineInput()?.props?.value))
+  check('点「改」后「改」那颗收起（避免进编辑态还留着一颗）', buttonCount('改') === 0,
+    'got=' + buttonCount('改'))
+  check('点「改」后「填主线」不出现（两个入口不同时上屏）', buttonCount('填主线') === 0,
+    'got=' + buttonCount('填主线'))
+
+  // 存盘还是那一个出口：saveMainline() → POST board 只发 { mainline }。
+  // 改字和点保存必须分成两次 act：act 是「跑 fn → settle → 重画」，
+  // 同一个 fn 里 onChange 后立刻点保存，saveMainline 闭包里还是上一帧的草稿。
+  await act(() => fire(mainlineInput(), 'onChange', { target: { value: '改成这条线' } }))
+  requests.length = 0
+  await act(async () => { board.mainline = '改成这条线'; await fire(buttonOf('保存'), 'onClick') })
+  const editedPost = lastPost('board')
+  check('「改」这条路存盘走同一个 saveMainline：POST 体只有 mainline',
+    editedPost?.body?.mainline === '改成这条线' && editedPost?.body?.cards === undefined,
+    JSON.stringify(editedPost?.body))
+  check('「改」存完回到只读态，显示新主线', mainlineInput() === undefined && text(tree).includes('改成这条线'),
+    JSON.stringify([mainlineInput() === undefined, text(tree).slice(0, 120)]))
+
+  // Esc：一个字节都不发，退回只读态。
+  await act(() => fire(buttonOf('改'), 'onClick'))
+  requests.length = 0
+  await act(() => fire(mainlineInput(), 'onKeyDown', { key: 'Escape', preventDefault() {} }))
+  check('编辑态按 Esc：不发请求，回到只读态且「改」还在',
+    requests.length === 0 && mainlineInput() === undefined && buttonCount('改') === 1,
+    JSON.stringify({ req: requests.map((r) => r.url), btn: buttonCount('改') }))
+
+  // —— 2) 主线空：仍是「填主线」，「改」不出现 ——
+  board.mainline = ''
+  stateStub = null
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  check('空主线：只有「填主线」、「改」不出现（两入口互斥）',
+    buttonCount('填主线') === 1 && buttonCount('改') === 0,
+    JSON.stringify({ fill: buttonCount('填主线'), edit: buttonCount('改') }))
+
+  board.mainline = '把缺口补上'
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+
+  // —— 3) 便签区的位置：主线条下面、卡片列表上面（断渲染树下标，不是断存在） ——
+  const idxOfKey = (key) => nodes().findIndex((n) => n.props?.key === key)
+  const firstCardRowAt = () => {
+    const row = cardRows()[0]
+    return row ? nodes().indexOf(row) : -1
+  }
+  check('便签卡在主线条卡下面（主线条 → 短期目标 → 卡片，粒度从粗到细）',
+    idxOfKey('mainlinecard') >= 0 && idxOfKey('notecard') > idxOfKey('mainlinecard'),
+    JSON.stringify({ mainline: idxOfKey('mainlinecard'), notes: idxOfKey('notecard') }))
+  check('便签卡排在卡片列表上面（不是塞到卡片堆底下）',
+    idxOfKey('notecard') >= 0 && firstCardRowAt() > idxOfKey('notecard'),
+    JSON.stringify({ notes: idxOfKey('notecard'), firstCard: firstCardRowAt() }))
+  check('便签区的外壳复用主线条那张卡（同一个 style 对象值，别另造一套）', (() => {
+    const a = noteCard()?.props?.style ?? {}
+    const b = mainlineCard()?.props?.style ?? {}
+    return a.background === b.background && a.borderRadius === b.borderRadius
+      && a.padding === b.padding && String(a.border ?? '') === String(b.border ?? '')
+  })(), JSON.stringify({ note: noteCard()?.props?.style, mainline: mainlineCard()?.props?.style }))
+  check('「短期目标」那行标签走 FS_LABEL 那一档（加粗 + 次要色）', (() => {
+    const card = noteCard()
+    const holder = card ? parentOf(card) : undefined
+    const label = walk(holder).find((n) => text(n) === '短期目标')
+    return FS_LABEL_C > 0
+      && Number(label?.props?.style?.fontSize) === FS_LABEL_C
+      && Number(label?.props?.style?.fontWeight ?? 0) >= 600
+      && String(label?.props?.style?.color ?? '').toLowerCase() === String(ONYX_MUTED).toLowerCase()
+  })(), JSON.stringify((() => {
+    const card = noteCard()
+    const holder = card ? parentOf(card) : undefined
+    const label = walk(holder).find((n) => text(n) === '短期目标')
+    return { fontSize: label?.props?.style?.fontSize, fontWeight: label?.props?.style?.fontWeight, color: label?.props?.style?.color }
+  })()))
+
+  // —— 4) notes 三种形状都读得动（老板没有这个键，读到 undefined 不许崩） ——
+  // 4a) undefined：空态提示，底部照样有输入框。
+  delete board.notes
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  check('notes 是 undefined（老板的形状）：不崩，显示空态提示',
+    renderError === null && text(noteCard()).includes('还没写短期目标') && noteRows().length === 0,
+    JSON.stringify(renderError ? String(renderError.message ?? renderError) : text(noteCard()).slice(0, 120)))
+  check('notes 是 undefined：底部还是能加（输入框 + 「加一条」都在）',
+    renderError === null && noteInput() !== undefined && buttonCount('加一条') === 1,
+    JSON.stringify({ input: noteInput() !== undefined, btn: buttonCount('加一条') }))
+  // 复位：后面还有几十条要读渲染树，别让这一次的崩把整节都带走（反向验证时只红上面两条）。
+  board.notes = []
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+
+  // 4b) 字符串：当成一条。
+  board.notes = '手写过的一整段'
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  check('notes 是字符串：当成一条显示（老数据手写的一句不许丢）',
+    noteRows().length === 1 && text(noteTextSpan(noteRows()[0])) === '手写过的一整段',
+    JSON.stringify(noteRows().map((r) => text(noteTextSpan(r)))))
+
+  // 4c) 别的类型：当空，不许崩。
+  board.notes = 42
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  check('notes 是别的类型（42）：当成空，不崩', noteRows().length === 0 && text(noteCard()).includes('还没写短期目标'),
+    JSON.stringify(noteRows().map(text)))
+
+  // 4d) 数组（真形状）：一条一行，两条都在。
+  board.notes = [{ text: '先把面板的便签做出来', done: false }, { text: '再补主线入口', done: false }]
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  check('notes 是数组：一条一行，两条都在',
+    noteRows().length === 2
+    && text(noteTextSpan(noteRows()[0])) === '先把面板的便签做出来'
+    && text(noteTextSpan(noteRows()[1])) === '再补主线入口',
+    JSON.stringify(noteRows().map((r) => text(noteTextSpan(r)))))
+
+  // —— 5) 勾掉一条：发完整数组，做完的划掉但仍留着 ——
+  requests.length = 0
+  await act(() => fire(noteCheckbox(noteRows()[1]), 'onChange'))
+  const toggleBody = lastPost('board')?.body
+  check('勾第 2 条：POST board 的 notes 是整个数组，第 2 条 done=true、第 1 条不动',
+    Array.isArray(toggleBody?.notes) && toggleBody.notes.length === 2
+    && toggleBody.notes[0].text === '先把面板的便签做出来' && toggleBody.notes[0].done === false
+    && toggleBody.notes[1].text === '再补主线入口' && toggleBody.notes[1].done === true,
+    JSON.stringify(toggleBody?.notes))
+  check('勾完只发 notes 一个键（不顺手把 mainline/cards 一起推上去）',
+    toggleBody !== undefined && Object.keys(toggleBody).join(',') === 'notes',
+    JSON.stringify(toggleBody ? Object.keys(toggleBody) : null))
+  // 服务端存下来、state 回读同一份：直接拿发出去的那份当真板，重画一遍。
+  board.notes = toggleBody.notes
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  check('做完的那条划掉并降到次要色（删除线 + theme.muted）', (() => {
+    const span = noteTextSpan(noteRows()[1])
+    return String(span?.props?.style?.textDecoration ?? '') === 'line-through'
+      && String(span?.props?.style?.color ?? '').toLowerCase() === String(ONYX_MUTED).toLowerCase()
+  })(), JSON.stringify({
+    textDecoration: noteTextSpan(noteRows()[1])?.props?.style?.textDecoration,
+    color: noteTextSpan(noteRows()[1])?.props?.style?.color,
+  }))
+  check('做完的那条还留在原地（划掉是进度，不许自动消失）',
+    noteRows().length === 2 && text(noteTextSpan(noteRows()[1])) === '再补主线入口',
+    JSON.stringify(noteRows().map((r) => text(noteTextSpan(r)))))
+  check('没勾的那条不受影响（还是原色、没有删除线）', (() => {
+    const span = noteTextSpan(noteRows()[0])
+    return String(span?.props?.style?.textDecoration ?? '') === 'none'
+      && String(span?.props?.style?.color ?? '').toLowerCase() !== String(ONYX_MUTED).toLowerCase()
+  })(), JSON.stringify({
+    textDecoration: noteTextSpan(noteRows()[0])?.props?.style?.textDecoration,
+    color: noteTextSpan(noteRows()[0])?.props?.style?.color,
+  }))
+
+  // —— 6) 删一条：数组少一项，其余不动 ——
+  requests.length = 0
+  await act(() => fire(noteDeleteBtn(noteRows()[0]), 'onClick'))
+  const removeBody = lastPost('board')?.body
+  check('删第 1 条：数组少一项，剩下那条原样不动',
+    Array.isArray(removeBody?.notes) && removeBody.notes.length === 1
+    && removeBody.notes[0].text === '再补主线入口' && removeBody.notes[0].done === true,
+    JSON.stringify(removeBody?.notes))
+  board.notes = removeBody.notes
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  check('删完只剩一条，且那条的勾选状态没被带歪',
+    noteRows().length === 1 && noteCheckbox(noteRows()[0])?.props?.checked === true,
+    JSON.stringify(noteRows().map((r) => text(noteTextSpan(r)))))
+
+  // —— 7) 加一条：回车提交，body 里 notes 是完整数组（老的 + 新的） ——
+  requests.length = 0
+  await act(() => fire(noteInput(), 'onChange', { target: { value: '第三条，回车加进去' } }))
+  check('输入框的值跟上了', noteInput()?.props?.value === '第三条，回车加进去',
+    JSON.stringify(noteInput()?.props?.value))
+  await act(() => fire(noteInput(), 'onKeyDown', { key: 'Enter', preventDefault() {} }))
+  const addBody = lastPost('board')?.body
+  check('回车加一条：POST board 的 notes 是完整数组（1 条旧的 + 1 条新的）',
+    Array.isArray(addBody?.notes) && addBody.notes.length === 2
+    && addBody.notes[0].text === '再补主线入口'
+    && addBody.notes[1].text === '第三条，回车加进去'
+    && addBody.notes[1].done === false,
+    JSON.stringify(addBody?.notes))
+  check('加完草稿清空了（不然下次回车又加一遍同样的话）', noteInput()?.props?.value === '',
+    JSON.stringify(noteInput()?.props?.value))
+
+  // Esc 清空草稿，不发请求（跟主线编辑那一行同一口径）。
+  requests.length = 0
+  await act(() => fire(noteInput(), 'onChange', { target: { value: '写了一半不想要' } }))
+  await act(() => fire(noteInput(), 'onKeyDown', { key: 'Escape', preventDefault() {} }))
+  check('便签输入框按 Esc：草稿清空、一个请求都不发',
+    noteInput()?.props?.value === '' && requests.length === 0,
+    JSON.stringify({ value: noteInput()?.props?.value, req: requests.map((r) => r.url) }))
+
+  // 收尾：把假板还原，后面的收尾断言看的是原板。
+  board.mainline = '把缺口补上'
+  delete board.notes
+  stateStub = null
+  states.length = 0
+  effectsRun.clear()
+  await paint()
 }
 
 // ————————————————————————————————————————————————

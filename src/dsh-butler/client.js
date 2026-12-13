@@ -964,6 +964,10 @@ const settleText = (card) => {
       const [mainlineEdit, setMainlineEdit] = react.useState(false)
       const [mainlineDraft, setMainlineDraft] = react.useState('')
 
+      // 短期目标便签（c119）：只存草稿，真数据在 board.notes 里。
+      // 草稿不落 localStorage——它是动作，不是设置（跟 mainlineDraft 一个口径）。
+      const [noteDraft, setNoteDraft] = react.useState('')
+
       // 外观（c76）：浮层开关、宽度、透明度。三者都只进 localStorage，
       // 不进 board.json——这是「我这块屏上怎么摆」，不是板子的数据。
       const [appearanceOpen, setAppearanceOpen] = react.useState(false)
@@ -1845,6 +1849,72 @@ const settleText = (card) => {
         } catch (error) {
           setToast(String(error))
         }
+      }
+
+      // —— 短期目标便签（c119）——
+      // 数据在 board.notes，形状是数组 [{ text, done, at }]。后端 mergeBoard 的白名单里
+      // 已经有 notes，且它是**整键覆盖**（不是 cards 那种按 id 合并），所以每次改完都把
+      // 整个数组发上去。并发时两人同时改会互相覆盖——这是已知限制，本卡不处理。
+      //
+      // 老板没有 notes 键（blankBoard() 里也没给），所以要容三种形状：undefined / 字符串 / 数组。
+      // 字符串按「一条」算（历史上可能有人直接手写过一句），别的类型一律当空，不许崩。
+      const notesOf = (raw) => {
+        if (Array.isArray(raw)) {
+          return raw
+            .map((item) => {
+              if (typeof item === 'string') return { text: item, done: false }
+              if (item && typeof item === 'object' && typeof item.text === 'string') {
+                return { text: item.text, done: item.done === true, at: item.at }
+              }
+              return null
+            })
+            .filter((item) => item !== null)
+        }
+        const asText = typeof raw === 'string' ? raw.trim() : ''
+        return asText ? [{ text: asText, done: false }] : []
+      }
+
+      // 整份 notes 写回去。只发 { notes }，mergeBoard 只写 patch 里出现过的 key，
+      // 不会碰 mainline/cards。成功后立刻刷 state，不等 10 秒轮询。
+      const patchNotes = async (next, doneText) => {
+        setToast('')
+        try {
+          const res = await call('board', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ notes: next }),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '没改成')
+            return false
+          }
+          setToast(doneText || '好了')
+          setData(await call('state'))
+          return true
+        } catch (error) {
+          setToast(String(error))
+          return false
+        }
+      }
+
+      // 便签三条动作，都只是「拼出新数组 → patchNotes 整份发上去」。
+      // 索引定位（不是按 text 找）——两条写一样的话也能单独勾掉/删掉其中一条。
+      const addNote = async () => {
+        const text = String(noteDraft ?? '').trim()
+        if (!text) return
+        const next = notesOf(board?.notes).concat([{ text, done: false, at: new Date().toISOString() }])
+        const ok = await patchNotes(next, '记下了')
+        if (ok) setNoteDraft('')
+      }
+      const toggleNote = async (index) => {
+        const next = notesOf(board?.notes).map((note, at) => (
+          at === index ? { ...note, done: note.done !== true } : note
+        ))
+        await patchNotes(next, '')
+      }
+      const removeNote = async (index) => {
+        const next = notesOf(board?.notes).filter((note, at) => at !== index)
+        await patchNotes(next, '删掉了')
       }
 
       // 没拖过就贴右下角；拖过就按记下的坐标。
@@ -3033,9 +3103,10 @@ const settleText = (card) => {
               return h('div', { style: { lineHeight: 1.55, color: theme.blocked } }, errText)
             }
             const mainlineText = String(board?.mainline ?? '')
-            if (mainlineText) {
-              return h('div', { style: { lineHeight: 1.55 } }, mainlineText)
-            }
+            // 编辑态必须排在只读态**前面**（c119）。原来这里是「有主线就只读 return」，
+            // 而 setMainlineEdit(true) 只在「主线为空」那颗「填主线」上，结果主线一写上
+            // 就再也点不进去——用户原话「板子上的长期目标改不了，信息滞后」。
+            // 现在 READ_ONLY 只在 !mainlineEdit 时走到，右侧那颗「改」负责进编辑态。
             if (mainlineEdit) {
               return h('div', { style: { display: 'flex', gap: 5, alignItems: 'center' } },
                 h('input', {
@@ -3063,6 +3134,20 @@ const settleText = (card) => {
                 }, '保存'),
               )
             }
+            // 有主线：正文原样摊开，右侧给一颗「改」（c119）。
+            // 这颗按钮只干一件事——摊开编辑态并把当前主线预填进草稿；存盘仍然只有
+            // saveMainline() 一个出口，不在这里另写一套。空主线不走这一档，走下面那个
+            // 「填主线」，两个入口不会同时出现。
+            if (mainlineText) {
+              return h('div', { style: { display: 'flex', gap: 6, alignItems: 'flex-start' } },
+                h('div', { style: { flex: '1 1 auto', lineHeight: 1.55 } }, mainlineText),
+                h('button', {
+                  title: '改这句主线',
+                  onClick: () => { setMainlineDraft(mainlineText); setMainlineEdit(true) },
+                  style: plainBtnStyle(theme, theme.muted),
+                }, '改'),
+              )
+            }
             // 空主线：说清「是空，不是坏了」，右边给一颗入口，别让人猜去哪写。
             return h('div', { style: { display: 'flex', gap: 6, alignItems: 'flex-start' } },
               h('div', {
@@ -3074,6 +3159,80 @@ const settleText = (card) => {
                 style: plainBtnStyle(theme, theme.accent),
               }, '填主线'),
             )
+          })())),
+
+          // 短期目标便签（c119）：夹在主线条和卡片列表中间——上面是「这条线往哪走」，
+          // 这里是「这两天先干哪几件」，下面才是具体卡片。三层的粒度是从粗到细。
+          // 外壳跟主线条同一张卡（mainlineCardStyle），不再造一套新样式。
+          section('短期目标', h('div', {
+            key: 'notecard',
+            style: mainlineCardStyle(theme),
+          }, (() => {
+            const notes = notesOf(board?.notes)
+            return [
+              notes.length === 0
+                ? h('div', {
+                    key: '__empty',
+                    style: { lineHeight: 1.55, color: theme.muted, fontSize: FS_HINT },
+                  }, '还没写短期目标。想到什么就记一条，做完勾掉。')
+                : h('div', {
+                    key: '__list',
+                    style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT, fontSize: FS_BODY },
+                  }, notes.map((note, index) => h('div', {
+                    key: '__note' + index,
+                    style: { display: 'flex', gap: 6, alignItems: 'flex-start' },
+                  },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: note.done === true,
+                      title: note.done === true ? '点一下恢复成没做完' : '做完就勾上',
+                      onChange: () => toggleNote(index),
+                      style: { marginTop: 2, cursor: 'pointer', WebkitAppRegion: 'no-drag' },
+                    }),
+                    // 做完的划掉、降到次要色，但**留着**——短期目标是「做完一条划一条」，
+                    // 划掉的那条本身就是进度，自动消失等于把做过的活擦掉了。
+                    h('span', {
+                      style: {
+                        flex: '1 1 auto', lineHeight: 1.55, wordBreak: 'break-word',
+                        textDecoration: note.done === true ? 'line-through' : 'none',
+                        color: note.done === true ? theme.muted : theme.text,
+                      },
+                    }, note.text),
+                    h('button', {
+                      title: '删掉这条',
+                      onClick: () => removeNote(index),
+                      style: plainBtnStyle(theme, theme.muted),
+                    }, '✕'),
+                  ))),
+              // 底部加一条：输入框 + 「加」。Enter 提交、Esc 清空（跟主线编辑那一行同一口径）。
+              h('div', {
+                key: '__addnote',
+                style: { display: 'flex', gap: 5, alignItems: 'center', marginTop: GAP_BLOCK },
+              },
+                h('input', {
+                  value: noteDraft,
+                  placeholder: '下一条短期目标',
+                  style: editInputStyle(theme),
+                  onChange: (event) => setNoteDraft(event.target.value),
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      addNote()
+                    } else if (event.key === 'Escape') {
+                      event.preventDefault()
+                      setNoteDraft('')
+                    }
+                  },
+                }),
+                h('button', {
+                  title: '记下这条',
+                  onClick: addNote,
+                  // 不叫「加」：卡片列表底下那颗加卡的按钮就是「加」，两颗同名的话
+                  // 测试里 buttonOf('加') 会先撞到这一颗，把加卡那条老断言带歪。
+                  style: plainBtnStyle(theme, theme.accent),
+                }, '加一条'),
+              ),
+            ]
           })())),
 
           section([
