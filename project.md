@@ -238,7 +238,7 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 | 5 | 贪吃蛇试点（3～4 会话，预算 5 元） | ⛔ 主动撤回 | 方向错了，c12/c13/c14 留在板上作记录 |
 | 6 | 收尾：README、验收单、踩坑归档 | ✅ 完成 | README 394 行、本文件（设计取舍与踩坑）、35 套测试 2429 条 |
 | 7 | 可分享：零路径推导、CLI 收进包、发布 | ✅ 完成 | 已推 `github.com/la1379/dsh-butler`，MIT，`npm pack` 14 个文件 |
-| 8 | 外部评审后的工程化收口 | 🔶 待开卡 | 见「已知短板」的优先级：E2E 主链路、prompt 桩改造、GitHub Actions、权限设计、拆大函数 |
+| 8 | 外部评审后的工程化收口 | 🔶 进行中（1–4 已落，5 已拆完 `index.js` 那半） | 优先级表前四条已交付：真 Edge 主链路（c111）、GitHub Actions（c110）、越界写盘流水（c112）、prompt 桩改抛错（c109）；顺带补了结算失败留痕（c113）、在跑口径（c114）、派卡模型可见（c115）、面板视觉重构（c116）、审阅区七缺陷（c117）、拆 `apply`（c118，`index.js` 少 444 行）。剩：拆 `Panel` 与 `main`、以及其余六项 |
 
 ## 能力边界（阶段 0 结论，来自本机已装插件源码，非官方 d.ts）
 
@@ -261,15 +261,16 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 
 | 验证项 | 结果 | 日期 |
 |---|---|---|
-| `node test/all.mjs` | **45 套全绿，3111 条断言** | 2026-12-12 |
+| `node test/all.mjs` | **52 套全绿，3483 条断言**（跳过 1 条：`ci-workflow` 的「本地执行工作流命令」，外层就是它自己，会无限递归） | 2026-12-13 |
 | 干净 clone 后跑全量 | 45 套全绿 3111 条，跳过 6 条（都是本机才有的东西：真板、会话目录） | 2026-12-12 |
+| 真 Edge 主链路（`test/panel-e2e.mjs`） | 真浏览器里点完加卡 / 打回 / 通过，31 条断言，跑完 headless msedge 残留 0 | 2026-12-13 |
 | `npm pack` 后解包真跑 | 14 个文件、249975 字节，SHA256 `649B0E5F…979A8073`；解包后 `工人守则.md` / `管家开机词.md` 文件名正常（`tar -tzf` 在 PowerShell 控制台显示成乱码是控制台编码问题，不是包坏了） | 2026-12-12 |
 | 真浏览器验收独立窗口 | 铺满 420×900、101 张卡、带 token 请求 200 / 不带 403 | 2026-12-02 |
 | 面板可读性 | 低于 4.5:1 的文字从 14 种降到 0，`measure-cjk` 51 error → 0 | 2026-12-02 |
 | 三套深色配色 + 标题栏拖动 | 早期版本，现已是五套 | 2026-10-29 |
 | GitHub Release | `v0.1.2` 已发，附件 digest 与本地 SHA256 一致 | 2026-12-12 |
 
-**注意**：`npm pack` 和干净 clone 这两项都是人手动跑的，没有 CI 兜着（见「已知短板」第 3 条）。
+**注意**：`npm pack` 和干净 clone 这两项都是人手动跑的。CI（`.github/workflows/test.yml`）从 c110 起会在 push 时自动跑全量，但**只在 GitHub 的 windows-latest 上**，本机干净 clone 这条仍靠人。
 
 ## 风险
 
@@ -491,16 +492,16 @@ v0.1.2 发出后收到一份十项评审。下面这张表是**核过之后**的
 
 | # | 短板 | 实测证据 | 量级 |
 |---|---|---|---|
-| 1 | 测试没在真浏览器里跑过 | `test/` 46 个 mjs 里 `playwright/puppeteer/jsdom/webdriver/cdp` 命中 0 | 大 |
-| 2 | 派卡默认最高权限，scope 只在事后抽查 | `index.js:1844` `dispatchDefaultPermission: 'danger-full-access'`；`watchPathInScopeWithDisk` 只在观察器里用（`index.js:1129`），派卡路径零拦截 | 大 |
-| 3 | 没有 CI、没有 lint、没有根 `package.json` | `.github/` 不存在；`.eslintrc*` / `eslint.config.js` / `.prettierrc*` / `.editorconfig` / `tsconfig.json` / `CONTRIBUTING.md` 全不存在 | 中（好补） |
-| 4 | 代码集中在超大函数里 | `index.js` 5566 行，`export function apply` 在 `:1807`，**这一个函数 3760 行**；`client.js` 3062 行里大写组件函数只有 `Panel`（`:772`）一个；`butler-cli.mjs` 的 `main` 在 `:1596`，585 行、22 个 `case` | 中 |
-| 5 | 全靠轮询，没有事件推送 | 面板 `setInterval(tick, 10000)`、结算 `SETTLE_INTERVAL_MS = 60_000`（`index.js:33`）、标题 `setInterval(report, 8000)`；全插件只订阅了 `ctx.on('approval/request')`（`index.js:5564`） | 中 |
-| 6 | 不跟宿主主题、没有无障碍 | `client.js` 里 `aria-` / `role=` / `tabIndex` 各 **0** 处；94 次 hex、**87 个不同色值**、5 套 `THEMES` 手写；`var(--` 0 次、`getComputedStyle` 0 次、`prefers-color-scheme` 无 | 中 |
-| 7 | `board.json` 没有格式版本号 | 顶层只有 `project/mainline/butler/cards/proposals/updated`；代码里 `"version"` 出现 0 次、`migrat` 0 次 | 中（越晚越贵） |
+| 1 | ~~测试没在真浏览器里跑过~~ | **已解决（c109/c111）**：`test/panel-e2e.mjs` 用真 Edge + CDP 跑加卡 / 打回 / 通过 主链路，31 条断言；`test/panel-html.mjs` 的 `prompt` / `confirm` 桩改成照真宿主抛错，谁再引进原生 `prompt` 当场红 | ~~大~~ 已收 |
+| 2 | 派卡默认最高权限，scope 只在事后抽查 | `src/dsh-butler/index.js` `dispatchDefaultPermission: 'danger-full-access'`；`watchPathInScopeWithDisk` 只在观察器里用，派卡路径零拦截。**2026-12-13 定论：全权限 + `approval=never` 时插件拿不到任何事前拦截时机**（见「③ 的落地口径」），所以这条改走「越界流水记全」（c112 已落） | 大（权限设计仍未动） |
+| 3 | ~~没有 CI~~、没有 lint、没有根 `package.json` | **CI 已解决（c110）**：`.github/workflows/test.yml` 28 行，`windows-latest` / Node 24 / `node test/all.mjs`，README 挂徽章，`test/ci-workflow.mjs` 153 行盯着工作流内容。仍缺：`.eslintrc*` / `eslint.config.js` / `.prettierrc*` / `.editorconfig` / 根 `package.json` / `CONTRIBUTING.md` | 中（CI 已补，lint 未补） |
+| 4 | 代码集中在超大函数里 | **`index.js` 已从 6108 行降到 5700 行（c118）**：apply 内的九组纯函数整块搬进 `card-shape.js` / `config-shape.js` / `card-ids-fresh.js` / `http-guards.js` / `worker-text.js` / `reminders-view.js` / `static-files.js` / `bootword-consts.js` / `approve-patterns.js`，`export function apply` 现在 `:2074` 起、还有 **3626 行（64%）**。`client.js` **3405 行**里大写组件函数只有 `Panel`（`:906`）一个，占了 2499 行（73%）；`butler-cli.mjs` 的 `main` 585 行、22 个 `case`。**拆 `apply` 之所以能零测试改动落地**：45 个测试文件从 `index.js` import 的 32 个名字全是模块级声明，`apply` 内部名字没有任何测试直接 import。**拆 `Panel` 的阻力仍在**（`panel-html.mjs` 把 `client.js` 整份塞进 `__ModuleLoader__` 跑；`__ModuleLoader__.require.async` 只认 `client.<字母数字>.js` 这种块名、同步 require 只认包名，相对路径必抛，还得同步改 `panel.html` 那个假 loader） | 中（`apply` 已拆，`Panel`/`main` 未拆） |
+| 5 | 全靠轮询，没有事件推送 | 面板两处 `setInterval`（`tick` 10s、标题上报 8s），结算 `SETTLE_INTERVAL_MS = 60_000`；全插件只订阅了 `ctx.on(...)` **1 处**。**2026-12-12 纠正**：宿主确实有事件通道（asar 里捞到 `agent/error`、`agent/status`、`approval/asked`、`session/disposed`），早先说「宿主没有事件通道」要收回——是「有通道，我们只用了一个」 | 中 |
+| 6 | 不跟宿主主题、没有无障碍 | `client.js` 里 `aria-` / `role=` / `tabIndex` 各 **0** 处；94 次 hex、**87 个不同色值**、`THEMES` 手写五套；`var(--` 0 次、`getComputedStyle` 0 次、`prefers-color-scheme` 无。c116 只做了字号分层与栅格，**没碰无障碍也没碰主题变量** | 中 |
+| 7 | `board.json` 没有格式版本号 | 顶层只有 `project/mainline/butler/cards/proposals/updated`（2026-12-13 实测）；代码里 `"version"` 出现 0 次、`migrat` 0 次 | 中（越晚越贵） |
 | 8 | 安装升级靠手工 | 只能 `file:` 装；升级要先 `Remove-Item node_modules/dsh-butler-board` | 小（已知） |
-| 9 | 出错不出声 | 结算定时器 `catch { }` 静默吞（`index.js:4326`），注释写「这一轮没结算成，下一轮再来」；`console.error` 全文件 7 处；`audit/` 只记自动批准流水，不记错误；路由有 `/butler/api/state`、`/settle`，但都要 token，没有免鉴权探针 | 中 |
-| 10 | 文档缺对外的东西 | README 442 行，`![...](...)` 0 处、`<img>` 0 处；没有 CONTRIBUTING、没有 issue 模板、没有英文 | 小 |
+| 9 | 出错不出声 | **部分已收（c113）**：结算失败不再纯静默，`state().settleHealth` 给出 `{consecutiveFailures, lastError, recent[]}`，重启后实测 `{"consecutiveFailures":0,"lastError":null,"recent":[]}`。仍缺：`console.error` 全文件 7 处、`audit/` 只记自动批准与越界写盘、没有免鉴权探针 | 中（已收一半） |
+| 10 | 文档缺对外的东西 | README 444 行，只有 1 处图片（c110 加的 GitHub Actions 徽章，不是截图）；没有 CONTRIBUTING、没有 issue 模板、没有英文 | 小 |
 
 **评审说错的两条**（都要改口径）：
 
@@ -529,12 +530,31 @@ published a month ago by GitHub Actions
 
 | 序 | 做什么 | 为什么排这个位置 |
 |---|---|---|
-| 1 | 真浏览器主链路测试（加卡 → 派卡 → 打回 → 通过） | 唯一能防「3111 条全绿但按钮是死的」的办法，这个坑已经踩过一次。**用户 2026-12-12 拍板：可以加** |
-| 2 | GitHub Actions：push 跑 `node test/all.mjs` | 成本极低，堵「忘了跑测试就发版」。**用户拍板：可以加** |
-| 3 | 越界写盘流水记全（文件名 / 时间 / 卡号进 `audit/`） | **用户拍板不动权限**，改用事后可回溯。见下面「③ 的落地口径」 |
-| 4 | `window.prompt` 的桩改成抛错 | 几分钟的活，跟着第 1 条一起做 |
-| 5 | 拆 `apply` / `Panel` / `main` | 纯重构，没有新行为，得挑一个没有卡在跑的窗口做 |
-| 6 | 其余（事件推送、无障碍、主题变量、schema 版本、错误日志、截图、npm 改名） | 有空再干，不该跟上面抢位置 |
+| 1 | 真浏览器主链路测试（加卡 → 派卡 → 打回 → 通过） | 唯一能防「3111 条全绿但按钮是死的」的办法，这个坑已经踩过一次。**用户 2026-12-12 拍板：可以加** → **✅ c111 交付**（`test/panel-e2e.mjs`，571 行，31 条断言） |
+| 2 | GitHub Actions：push 跑 `node test/all.mjs` | 成本极低，堵「忘了跑测试就发版」。**用户拍板：可以加** → **✅ c110 交付**（`.github/workflows/test.yml`，28 行） |
+| 3 | 越界写盘流水记全（文件名 / 时间 / 卡号进 `audit/`） | **用户拍板不动权限**，改用事后可回溯。见下面「③ 的落地口径」 → **✅ c112 交付**（`audit-out-of-scope.mjs`，348 行 60 条） |
+| 4 | `window.prompt` 的桩改成抛错 | 几分钟的活，跟着第 1 条一起做 → **✅ c109 交付**（桩改抛错 + confirm 抛错分支断言） |
+| 5 | 拆 `apply` / `Panel` / `main` | 纯重构，没有新行为，得挑一个没有卡在跑的窗口做。**`apply` 那半 ✅ c118 交付**（九组纯函数搬成九个模块，`index.js` 6108 → 5700 行，测试零改动）。剩 `Panel`（要连 `panel.html` 假 loader 一起改）与 `main`（`butler-cli.mjs` 两份必须逐字相同，`test/cli-portable.mjs` 盯着） |
+| 6 | 其余（事件推送、无障碍、主题变量、schema 版本、错误日志、截图、npm 改名、**自动打包**） | 有空再干，不该跟上面抢位置。**错误日志这条已部分落地**：c113 把结算失败计数与最近错误落进 `state().settleHealth` |
+| 7 | 主线可改 + 短期目标便签（见下方「第 7 位的短期目标便签」） | 用户 2026-12-13 点名，**明确要求排在 6 之后**。真实痛点是「短期目标只能翻聊天记录」 |
+
+**第 6 位里的「自动打包」（用户 2026-12-13 点名记在这里，怕忘）**：现在发版三步全手工——`npm pack`、建 GitHub Release 传 tgz、手改 `src/dsh-butler/package.json` 的 `version`。`.github/workflows/` 下只有 `test.yml`，不碰打包。要做的话固定四步：tag push（`v*`）触发 → 版本号与 tag 对不上就退出 → 先跑全量测试，红了不发版 → `npm pack` 后核对 `tar -tzf` 清单与 `files` 白名单严格一致（多一个少一个都报错）→ 挂 Release 并打印 SHA256。**`files` 白名单漏项会让装出来的包 import 即崩**（`card-ids.js` 就这么漏过一次），所以那条核对是这张卡的重点，不是附加项。npm 发布那条路不在此卡范围内（`dsh-butler` 名字被 fegnze 占了，换名与否另行拍板）。它只碰 `.github/` 与 `scripts/`，与拆函数的卡不争文件。
+
+### 第 7 位的短期目标便签（用户 2026-12-13 16:13 提，要求排在 6 之后）
+
+**用户的真实痛点**（原话）：「我经常做一个项目，有长期目标也有短期目标，我们的板子能记录长期目标，短期目标我只能靠翻找你的回复来记忆，比较麻烦」。要两件事：
+
+1. **主线要能改**。他抱怨「你有时候没更新，信息滞后」——但根子是**现在有主线时根本没有编辑入口**（不是我不愿意改）。实测 `src/dsh-butler/client.js:3036-3038`：`if (mainlineText) { return h('div', ...) }` 直接返回只读文本，`setMainlineEdit(true)` 全文件**只有一处**调用（`:3073`），在「主线为空」那个分支里。也就是说一旦写了主线，面板上就再也点不进编辑态，只能靠 CLI `butler mainline <一句话>`。这件事**不该等第 7 位**，属于「有 bug」而不是「缺功能」，可以在拆函数的卡之间顺手修。
+2. **短期目标得有地方放**。候选两处：主线下面加一块，或独立便签面板。
+
+**已经探明的技术前提（省下一张卡的调研时间）**：
+
+- `board.json` 顶层已经有 `notes` 这个键，**后端已经支持写**：`src/dsh-butler/index.js:2868` 的可写字段白名单是 `['project','mainline','cards','proposals','notes']`，`next[key] = patch[key]` 原样落盘。**前端 `client.js` 里 `notes` 一次都没出现，CLI 也没有 `notes` 子命令**（`scripts/butler.mjs` 的命令面里没有 case `notes`）——缺的是前端那一层，CLI 那层可选。所以不需要改 schema、不需要迁移，**后端零改动**。
+- 便签的形态建议：**数组**（`[{text, at}]`）而不是一整段文本。理由：一整段文本改一个字要重写全文，而短期目标天生是「一条一条加、做完一条划掉」，数组才能逐条勾掉。但注意 `mergeBoard` 是**整键覆盖**（`next[key] = patch[key]`），改成数组后每次保存得把整个数组发回去，并发下两个人同时改会互相覆盖——这条要在卡里写清楚，别到时候当成新 bug 查。
+- `notes` 是**板级字段**，跟着 `board.json` 走，跟卡的生命周期无关：卡做完归档了，便签还在。这正是短期目标需要的行为。
+- 面板现在的布局顺序是「主线卡 → 卡片列表」，`section('主线', …)` 在 `client.js:3023`，`mainlineCardStyle(theme)` 在 `:2756`（c117 刚建的独立卡片容器）。便签如果加在主线下面，直接复用这套样式即可，不要新造一套。
+
+**这张卡的验收要点**：①主线非空时也能点进编辑态（这条单独一个反向验证：把 `:3036` 那个 `if` 删掉，测试必须红）②便签能加/改/删/勾掉，刷新后还在 ③便签跟卡的状态变化无关，归档卡不影响它 ④`board.json` 里 `notes` 的类型变了要有兼容——老板没有这个键时读成空数组，不能崩。
 
 ### ③ 的落地口径：为什么「窄闸门」这条不能照原话实现
 
@@ -557,6 +577,24 @@ published a month ago by GitHub Actions
 真正的「窄闸门」等哪天决定把工人降到 `workspace-write` + `approval=ask` 时再谈——那时候 `AUTO_APPROVE_VETO` 那套才有地方用。
 
 ## 更新记录
+
+- 2026-12-13：**外部评审优先级表 1–4 全部落地，另外顺手修了三个自己踩的坑；八条卡拆成八个提交**。全量从 45 套 3111 条涨到 **51 套 3449 条**（跳过 1 条，`ci-workflow` 那条「本地执行工作流命令」外层就是它自己，会无限递归）。八条提交：`67ad2a5` c109 → `ce4b669` c110/c111 → `dcfdcfa` c112 → `4c67e1e` c113 → `6c597c1` c114 → `c9bfb00` c115 → `16c5abf` c116 → `dc5b2bb` c117，用户要求「拆开，方便回滚」，所以按卡切而不是按文件切。
+  - **c109 把 prompt 桩改成照真宿主抛错**。`test/panel-html.mjs` 原来自己实现了一个返回「原因写这里」的 `window.prompt`，把「Electron 里 prompt 必抛」这个真实差异填平了（就是上面「纠正一」说的那个坑）。现在桩直接抛，谁再引进原生 `prompt` 当场红。**反向验证发现一件意外的事**：把 `client.js` 里删卡与叫停两个 `catch` 体改成空块，真正会红的只有「toast 说『这儿弹不出确认框』」那一条，另两条「不发请求」的断言本来就不抛也不发——**能区分真假的只有 toast 那条**。改回全绿。
+  - **c110 GitHub Actions**：`.github/workflows/test.yml` 28 行，`windows-latest` / Node 24 / `node test/all.mjs` / `timeout-minutes: 15` / 并发组按 ref 取消。`test/ci-workflow.mjs` 153 行把工作流当数据核（命令名逐字相同、`runs-on: windows-latest`、徽章链接指向真存在的工作流）。三条反向验证（改命令名 / 改徽章文件名 / 改成 ubuntu-latest）全部精确命中。
+  - **c111 真 Edge 主链路**：`test/panel-e2e.mjs` 571 行、31 条断言，真 `msedge` + CDP 跑完加卡 / 打回 / 通过，跑完 headless 进程残留 0。反向验证把点击坐标 `+50` 挪错位置 → 红「等不到：打回输入条摊开」。**这是这条短板的唯一真判据**——3111 条全绿那次就是没它。
+  - **c112 越界写盘进审计流水**：`audit-log.js` +82 行（`OUT_OF_SCOPE_EVENT`、`appendOutOfScopeWrite`、`appendOutOfScopeWriteOnce`、`readOutOfScopeSeen` 按天失效、坏 JSON 行跳过），`index.js` +20 行插在 `buildCardWatch` 之后，**刻意不碰 `result.changed`**（越界只记录不算卡片被改）。实际写出的原文：`{"ts":"2026-12-12T13:00:29.201Z","event":"out_of_scope_write","cardId":"c9","file":"scripts/butler.mjs"}`。两级去重（同卡同文件同天只记一条）。反向验证：删整段红 6 条；把去重的早退注释掉红 5 条。
+  - **c113 结算失败留痕**：新模块 `settle-health.js` 70 行，`state().settleHealth = {consecutiveFailures, lastError, recent[]}`。重启后实测 `{"consecutiveFailures":0,"lastError":null,"recent":[]}`。**`package.json` 的 `files` 白名单差点漏掉这个新模块**——`test/package-meta.mjs` 的 5b 断言（源码里 import 的每个相对模块都必须被 files 覆盖）会抓，我在派卡时就把它加进了 scope。**教训：建「新建模块」的卡，scope 默认带 `src/dsh-butler/package.json`。**
+  - **c114 「在跑 N」改成数真在跑的会话**：后端 `collectRunningSessions` 两把筛子（`status ∈ {doing, review}` + mtime 超 `STALE_MS` 就跳过解压）逐会话读 verdict；前端 `runningWorkerCount(list, runningSessions)` 的兜底判据用 **`Array.isArray()` 而不是 `length > 0`**——空数组是「判过了确实没人」，退回按卡数正好把要修的 bug 请回来。反向验证：删掉后端那行红 3 条、把候选集改回 `{doing}` 红 6 条。
+  - **c115 派卡时说清模型 / 单次可指定**：`--model` 校验在建会话之前，顺序是 `create → selectModel → 还原全局默认 → prompt`（理由写在 `index.js:3310-3318` 注释）。**坑**：`session/selectModel` 会顺带改全局默认模型（`agentDefaultModel.saveSelection`），所以必须先存原值再写回。三组反向验证：删「还原」红 8 条（调用序列少了 `saveSelection`）、provider 校验 `if (false)` 红 3 条、model 校验红 4 条。实机证据：会话 projcache 的 `lastUsed = {"provider":"deepseek-official","model":"deepseek-v4-pro","reasoningEffort":"high"}`，而 `desktop/cordis.patch.yml` 的 SHA256 与 mtime 都没变（20:45:56）。
+  - **c116 面板视觉重构**：字号分成四层 `FS_LABEL 12/600/letterSpacing 0.4`、`FS_BODY 13`、`FS_HINT 11`、`FS_META 11`；间距 `GAP_BLOCK 8` / `GAP_TIGHT 4`；标签一律挪到框**上方**（治「分不清这段字是给哪个框的」）；`previewRows(text, emptyRows)` 让框高跟内容走、封顶 14 行（治「空白部分太多」）；兜底正文从 placeholder 挪到框下面单独一行；按钮从 `marginLeft: 'auto'` 改成 `position: absolute, top: 8, right: 8`（治「按钮随手放」）。用的是用户点名的 `de-ai-ui`（原有 6 条批注）+ `coding-skill`。
+  - **c117 审阅区七个可用性缺陷**：①弹出第二次没反应——后端返回 `alreadyOpen: true`（靠 `butler-window.json` 里的 pid 判），前端弹 toast，不再静默；②空正文零反馈——`confirmDispatch` 的 toast 一直在，问题是按钮 `disabled` 让浏览器不派发 click，补断言直接调 `onClick`；③note/prompt 混淆——prompt 空时卡面标「正文未填」；④`bytes: 6512` 误导——兜底时改显示「其中正文是兜底文案」；⑤主线没边界——改独立卡片容器；⑥`test/_lib/real-board.mjs` 的 watch 竞态——`boardStableText()` 比板时刨掉顶层 `updated` 与每张卡的 `watch`；⑦`test/board-lock.mjs` 假红——改成真握手（8 子进程各读完整板 → 写 ready → 等 release 文件才一起写），不再靠调度抖动。缺陷 6/7 都要求**连跑 5 次全绿**才算过。
+  - **我自己犯的两个 BOM 失误**：用 `Set-Content -Encoding UTF8`（PS 5.1）写回 `README.md` 和 `client.js` 时带进 BOM，两次都让 `git diff` 第 1 行出现改动。修法是只削前 3 字节：`[System.IO.File]::ReadAllBytes` 判 `0xEF 0xBB 0xBF` 后 `WriteAllBytes($p, $bytes[3..])`，**不重写内容**。**教训：改仓库文件一律用 edit 工具，不要用 PowerShell 写回。**
+  - **另一个教训（越界写入）**：`src/dsh-butler/package.json` 的 `files` 白名单是 12 项硬清单，新增 `.js` 模块必须同时加进去，否则装出来的包 import 即崩（历史事故：`card-ids.js` 就这样漏过）。
+  - 文档侧：本节上面四处表格（阶段表第 8 行、已知短板第 1–10 行、验证记录表、优先级表）都按今天的实测数重写过了；`client.js` 从 3062 涨到 **3405 行**、`Panel` 从 `:772` 挪到 `:906`（2499 行，73%）。
+  - **c118 拆 `apply()`（当天晚些时候补上）**：把 apply 内零闭包依赖的九组纯函数整块搬出去，成九个模块 —— `card-shape.js`（normalize 那层卡片形状）、`config-shape.js`（config 归一化）、`card-ids-fresh.js`（新卡发号）、`http-guards.js`（`isLoopback` / `localHostOk` / `requestToken`）、`worker-text.js`（工人提示词拼装）、`reminders-view.js`（提醒视图）、`static-files.js`（静态文件读取）、`bootword-consts.js`（开机词常量）、`approve-patterns.js`（自动批准模式串）。`index.js` **6108 → 5700 行**，apply **4043 → 3626 行（66% → 64%）**，新增 28 行 import，行为逐字未改。**测试零改动**——45 个测试文件 import 的 32 个名字全是模块级声明，apply 内部名字一个都没有被直接 import，所以不需要 re-export 兜底。`package.json` 的 `files` 白名单同步补九个文件（`test/package-meta.mjs` 的 5b 断言盯着）。
+  - **c118 反向验证撕出一个真缺口，已补**：把 `http-guards.js` 的 `isLoopback` 里 `|| remote === '::1'` 删掉，**全量 51 套仍然全绿** —— IPv6 回环这条路一条断言都没有。这种缺口不会自己暴露，症状只有「某些机器上 CLI 全 403」。补了两层：新增 `test/http-guards.mjs`（27 条，直接对着函数断言三种本机写法放行 / 六种非本机写法挡住 / socket 缺失不崩 / Host 白名单 / token 取值），`test/cli-review.mjs` 加 6 条路由侧断言（`::1` 与 `::ffff:127.0.0.1` 能过真 `localGate` 并真把卡批了，`fe80::1` 仍 403 且不写板）。三组反向验证全部精确命中：去 `::1` 红 1+2 条、去 `::ffff` 红 1+2 条、去 token 那行的 `?.` 红 1 条。
+  - **顺手修的真 bug**：`requestToken` 原来直接读 `req.headers['x-butler-token']`，req 没有 headers 时抛 `TypeError` —— 在闸门里抛异常是 500，看着像「服务端坏了」，实际只是没带 token。改成 `req.headers?.[...]`，与同文件另两条写法一致。
+  - **教训**：这次反向验证是工人自己在验收时做的，做了但没把结论变成断言。**反向验证撕开的口子必须当场补成断言，否则下一次改动又把口子漏回去，而「全绿」会一直替它作证。**
 
 - 2026-12-12：**用户拍板了三条，落成三张卡；同时纠正了一个「看起来能做」的做法**。三条决定：①真浏览器主链路测试可以加；②GitHub Actions 可以加；③**不动默认权限**，改用「越界流水记全」补强，事后能查能回溯。
   - **纠正：给「批量删除/格式化」设窄闸门这条，在 `danger-full-access` 会话里没有挂点。** 依据是 `index.js:5523-5528` 的注释 + 会话快照：工人会话三件套是 `preset=danger-full-access` / `sandbox.mode=danger-full-access` / **`approval.policy=never`**；而 `autoApproveListener` 挂在 `ctx.on('approval/request')` 上，策略 `never` 时宿主直接 `rejected`，**事件根本不会发出来**。所以 `AUTO_APPROVE_VETO` 那套规则只可能在 `ask` 下生效——**「不降权限」与「事前拦命令」互斥**：事前拦要么靠沙箱降权，要么靠 approval 变 `ask`。这条已写进「③ 的落地口径」一节，免得以后有人照着「加个正则有那么难吗」的思路白改一遍。
