@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import zlib from 'node:zlib'
-import { appendAutoApprove } from './audit-log.js'
+import { appendAutoApprove, appendOutOfScopeWriteOnce } from './audit-log.js'
 import { withFileLock } from './board-lock.js'
 import { isGeneratedId, nextId, usedNumbers } from './card-ids.js'
 import { resolveDataDir } from './data-dir.js'
@@ -3527,6 +3527,24 @@ export function apply(ctx, rawConfig = {}) {
             workspaceCwd,
             ageMs: Number.isFinite(dispatchedAtMs) ? nowMs - dispatchedAtMs : undefined,
           })
+          // —— 越界审计（事后可回溯）——
+          // card.watch.outOfScope 只留最近 8 个、下一轮就覆盖，事后查不到。
+          // 这里把每一笔逐条追加进板目录下的 audit/<YYYY-MM>.jsonl，
+          // 同卡+同文件+同一天只记一条。
+          //
+          // 审计是副作用，不是板子的改动：这里绝不碰 result.changed。
+          // 写失败只 warn 一行、照常往下走——审计挂了不能拖垮结算，
+          // 也不能让越界「看起来没发生」（下面的 card.watch 照旧写）。
+          for (const file of watch?.outOfScope ?? []) {
+            try {
+              await appendOutOfScopeWriteOnce(
+                { ts: now, cardId: String(card.id ?? ''), file },
+                { boardPath },
+              )
+            } catch (error) {
+              console.warn('[butler] 越界审计写失败：' + String(error?.message ?? error))
+            }
+          }
           if (watch) {
             // 写不写：只看「实质内容」变没变，不看时间戳漂移。
             //
