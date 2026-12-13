@@ -1,10 +1,23 @@
 # dsh-butler（管家）
 
 [![test](https://github.com/la1379/dsh-butler/actions/workflows/test.yml/badge.svg)](https://github.com/la1379/dsh-butler/actions/workflows/test.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![node >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](src/dsh-butler/package.json)
 
 包名和仓库名都是 `dsh-butler`。
 
 DSH web 插件，v0.1.2。在 DSH 界面右下角挂一个小窗，告诉你这个项目做到哪、哪张卡在谁手里、哪些会话该交接了。配套一个命令行工具，用来写卡、改状态、生成交接档。
+
+## 目录
+
+| 想干什么 | 跳到 |
+|---|---|
+| 装上、第一次跑起来 | [快速开始](#快速开始) |
+| 搞清楚它平时怎么用、什么时候该交接 | [工作流程](#工作流程) |
+| 照着现成的命令抄 | [使用示例](#使用示例) |
+| 查某个命令、某个状态、某个字段 | [参数说明](#参数说明) |
+| 装之前必须知道的坑 | [使用前须知](#使用前须知) |
+| 它做不到什么 | [已知限制](#已知限制) |
 
 ## 它是什么 / 不是什么
 
@@ -20,7 +33,11 @@ DSH web 插件，v0.1.2。在 DSH 界面右下角挂一个小窗，告诉你这�
 
 适合：一个项目拆成 3～4 个会话接力做，你不想每次翻聊天记录确认进度。
 
-## 装法
+## 快速开始
+
+三步：装插件 → 重启 DSH → 看右下角有没有小窗。装法这一段全部读完再动手，升级老版本的话直接跳到下面「从 0.1.0 / 0.1.1 升级」。
+
+### 装法
 
 插件源码在 `src/dsh-butler/`，装进 DSH 的 desktop profile。
 
@@ -102,25 +119,19 @@ node scripts/check-install.mjs --profile desktop
 
 它把 profile 的 `dsh.profile.bundles` 条目名、`node_modules` 里实际存在的目录名、本仓库 patch 的 `insert.name`、`package.json` 的 `name` 摊开比对。全对上打印「一致」，退出码 0；有任何一处对不上打印「不一致」+ 逐条现状 + 该删哪个目录，退出码 1。本仓库开发机上跑出来就是「不一致」（本地目录还叫 `dsh-butler`），那是正常的——本机的 patch 被同步脚本排除在外，一直是老名字。
 
-**改源码之后。** 跑同步脚本，然后重启 DSH：
+## 工作流程
 
-```
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/sync-plugin.ps1
-```
-
-几点要注意：
-
-- **别用 `pwsh`**——很多机器 PATH 里没有，用 `powershell.exe`（或 `& "$PSHOME\powershell.exe"`）。
-- 脚本是**整目录同步**，不是照文件名清单拷。同步完会逐个比 SHA256，不一致就退出码 1。别自己写死文件名列表——2026-11-04 就因为这个漏了两个文件（`board-lock.js`、`工人守则.md`），profile 里的 `index.js` import 一个不存在的模块，插件起不来。
-- 脚本不碰 `package.json` 和 `cordis.patch.yml`；改了两者要走整进程重启（改 `cordis.patch.yml` 得重新 `add` 一次）。
-- 脚本打印的「必须重启 DSH」是真的：它只拷文件、不重启进程，拷完不重启等于没改（见已知限制）。
-
-
-## 怎么用
+一句话：**写卡 → 派卡 → 工人干 → 推待验收 → 你点头 → 写交接档**。插件负责把每一步的状态写进 `board.json` 并显示出来，不负责替你走这些步。
 
 ### 小窗
 
-默认展开在右下角，距边 16px。
+默认展开在右下角，距边 16px。装完长这样——最上面一行是主线，下面一排是状态筛选：
+
+![小窗顶部：主线一句话、状态筛选 chip、卡片列表开头](docs/shots/01-顶部.png)
+
+每张卡一行，左边是状态点，右边是标题、状态、认领会话（带 `已压 N 次` 和会话代号）：
+
+![卡片列表：按状态固定排序，每行一张卡，含状态点、标题、备注摘要、卡号和会话](docs/shots/02-卡片列表.png)
 
 - 拖：按住标题栏拖。位置记在 localStorage，重启还在。
 - 收：点标题栏的「收起」，缩成右下角一个胶囊，显示「管家」和正在跑的工人数（板上、在做、真有会话的卡；一个都没有就写「空闲」）。点胶囊展开。收起态固定回右下角，不跟着你拖的位置。
@@ -138,162 +149,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/sync-plugin.ps1
 
 **没有「阶段」了。** 早期版本有个 phase 概念（把卡按大块分组），2026-11-01 整个删掉（净减 527 行），理由是实践下来那套分组一直在过期：新卡不知道该塞哪个阶段，最后全挤在编号最大的几个里。现在只有状态一维。
 
-
 体量是会话目录的体积（主要是压缩后的日志），不是 token，也不是上下文用量。只能横向比「哪个重」，别当精确数字。
 
 压缩次数 1 次起步显示「已压 N 次」；≥ 8 次（默认）追加灰色「建议交接」，体量 ≥ 4.5MB 追加灰色「较重」——只作提示不强制，不再整行标红。
 
-### CLI
+### 交接档
 
-在项目根目录跑，无参看帮助：
-
-```
-管家 CLI
-  node <插件目录>/butler-cli.mjs board [--archived|--all]      看当前看板
-  node <插件目录>/butler-cli.mjs mainline <一句话>               改主线
-  node <插件目录>/butler-cli.mjs add <标题> [--prompt X] [--note X] [--status doing]
-  node <插件目录>/butler-cli.mjs move <卡id> <status>            改卡状态
-  node <插件目录>/butler-cli.mjs archive <卡id>                  归档（只有 done 能归档）
-  node <插件目录>/butler-cli.mjs unarchive <卡id>                取消归档
-  node <插件目录>/butler-cli.mjs note <卡id> <备注> [--as 会话id]
-  node <插件目录>/butler-cli.mjs claim <卡id> <会话id>           把卡绑到一个会话
-  node <插件目录>/butler-cli.mjs unclaim <卡id>
-  node <插件目录>/butler-cli.mjs propose <标题> [--why X]        提一张卡（等人点头）
-  node <插件目录>/butler-cli.mjs accept <提议id>
-  node <插件目录>/butler-cli.mjs drop <提议id>
-  node <插件目录>/butler-cli.mjs handoff --caller root --as <源会话id>   写交接档
-  node <插件目录>/butler-cli.mjs log <一句话>                    往 project.md 更新记录追加
-  node <插件目录>/butler-cli.mjs butler [<会话id>]               认领/查看管家
-  node <插件目录>/butler-cli.mjs token                          生成本地派卡 token
-  node <插件目录>/butler-cli.mjs dispatch <卡id>                 派卡 → 建真实会话并下发任务
-  node <插件目录>/butler-cli.mjs say <卡id> <文本> [--queue]      给派出去的会话补一句话
-  node <插件目录>/butler-cli.mjs abort <卡id>                    叫停会话
-  node <插件目录>/butler-cli.mjs reminder [list]                 看管家名下有哪些提醒
-  node <插件目录>/butler-cli.mjs reminder set <提醒id> <间隔>     改间隔（30m / 2h / 900s，下限 60 秒）
-  node <插件目录>/butler-cli.mjs reminder rm <提醒id>            删掉一条提醒
-
-status: todo | doing | review | done | blocked
-```
-
-**状态有五个**，界面显示成 未开 / 在做 / **待验收** / 已收 / 卡住。
-
-`review`（待验收）是验收闸的落点：带 `sessionId` 的卡**不能自己标 done**，只能推到 `review` 等人点通过。这是刻意设计的——执行方不能自己结账。
-
-**全局选项 `--ws <绝对路径>`：管别的工区。**
-
-```
-node <插件目录>/butler-cli.mjs board --ws "D:/别的项目"
-```
-
-不带 `--ws` 就按当前目录推（当前目录有 `board.json` 就是它），其次看 `DSH_WORKSPACE`；都对不上就报错并列出候选，不静默兜底。有了它，**插件包里这一份能管所有工区**，不必每个工区各存一份副本。
-
-> 为什么强调这个：以前每个工区各存一份 CLI 副本，副本一旦存下就再也不会更新。实测过三份分别是 70103 / 40463 / 32221 字节，最旧那份**连 `abort` 和 `say` 都没有**，而文档却让工人用它们。装了新插件的老工区不会得到新命令，也没有任何提示。
->
-> 注意 token 是**每个工作区各一份**的（宿主校验时读「板所在目录」的 `.butler-token`），所以 `--ws` 指向别处时用那个工区的 token，不是本工区的。
-
-**管家身份一个关键坑**：CLI 在 shell 里跑时**读不到「当前是哪个会话」**——拿不到 DSH 会话 id。所以受管家专职闸门的统筹命令（`note` / `propose` / `accept` / `drop` / `handoff`）**都要显式传 `--as <你的会话id>`**（形如 `session-xxxxxxxx...`）。不传会被拒：`非管家会话，禁止统筹`。看当前管家是谁：`node <插件目录>/butler-cli.mjs butler`。
-
-`add` / `move` / `claim` / `archive` / `dispatch` / `say` / `abort` **不受这道闸限制**——任何会话都能做。这是故意的（工人会话要能改自己那张卡），代价是它们也能改别人的卡，靠自觉。
-
-
-## 卡片怎么写
-
-CLI 是「读板 → 改 → 写回」，整段在文件锁里（2026-11 加的）。多个写入方并发不会互相覆盖了，但仍然建议串行操作，出错好查。
-
-```bash
-# 加一张卡，默认 todo
-node <插件目录>/butler-cli.mjs add "把装法补进 README"
-
-# 带指令和备注，直接标 doing
-node <插件目录>/butler-cli.mjs add "补安装段" --prompt "照着 src 的真实行为写，别抄 project.md" --note "交付前过一遍" --status doing
-
-# 改状态
-node <插件目录>/butler-cli.mjs move c15 done
-
-# 干完了推待验收（带会话的卡只能到这儿，不能自己标 done）
-node <插件目录>/butler-cli.mjs move c15 review
-
-# 把卡绑到一个开着的会话；会同时把状态改成 doing（id 换成你自己的）
-node <插件目录>/butler-cli.mjs claim c15 session-xxxxxxxx
-
-# 只写备注，不动状态
-node <插件目录>/butler-cli.mjs note c15 "安装段已补，等验收" --as session-xxxxxxxx
-
-# 提一张卡等人点头；出来的 id 是 pN，不是卡
-node <插件目录>/butler-cli.mjs propose "面板配色统一成四套" --why "内嵌三套，独立页四套，容易看岔"
-```
-
-- `add` 输出 `加了 cN：标题`，id 从现有最大号往上加，不回收。
-  两条规则值得知道：
-  - **认号不认前缀**。`c9`、`t9`、`k9` 都算「9 号已经用过」，下一个就是 10。这样板上不管以前发过什么前缀，新卡都不会撞出第二个 9 号。
-  - **只增不复用**。删卡留下的洞不补——复用号会让某张卡备注里写的「见 c5」指到后来那张新卡上。
-
-  发号在三个入口统一走后端：面板加卡只递一张**没有 id** 的卡，CLI 和第三方脚本 POST `/butler/api/board` 也一样由后端发号。手工起的描述型 id（`s1-bridge`、`example-1`）不参与数字号分配，原样保留。万一撞了号，后端不会拒绝，而是换一个号并在卡上记 `idWas`——面板上那张卡会显示成 `c68` 加一颗「原 c5」的虚线小标签。
-- **卡号前缀是有来历的。** 早期没有统一发号规则，一批手工建的卡用了 `t`（t1~t43，
-  当时没定含义，现在看是「早期手工批」）；现在的卡统一用 `c`。有些工区还自己定了语义前缀
-  （比如聊天工区用 `d` / `m` / `h` / `r` 分类）。**这些都不要再新建了，新卡一律 `c`。**
-  因为发号是「认号不认前缀」，`t1~t43` 把 1~43 号位占掉了，所以本工区才 120 张卡、号已到 83。
-  老号不会改——卡正文和 `handoff/` 里有一百多处「见 t15」这种引用，改号会全指错人。
-  两种撞号要分清：**同前缀**（两个 `c5`）是真撞号，`board` 会排在前面标出来；
-  **跨前缀**（`c25` + `t25`）是历史遗留，正常。
-- `move` / `add --status` 只认那五个状态，写错直接报错退出，不会改文件。
-- `claim` 要完整会话 id，不是面板上截断过的代号。完整 id 在 `~/.dsh/sessions/<工作区编码目录>/` 下的会话目录名里（一串 UUID，可能带 `session-` 前缀）。`claim` 不验证会话存不存在，绑错了小窗就不显示这个会话。
-- `propose` 出来的 `pN` 是提议；`accept pN` 才转成卡（`cN`），`drop pN` 划掉。
-
-### 卡上的 `prompt` / `scope` / `skills`：这是给工人看的
-
-派卡（`dispatch`）时，下发给工人会话的正文是**四段拼起来**：
-
-```
-卡的 prompt        做什么 / 已知什么 / 走哪条路 / 怎么验收
-scope（可选）      只允许改哪些路径（readScope 另有一份只读参考清单）
-skills（可选）     这张卡点名的 skill，工人动手前先读一遍
-工人守则.md        通用边界（边界 / 算完 / 汇报 / 代码规矩）
-```
-
-**`prompt` 要短。** 实测 400~700 字最好用。把它写成 1700 字、塞满「已排除项、现象、对照、验收清单」的，工人会以为要把所有可能性逐项试一遍，于是越跑越远——2026-11-04 一天里栽了两次。写法就四段：
-
-```markdown
-一句话说做什么。
-
-已知：
-- 三条事实，每条带出处（文件:行 / 实测数字 / commit）
-
-路径：一条建议走法，不要给两个方案让人选。
-
-验收：做到什么算完。
-```
-
-**`scope` 是字符串数组**，列这张卡允许改的路径：
-
-```json
-"scope": ["src/dsh-butler/index.js", "test/settle.mjs"]
-```
-
-工人拿到的是白名单，不是黑名单——黑名单会让人纠结「那这个算不算」。没写 `scope` 的卡不拼这段，不影响老卡。
-
-改 `board.json` 时可以直接编辑加：
-
-```bash
-node -e "
-const fs=require('fs');const b=JSON.parse(fs.readFileSync('board.json','utf8'));
-const c=b.cards.find(x=>x.id==='c36');c.scope=['src/dsh-butler/index.js','test/doc-cli.mjs'];
-fs.writeFileSync('board.json',JSON.stringify(b,null,2)+'\n');
-"
-```
-
-（改了先备份。`board.json` 是单一真相。）
-
-**`skills` 也是字符串数组**，卡上点名之后，工人动手前会先用 `skill` 工具把那几个 skill 读一遍：
-
-```json
-"skills": ["coding-skill", "docx"]
-```
-
-工人会话里**本来就有**完整 skill 清单，也有 `skill` 工具——但卡上不点名它不会主动去翻（c107 那张卡的会话日志 135 帧里 `skill` 调用是 0 次）。所以想让这张卡用某个 skill，写在这里，别指望它自己想起来。CLI 是 `add "标题" --prompt ... --skill coding-skill --skill docx`（也能 `--skill a,b` 逗号一次给），面板是派前审阅区最下面那个 skill 框。没写这个字段的卡不拼这段，不影响老卡。
-
-
-## 交接档
+会话快压满了、或者一张卡干完了，就得写交接档——这是「接力」的唯一凭据，新会话靠它接手。
 
 ```
 node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
@@ -335,6 +197,202 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 
 「到点自己跑命令」仍是现状——自动**触发**（到压缩阈值自己写档）没做，做的是「提示 + 工具化」。
 
+## 使用示例
+
+### CLI
+
+在项目根目录跑，无参看帮助。命令全表见 [参数说明](#参数说明)，这里只给日常最常用的几条：
+
+```bash
+# 加一张卡，默认 todo
+node <插件目录>/butler-cli.mjs add "把装法补进 README"
+
+# 带指令和备注，直接标 doing
+node <插件目录>/butler-cli.mjs add "补安装段" --prompt "照着 src 的真实行为写，别抄 project.md" --note "交付前过一遍" --status doing
+
+# 改状态
+node <插件目录>/butler-cli.mjs move c15 done
+
+# 干完了推待验收（带会话的卡只能到这儿，不能自己标 done）
+node <插件目录>/butler-cli.mjs move c15 review
+
+# 把卡绑到一个开着的会话；会同时把状态改成 doing（id 换成你自己的）
+node <插件目录>/butler-cli.mjs claim c15 session-xxxxxxxx
+
+# 只写备注，不动状态
+node <插件目录>/butler-cli.mjs note c15 "安装段已补，等验收" --as session-xxxxxxxx
+
+# 提一张卡等人点头；出来的 id 是 pN，不是卡
+node <插件目录>/butler-cli.mjs propose "面板配色统一成四套" --why "内嵌三套，独立页四套，容易看岔"
+```
+
+### 卡片怎么写
+
+CLI 是「读板 → 改 → 写回」，整段在文件锁里（2026-11 加的）。多个写入方并发不会互相覆盖了，但仍然建议串行操作，出错好查。
+
+- `add` 输出 `加了 cN：标题`，id 从现有最大号往上加，不回收。
+  两条规则值得知道：
+  - **认号不认前缀**。`c9`、`t9`、`k9` 都算「9 号已经用过」，下一个就是 10。这样板上不管以前发过什么前缀，新卡都不会撞出第二个 9 号。
+  - **只增不复用**。删卡留下的洞不补——复用号会让某张卡备注里写的「见 c5」指到后来那张新卡上。
+
+  发号在三个入口统一走后端：面板加卡只递一张**没有 id** 的卡，CLI 和第三方脚本 POST `/butler/api/board` 也一样由后端发号。手工起的描述型 id（`s1-bridge`、`example-1`）不参与数字号分配，原样保留。万一撞了号，后端不会拒绝，而是换一个号并在卡上记 `idWas`——面板上那张卡会显示成 `c68` 加一颗「原 c5」的虚线小标签。
+- **卡号前缀是有来历的。** 早期没有统一发号规则，一批手工建的卡用了 `t`（t1~t43，
+  当时没定含义，现在看是「早期手工批」）；现在的卡统一用 `c`。有些工区还自己定了语义前缀
+  （比如聊天工区用 `d` / `m` / `h` / `r` 分类）。**这些都不要再新建了，新卡一律 `c`。**
+  因为发号是「认号不认前缀」，`t1~t43` 把 1~43 号位占掉了，所以本工区才 120 张卡、号已到 83。
+  老号不会改——卡正文和 `handoff/` 里有一百多处「见 t15」这种引用，改号会全指错人。
+  两种撞号要分清：**同前缀**（两个 `c5`）是真撞号，`board` 会排在前面标出来；
+  **跨前缀**（`c25` + `t25`）是历史遗留，正常。
+- `move` / `add --status` 只认那五个状态，写错直接报错退出，不会改文件。
+- `claim` 要完整会话 id，不是面板上截断过的代号。完整 id 在 `~/.dsh/sessions/<工作区编码目录>/` 下的会话目录名里（一串 UUID，可能带 `session-` 前缀）。`claim` 不验证会话存不存在，绑错了小窗就不显示这个会话。
+- `propose` 出来的 `pN` 是提议；`accept pN` 才转成卡（`cN`），`drop pN` 划掉。
+
+**`prompt` 要短。** 实测 400~700 字最好用。把它写成 1700 字、塞满「已排除项、现象、对照、验收清单」的，工人会以为要把所有可能性逐项试一遍，于是越跑越远——2026-11-04 一天里栽了两次。写法就四段：
+
+```markdown
+一句话说做什么。
+
+已知：
+- 三条事实，每条带出处（文件:行 / 实测数字 / commit）
+
+路径：一条建议走法，不要给两个方案让人选。
+
+验收：做到什么算完。
+```
+
+### 派卡前先过一眼审阅区
+
+点「派卡」不会立刻发出去，先弹一个审阅区，把这四样摊开给你确认：**正文**（工人实际收到的 prompt）、**可改范围**（`scope`）、**只读参考**（`readScope`）、**点名的 skill**。顶部那行「工人会收到 N 字」是按字数算的，改了正文会跟着变。
+
+![派卡审阅区：正文、可改范围、只读参考、点名的 skill、随卡下发的工人守则，右上角是「通过并派出去」](docs/shots/03-审阅区-有正文.png)
+
+正文空着的时候，同一个按钮会变灰并当场说清为什么点不动，不会让你点了没反应：
+
+![派卡审阅区空正文：按钮禁用，右上角红字写着「正文空着，派不出去」，正文框里是要你写什么](docs/shots/04-审阅区-空正文.png)
+
+## 参数说明
+
+### 命令表
+
+`node <插件目录>/butler-cli.mjs` 无参，打印的就是这张：
+
+```
+管家 CLI
+  node <插件目录>/butler-cli.mjs board [--archived|--all]      看当前看板
+  node <插件目录>/butler-cli.mjs mainline <一句话>               改主线
+  node <插件目录>/butler-cli.mjs add <标题> [--prompt X] [--note X] [--status doing]
+  node <插件目录>/butler-cli.mjs move <卡id> <status>            改卡状态
+  node <插件目录>/butler-cli.mjs archive <卡id>                  归档（只有 done 能归档）
+  node <插件目录>/butler-cli.mjs unarchive <卡id>                取消归档
+  node <插件目录>/butler-cli.mjs note <卡id> <备注> [--as 会话id]
+  node <插件目录>/butler-cli.mjs claim <卡id> <会话id>           把卡绑到一个会话
+  node <插件目录>/butler-cli.mjs unclaim <卡id>
+  node <插件目录>/butler-cli.mjs propose <标题> [--why X]        提一张卡（等人点头）
+  node <插件目录>/butler-cli.mjs accept <提议id>
+  node <插件目录>/butler-cli.mjs drop <提议id>
+  node <插件目录>/butler-cli.mjs handoff --caller root --as <源会话id>   写交接档
+  node <插件目录>/butler-cli.mjs log <一句话>                    往 project.md 更新记录追加
+  node <插件目录>/butler-cli.mjs butler [<会话id>]               认领/查看管家
+  node <插件目录>/butler-cli.mjs token                          生成本地派卡 token
+  node <插件目录>/butler-cli.mjs dispatch <卡id>                 派卡 → 建真实会话并下发任务
+  node <插件目录>/butler-cli.mjs say <卡id> <文本> [--queue]      给派出去的会话补一句话
+  node <插件目录>/butler-cli.mjs abort <卡id>                    叫停会话
+  node <插件目录>/butler-cli.mjs reminder [list]                 看管家名下有哪些提醒
+  node <插件目录>/butler-cli.mjs reminder set <提醒id> <间隔>     改间隔（30m / 2h / 900s，下限 60 秒）
+  node <插件目录>/butler-cli.mjs reminder rm <提醒id>            删掉一条提醒
+
+status: todo | doing | review | done | blocked
+```
+
+### 状态
+
+**状态有五个**，界面显示成 未开 / 在做 / **待验收** / 已收 / 卡住。
+
+`review`（待验收）是验收闸的落点：带 `sessionId` 的卡**不能自己标 done**，只能推到 `review` 等人点通过。这是刻意设计的——执行方不能自己结账。
+
+### 全局选项 `--ws <绝对路径>`：管别的工区
+
+```
+node <插件目录>/butler-cli.mjs board --ws "D:/别的项目"
+```
+
+不带 `--ws` 就按当前目录推（当前目录有 `board.json` 就是它），其次看 `DSH_WORKSPACE`；都对不上就报错并列出候选，不静默兜底。有了它，**插件包里这一份能管所有工区**，不必每个工区各存一份副本。
+
+> 为什么强调这个：以前每个工区各存一份 CLI 副本，副本一旦存下就再也不会更新。实测过三份分别是 70103 / 40463 / 32221 字节，最旧那份**连 `abort` 和 `say` 都没有**，而文档却让工人用它们。装了新插件的老工区不会得到新命令，也没有任何提示。
+>
+> 注意 token 是**每个工作区各一份**的（宿主校验时读「板所在目录」的 `.butler-token`），所以 `--ws` 指向别处时用那个工区的 token，不是本工区的。
+
+### 管家身份：统筹命令要显式 `--as`
+
+**管家身份一个关键坑**：CLI 在 shell 里跑时**读不到「当前是哪个会话」**——拿不到 DSH 会话 id。所以受管家专职闸门的统筹命令（`note` / `propose` / `accept` / `drop` / `handoff`）**都要显式传 `--as <你的会话id>`**（形如 `session-xxxxxxxx...`）。不传会被拒：`非管家会话，禁止统筹`。看当前管家是谁：`node <插件目录>/butler-cli.mjs butler`。
+
+`add` / `move` / `claim` / `archive` / `dispatch` / `say` / `abort` **不受这道闸限制**——任何会话都能做。这是故意的（工人会话要能改自己那张卡），代价是它们也能改别人的卡，靠自觉。
+
+### 卡上的 `prompt` / `scope` / `skills`：这是给工人看的
+
+这三个字段是给工人看的，不写不影响老卡。
+
+派卡（`dispatch`）时，下发给工人会话的正文是**四段拼起来**：
+
+```
+卡的 prompt        做什么 / 已知什么 / 走哪条路 / 怎么验收
+scope（可选）      只允许改哪些路径（readScope 另有一份只读参考清单）
+skills（可选）     这张卡点名的 skill，工人动手前先读一遍
+工人守则.md        通用边界（边界 / 算完 / 汇报 / 代码规矩）
+```
+
+**`scope` 是字符串数组**，列这张卡允许改的路径：
+
+```json
+"scope": ["src/dsh-butler/index.js", "test/settle.mjs"]
+```
+
+工人拿到的是白名单，不是黑名单——黑名单会让人纠结「那这个算不算」。没写 `scope` 的卡不拼这段，不影响老卡。
+
+改 `board.json` 时可以直接编辑加：
+
+```bash
+node -e "
+const fs=require('fs');const b=JSON.parse(fs.readFileSync('board.json','utf8'));
+const c=b.cards.find(x=>x.id==='c36');c.scope=['src/dsh-butler/index.js','test/doc-cli.mjs'];
+fs.writeFileSync('board.json',JSON.stringify(b,null,2)+'\n');
+"
+```
+
+（改了先备份。`board.json` 是单一真相。）
+
+**`skills` 也是字符串数组**，卡上点名之后，工人动手前会先用 `skill` 工具把那几个 skill 读一遍：
+
+```json
+"skills": ["coding-skill", "docx"]
+```
+
+工人会话里**本来就有**完整 skill 清单，也有 `skill` 工具——但卡上不点名它不会主动去翻（c107 那张卡的会话日志 135 帧里 `skill` 调用是 0 次）。所以想让这张卡用某个 skill，写在这里，别指望它自己想起来。CLI 是 `add "标题" --prompt ... --skill coding-skill --skill docx`（也能 `--skill a,b` 逗号一次给），面板是派前审阅区最下面那个 skill 框。没写这个字段的卡不拼这段，不影响老卡。
+
+## 使用前须知
+
+装和用之前，这几条最容易踩：
+
+1. **从 0.1.0 / 0.1.1 升级必须先删旧目录**，不删会启动崩（现象和日志见 [从 0.1.0 / 0.1.1 升级](#从-010--011-升级会崩必须先做这一步)）。
+2. **装完必须重启 DSH**，不重启不生效。
+3. **profile 的 `package.json` 被写出 UTF-8 BOM 会让 DSH 启动直接崩。** 要改这个文件就用 Node 或 Python 写，别用 PowerShell 的 `ConvertTo-Json` / `Out-File`。
+4. **改源码之后。** 跑同步脚本，然后重启 DSH：
+
+   ```
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/sync-plugin.ps1
+   ```
+
+   几点要注意：
+
+   - **别用 `pwsh`**——很多机器 PATH 里没有，用 `powershell.exe`（或 `& "$PSHOME\powershell.exe"`）。
+   - 脚本是**整目录同步**，不是照文件名清单拷。同步完会逐个比 SHA256，不一致就退出码 1。别自己写死文件名列表——2026-11-04 就因为这个漏了两个文件（`board-lock.js`、`工人守则.md`），profile 里的 `index.js` import 一个不存在的模块，插件起不来。
+   - 脚本不碰 `package.json` 和 `cordis.patch.yml`；改了两者要走整进程重启（改 `cordis.patch.yml` 得重新 `add` 一次）。
+   - 脚本打印的「必须重启 DSH」是真的：它只拷文件、不重启进程，拷完不重启等于没改（见[已知限制](#已知限制)）。
+
+5. **前后端的生效方式不一样。** 改 `client.js` / `panel.html` 同步完刷新页面就行；改 `index.js`（服务端）必须整进程重启 DSH，只 touch 文件不生效。
+6. **CLI 的 token 按工区各一份。** 宿主校验时读「板所在目录」的 `.butler-token`，`--ws` 指向别处就得用那个工区的 token。
+7. **`handoff` 和改主线（`mainline`）只能走命令行。** 面板能做加卡、改标题、改状态、删卡、归档、派卡、补话、叫停，这两件还没搬进面板。
+
 ## 已知限制
 
 1. **面板不是只读了。** 加卡、改标题、改状态、删卡、归档、派卡、补话、叫停都能直接在小窗里做，写的是同一份 `board.json`。还留在命令行那边的只有两件：写交接档（`handoff`）和改主线（`mainline`）。
@@ -344,7 +402,6 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 5. **自动写交接档仍然没做，** 做的是「提示 + 工具化」（面板灰字「建议交接」、`audit` 流水、三闸门）。「到点自动写档」需要能判断「源会话该交班了」的宿主侧触发器，还没接。
 6. **派出去的卡有人盯，但只看两类信号。** 结算每 60 秒扫一次，看两件事：① 它碰的文件在不在卡的 `scope` 里（越界）；② 最近一次写文件到现在超过 15 分钟（空转，且只在派出满 15 分钟后才判，免得刚开工就误报）。结果写进卡的 `watch` 字段，`butler board` 会在卡号后面显示 `[越界] 文件名` 或 `[空转] 静默 N 分钟` 角标；异常还会主动推一条提醒给管家会话（同一张卡 30 分钟内只提醒一次）。卡结算完也会推一条「平安报」，不用一直刷新看。**它不判断活干得对不对，只看得见「没在写」和「写错地方」。**
 7. **巡卡提醒是插件自己建的，不是靠人记得。** 结算轮在发完通知之后顺带看一眼：`doing` 有卡、且管家名下没有自己的提醒，就在宿主里建一条（标题 `巡卡 · c1、c2`，默认每 30 分钟，`patrolIntervalMs` 调）；`doing` 空了就把自己建的那条删掉。**只认自己建的那条**——按标题前缀认领，用户自己建的提醒不动。提醒不是「建一次管一辈子」：宿主在会话停止时会删掉该会话名下所有提醒，所以每轮都自愈重建。`butler reminder list|set|rm` 看、改、删；面板那半还没做。
-
 
 ## 宿主能力边界（调研实证，2026-10-29）
 
@@ -387,6 +444,7 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 ├── board.json              卡片账本（唯一真相）
 ├── handoff/                交接档 <主线名>-<日期>.md
 ├── audit/                  <年-月>.jsonl，只追加的审计流水
+├── docs/shots/             README 里的四张面板截图
 ├── src/dsh-butler/         插件本体
 │   ├── package.json        dsh.bundle.patch + dsh.client
 │   ├── cordis.patch.yml    挂载行（config 留空，路径由插件推导）
@@ -402,7 +460,7 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 ├── scripts/
 │   ├── butler.mjs          与插件包那份内容相同（老工区按相对路径调它，改要两边一起改）
 │   └── sync-plugin.ps1     整目录同步进已装 profile + 哈希校验
-├── test/                   35 套测试
+├── test/                   54 套测试
 ```
 
 `titles.json`、`session-titles.json`、`session-compaction.json` 是运行缓存，自动生成，别手改。
@@ -413,7 +471,7 @@ node <插件目录>/butler-cli.mjs handoff --caller root --as <你的会话id>
 node test/<名字>.mjs
 ```
 
-35 套，每套自己打印 `PASS/FAIL` 和断言数（`node test/all.mjs` 一次跑完并汇总）：
+54 套，每套自己打印 `PASS/FAIL` 和断言数（`node test/all.mjs` 一次跑完并汇总）：
 
 | 套 | 管什么 |
 |---|---|
@@ -434,6 +492,7 @@ node test/<名字>.mjs
 | `config-derive` | 零路径推导（`DSH_WORKSPACE` → cwd → `DSH_HOME`） |
 | `data-dir` / `path-wiring` | 数据目录编码与三处常量接线 |
 | `package-meta` | 发布白名单覆盖所有源码 import、按 pack 清单装起来能 import |
+| `readme-nav` | README 的导航锚点、图片路径、徽章、章节顺序（本文件自己不烂） |
 | `say` / `archive-cli` / `archived` / `butler-appoint` / `workspace-id` / `no-board` / `plain` / `liveness` / `worker-note` / `note-file` / `panel-*` / `auto-approve` / `card-permission` / `cli-permission` / `workspace-cwd` / `board-watch` / `butler-claim-gate` | 各自对应功能 |
 
 `doc-cli` 是 2026-11-04 新增的：那天发现某个工区的旧 CLI 里 `STATUS` 没有 `review`，而开机词和工人守则都写「干完推 review」，工人推不动、卡停在 `blocked`。现在这条不一致会让测试直接红。
