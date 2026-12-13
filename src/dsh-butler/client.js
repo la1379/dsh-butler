@@ -694,6 +694,18 @@ const settleText = (card) => {
       }
     }
 
+    // 「正文未填」这枚小标签：11px、blocked 淡色，安安静静提醒一句，不抢状态色。
+    function nopromptTagStyle(theme) {
+      return {
+        display: 'inline-block', marginTop: 3,
+        fontSize: FS_HINT, lineHeight: '15px', fontFamily: SANS,
+        letterSpacing: 0.2, color: theme.blocked,
+        background: theme.blocked + '1a', border: '1px solid ' + theme.blocked + '40',
+        borderRadius: 3, padding: '0 5px', whiteSpace: 'nowrap',
+        cursor: 'help',
+      }
+    }
+
     // 第 3 层摘要：12px 次要色，同样两行。
     function cardNoteStyle(theme) {
       return {
@@ -1176,6 +1188,9 @@ const settleText = (card) => {
           return
         }
         const availH = Number(window?.screen?.availHeight) || 0
+        // 先擦掉上一次那句话：成功弹出时这里没有新话要说，留着上一轮的「已经开着」
+        // 会让人以为这次也没弹出来。
+        setToast('')
         // 走的还是 call() 这一个请求出口（它自动带 ?ws= 和 token 头），只是把前缀
         // 从 butler/api/ 换成 butler/local/——不然会打到 /butler/api/popout（404）。
         try {
@@ -1188,7 +1203,14 @@ const settleText = (card) => {
             },
             'butler/local/',
           )
-          if (!payload?.ok) setToast(payload?.error || '没弹出来')
+          if (!payload?.ok) {
+            setToast(payload?.error || '没弹出来')
+          } else if (payload?.alreadyOpen) {
+            // Edge 单实例：同 profile 再起一个进程会自己退出、也不会把老窗口提前，
+            // 后端凭 pid 认出「已经有一只开着了」。这里必须说话，不能静默 ok——
+            // 静默的话人看到的就是「点了没反应」。
+            setToast('面板窗口已经开着了，可能被别的窗口挡住')
+          }
         } catch (error) {
           setToast(error?.message || '没弹出来')
         }
@@ -2186,6 +2208,17 @@ const settleText = (card) => {
                 title: tip,
                 onDoubleClick: () => startEdit(card),
               }, showPlain ? card.plain : card.title),
+          // 第 2.5 层：正文没填的明说（t117 / a6）。
+          // 卡面第 3 层显示的是 `note`，审阅区填的是 `prompt`；板上有一批老卡 prompt
+          // 是空的、note 里写着「board.json 被删过，正文没能恢复」——于是人看到「卡上
+          // 有字」但「框是空的」，以为面板没把内容带进来。空着就得看着像空着，
+          // 不能只靠 placeholder 暗示。有 prompt 时这一枚不渲染。
+          !isEditing && !String(card.prompt ?? '').trim() && h('div', {
+            key: 'noprompt',
+            title: '这张卡没有正文（prompt 是空的）。卡面这段字是备注 note，不是派出正文；'
+              + '派出去时工人只会收到兜底文案。点开审阅区就能把正文补上。',
+            style: nopromptTagStyle(theme),
+          }, '正文未填'),
           // 第 3 层：摘要（note 优先，其次 prompt 前 100 字），没有就整层不渲染。
           !isEditing && summary && h('div', {
             key: 'summary',
@@ -2507,8 +2540,20 @@ const settleText = (card) => {
                 },
               },
                 h('span', {
-                  style: { fontSize: 12, fontFamily: MONO, color: theme.text, letterSpacing: 0.2 },
-                }, '工人会收到 ' + preview.bytes + ' 字' + (edited ? '（改过，字数按原样算）' : '')),
+                  style: {
+                    fontSize: FS_META, fontFamily: MONO,
+                    // 正文是兜底的时候这个数字不是「这张卡写了多少」，别让它看着像
+                    // 「卡已经写好了 6512 字」。整串换成 blocked 色，跟旁边那句
+                    // 「正文空着，派不出去」同一个语气。
+                    color: preview.fromCardPrompt ? theme.text : theme.blocked,
+                    letterSpacing: 0.2, fontVariantNumeric: 'tabular-nums',
+                  },
+                  title: preview.fromCardPrompt
+                    ? '工人收到的总字数（卡正文 + 范围 + 守则）'
+                    : '卡上没写正文，这个字数里包含兜底文案，不是这张卡的内容',
+                }, '工人会收到 ' + preview.bytes + ' 字'
+                  + (edited ? '（改过，字数按原样算）' : '')
+                  + (preview.fromCardPrompt ? '' : '（其中正文是兜底文案，卡上没写）')),
                 h('span', {
                   style: {
                     fontSize: FS_META, fontFamily: MONO, color: theme.accent,
@@ -2705,23 +2750,40 @@ const settleText = (card) => {
         )
       }
 
-      // 小标题条：title 可以是字符串，也可以是一组元素（会话区那个小标题要挂一颗
-      // 「复制开机词」按钮，所以得能塞子节点进去）。
-      // 小标题靠「字距 + 字重」撑层级，不靠字号压小：12px 是中文的下限，
-      // 再小用户坐远了就看不清（这是 c89 改的主因）。
-      // 也不挂 text-transform: uppercase——汉字没有大小写，那条声明对中文是空转
-      // （measure-cjk 的 T09 就是在点这个）。
-      const section = (title, body) => h('div', {
-        style: { padding: '10px 13px', borderTop: '1px solid ' + theme.border },
-      }, h('div', {
-        style: {
-          color: theme.muted, fontSize: 12, letterSpacing: 0.6, marginBottom: 7,
-          fontWeight: 600,
-          display: 'flex', alignItems: 'center', gap: 6,
-        },
-      }, title), body)
+        // 主线那张「板级信息卡」的外壳：自己一块底、自己的圆角和内边距，
+      // 跟下面的卡片列表拉开 12px（8 的倍数里取大的一档）。它是一块独立信息，
+      // 不该跟卡片摘要长得一样、只靠一条 1px 线分开。
+      function mainlineCardStyle(theme) {
+      return {
+        background: theme.alt,
+        borderRadius: 8,
+        padding: '8px 10px',
+        marginBottom: 12,
+        border: '1px solid ' + theme.border,
+        fontSize: FS_BODY,
+        lineHeight: 1.55,
+        color: theme.text,
+        wordBreak: 'break-word',
+      }
+    }
 
-      return h('div', {
+    // 小标题条：title 可以是字符串，也可以是一组元素（会话区那个小标题要挂一颗
+    // 「复制开机词」按钮，所以得能塞子节点进去）。
+    // 小标题靠「字距 + 字重」撑层级，不靠字号压小：12px 是中文的下限，
+    // 再小用户坐远了就看不清（这是 c89 改的主因）。
+    // 也不挂 text-transform: uppercase——汉字没有大小写，那条声明对中文是空转
+    // （measure-cjk 的 T09 就是在点这个）。
+    const section = (title, body) => h('div', {
+      style: { padding: '10px 13px', borderTop: '1px solid ' + theme.border },
+    }, h('div', {
+      style: {
+        color: theme.muted, fontSize: 12, letterSpacing: 0.6, marginBottom: 7,
+        fontWeight: 600,
+        display: 'flex', alignItems: 'center', gap: 6,
+      },
+    }, title), body)
+
+    return h('div', {
         ref: boxRef,
         style: {
           ...shell, ...placement,
@@ -2955,7 +3017,13 @@ const settleText = (card) => {
         ) : null,
 
         h('div', { style: { overflow: 'auto', flex: '1 1 auto' } },
-          section('主线', (() => {
+          // 主线是一张「板级信息卡」，不是一个没有边界的文字段落（t117 / a7）。
+          // 以前它跟下面那串卡片只隔一条 1px 边框线，背景和字号都跟卡片摘要一模一样，
+          // 视觉上连成一片，用户原话是「视觉上不好看，这个横着的没有什么设计感」。
+          section('主线', h('div', {
+            key: 'mainlinecard',
+            style: mainlineCardStyle(theme),
+          }, (() => {
             // 三档分开说：真读不到板（data.error 有值）/ 板读到了但主线是空 / 有主线。
             // 老写法是 `board?.mainline || (data?.error ?? '读不到 board.json')`——空主线会掉进
             // 兜底那句，可 state 正常返回时根本没有 error 字段，于是新板一打开就报「读不到
@@ -3006,7 +3074,7 @@ const settleText = (card) => {
                 style: plainBtnStyle(theme, theme.accent),
               }, '填主线'),
             )
-          })()),
+          })())),
 
           section([
             h('span', { key: '__livecount' }, '卡片 ' + liveCards.length + ' 张'),

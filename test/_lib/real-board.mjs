@@ -36,6 +36,35 @@ const CANDIDATES = [
 
 const sha256Of = (buffer) => createHash('sha256').update(buffer).digest('hex')
 
+/** 排序键再序列化：同一份内容、键序不同，算出来的指纹也要一样。 */
+function stableStringify(value) {
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']'
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value).sort()
+      .map((key) => JSON.stringify(key) + ':' + stableStringify(value[key]))
+      .join(',') + '}'
+  }
+  return JSON.stringify(value ?? null)
+}
+
+// 结算（settle）每 60 秒会往板上写这些字段，跟「人的板被测试改了」是两回事：
+//   - 顶层 updated 每次结算都会刷成当前时间；
+//   - 每张 doing 卡的 watch（at / idleWriteMin / recentTools / alertedAt …）。
+// 判定「板没被测试改」时必须把它们刨掉，否则板上有 doing 卡时全量测试必红。
+// 别的字段一个都不放过：id / status / prompt / scope 被谁动了照样能抓出来。
+export function boardStableText(board) {
+  if (!board || typeof board !== 'object') return String(board ?? '')
+  const copy = JSON.parse(JSON.stringify(board))
+  delete copy.updated
+  if (Array.isArray(copy.cards)) {
+    for (const card of copy.cards) {
+      if (card && typeof card === 'object') delete card.watch
+    }
+  }
+  return stableStringify(copy)
+}
+
+
 function snapshotOf(candidate, path) {
   const buffer = readFileSync(path)
   const text = buffer.toString('utf8')
@@ -46,7 +75,13 @@ function snapshotOf(candidate, path) {
     // 板坏了也不在这里抛：调用方只拿它当「一份内容」比指纹，真要看内容自己看 board。
     board = null
   }
-  return { source: candidate.source, label: candidate.label, path, buffer, text, board, sha256: sha256Of(buffer) }
+  return {
+    source: candidate.source, label: candidate.label, path, buffer, text, board,
+    // sha256 是文件的字节指纹（原样用得上）；stable 是刨掉结算字段后的内容指纹，
+    // 「板没被改」那条断言比的是它——见 boardStableText 的注释。
+    sha256: sha256Of(buffer),
+    stable: board === null ? null : boardStableText(board),
+  }
 }
 
 const EMPTY = {
@@ -57,6 +92,7 @@ const EMPTY = {
   text: null,
   board: null,
   sha256: null,
+  stable: null,
 }
 
 /**
@@ -81,17 +117,31 @@ export function loadRealBoard({ root = REPO_ROOT } = {}) {
 
 /** 按快照里那条路径再读一次（收尾用）。没有文件就是两个 null。 */
 export function reread(snapshot) {
-  if (!snapshot?.path) return { buffer: null, sha256: null }
+  if (!snapshot?.path) return { buffer: null, sha256: null, stable: null }
   try {
     const buffer = readFileSync(snapshot.path)
-    return { buffer, sha256: sha256Of(buffer) }
+    let board = null
+    try {
+      board = JSON.parse(buffer.toString('utf8'))
+    } catch {
+      board = null
+    }
+    return {
+      buffer,
+      sha256: sha256Of(buffer),
+      stable: board === null ? null : boardStableText(board),
+    }
   } catch {
-    return { buffer: null, sha256: null }
+    return { buffer: null, sha256: null, stable: null }
   }
 }
 
 /**
  * 收尾那条「板没被改」的断言。source 是 'none' 时没东西可比，打一行跳过。
+ *
+ * 比的是**内容**（刨掉结算会写的那几个字段），不是文件的字节指纹：板上只要有
+ * doing 卡，DSH 每 60 秒的结算就会写 `cards[].watch` 和顶层 `updated`，拿字节比
+ * 会红得毫无信息量。也不能比 mtime——无关写入更容易扰动它。
  * @param {ReturnType<typeof loadRealBoard>} snapshot
  * @param {(label: string, ok: boolean, extra?: string) => boolean} check 套里那个 check
  */
@@ -101,5 +151,12 @@ export function checkRealBoardUnchanged(snapshot, check) {
     return
   }
   const after = reread(snapshot)
-  check(snapshot.label + ' 没被改', after.sha256 === snapshot.sha256)
+  // 两边都解析不了（板坏了）就没法比内容，退回字节指纹——那时候反而应该严格。
+  if (snapshot.stable === null || after.stable === null) {
+    check(snapshot.label + ' 没被改', after.sha256 === snapshot.sha256,
+      '内容解析不了，退回按字节比')
+    return
+  }
+  check(snapshot.label + ' 没被改（比内容，不计结算写的 watch/updated）',
+    after.stable === snapshot.stable)
 }

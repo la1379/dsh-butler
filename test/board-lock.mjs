@@ -96,30 +96,88 @@ const readBoard = () => JSON.parse(readFileSync(boardPath, 'utf8'))
   check('并发：锁文件跑完不残留', !existsSync(lockPathFor(boardPath)), readdirSync(root).filter((n) => n.includes('.lock')).join(','))
 
   // 对照：同样的写法**不加锁**会丢卡。这不是验收项，是证明上面的断言真能抓到问题。
+  //
+  // 这里不能用 `setTimeout(r, 15)` 去赌「撞上竞态」：机器空的时候 8 个进程错开启动、
+  // 依次跑完 → 一张不丢 → 这条断言红，但锁一点问题都没有。判据本身是坏的。
+  // 改成握手：8 个子进程**先各自读完板、写一个 ready 标志、然后等主进程放行**，
+  // 主进程看到 8 个 ready 才落 release 文件，8 个进程再一起写。
+  // 于是必然是「8 读 → 8 写」：每个进程手里都是 0 张卡，谁也看不见别人的，最后只剩 1 张。
+  // 这个结果与机器负载、进程启动顺序无关。
   writeBoard({ project: '并发测试', mainline: '', cards: [], proposals: [] })
   const naive = join(root, 'naive.mjs')
   writeFileSync(naive, [
-    "import { readFile, writeFile, rename } from 'node:fs/promises'",
-    'const [boardPath, id] = process.argv.slice(2)',
+    "import { existsSync, writeFileSync } from 'node:fs'",
+    "import { readFile, rename, writeFile } from 'node:fs/promises'",
+    'const [boardPath, id, readyPath, releasePath] = process.argv.slice(2)',
+    '// 1) 先读完，再报 ready —— 读和报之间不许有写。',
     'const board = JSON.parse(await readFile(boardPath, "utf8"))',
-    'await new Promise((r) => setTimeout(r, 15))',
+    'writeFileSync(readyPath, id, "utf8")',
+    '// 2) 等主进程统一放行（轮询标志文件，不用固定 sleep 赌时长）。',
+    'const deadline = Date.now() + 20000',
+    'while (!existsSync(releasePath)) {',
+    '  if (Date.now() > deadline) { process.exitCode = 2; throw new Error("等放行超时") }',
+    '  await new Promise((r) => setTimeout(r, 5))',
+    '}',
+    '// 3) 放行后照旧读-改-写，不加任何锁。',
     'board.cards.push({ id })',
     'const tmp = boardPath + ".tmp-" + process.pid',
     'await writeFile(tmp, JSON.stringify(board, null, 2) + "\\n", "utf8")',
-    'await rename(tmp, boardPath)',
+    '// Windows 上 8 个进程同时 rename 到同一个目标，会有几个报 EPERM（共享冲突）。',
+    '// 这里重试几次直到成功——重试不改变结论：每个进程写的都是自己那份「只有 1 张卡」',
+    '// 的快照，谁最后落地就是谁，结果恒为 1 张。不重试只会让「都退出 0」这条断言',
+    '// 跟着 rename 的运气红绿，那又是坏判据。',
+    'for (let attempt = 0; ; attempt += 1) {',
+    '  try { await rename(tmp, boardPath); break } catch (error) {',
+    '    const retriable = error && (error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES")',
+    '    if (!retriable || attempt >= 200) throw error',
+    '    await new Promise((r) => setTimeout(r, 5))',
+    '  }',
+    '}',
   ].join('\n'), 'utf8')
+
+  const releaseFlag = join(root, 'naive-release.flag')
+  const readyFlags = []
   const naiveRuns = []
   for (let i = 0; i < N; i += 1) {
+    const readyFlag = join(root, 'naive-ready-' + i + '.flag')
+    readyFlags.push(readyFlag)
     const fo = openSync(join(root, 'n' + i + '.out'), 'w')
     const fe = openSync(join(root, 'n' + i + '.err'), 'w')
     naiveRuns.push(new Promise((resolve) => {
-      const child = spawn(process.execPath, [naive, boardPath, 'nn' + i], { cwd: root, stdio: ['ignore', fo, fe] })
-      child.on('exit', () => { closeSync(fo); closeSync(fe); resolve() })
+      const child = spawn(process.execPath, [naive, boardPath, 'nn' + i, readyFlag, releaseFlag], {
+        cwd: root,
+        stdio: ['ignore', fo, fe],
+      })
+      child.on('exit', (code) => {
+        closeSync(fo)
+        closeSync(fe)
+        resolve({ code, stderr: readFileSync(join(root, 'n' + i + '.err'), 'utf8') })
+      })
     }))
   }
-  await Promise.all(naiveRuns)
-  check('对照：不加锁确实会丢卡（证明这套断言抓得住问题）',
-    readBoard().cards.length < N, 'naive cards=' + readBoard().cards.length + '/' + N)
+
+  // 等齐 8 个 ready（有超时，卡住就报出来，别死等）。
+  const readyDeadline = Date.now() + 20000
+  let readyCount = 0
+  while (Date.now() < readyDeadline) {
+    readyCount = readyFlags.filter((p) => existsSync(p)).length
+    if (readyCount === N) break
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  check('对照：8 个不加锁的进程都读完了（握手成功）', readyCount === N, 'ready=' + readyCount + '/' + N)
+  // 一个不许少才放行：少一个就变成「7 读 2 写」以外的不确定形状，判据就不干净了。
+  if (readyCount === N) writeFileSync(releaseFlag, 'go', 'utf8')
+  const naiveResults = await Promise.all(naiveRuns)
+  const naiveFailed = naiveResults.filter((item) => item.code !== 0)
+  check('对照：8 个不加锁的进程都正常退出', naiveFailed.length === 0,
+    'bad=' + naiveFailed.length + ' ' + (naiveFailed[0]?.stderr ?? '').trim().slice(0, 200))
+  const naiveCards = readBoard().cards.length
+  // 8 读 1 写 → 必然只剩 1 张。写死 1 而不是 `< N`：后者在「锁坏了」和「机器忙」两种
+  // 情况下都可能出现，分不清真假。
+  check('对照：不加锁确实会丢卡（8 读 8 写，只剩 1 张）', naiveCards === 1, 'naive cards=' + naiveCards + '/' + N)
+
+  // 那 8 条「同一份底稿、各写各的」在最后一步会互相覆盖 —— 这条就是丢卡的现场。
+  check('对照：丢的是 7 张（证明读-改-写竞态真实存在）', N - naiveCards === 7, 'lost=' + (N - naiveCards))
 }
 
 // ————————————————————————————————————————————————

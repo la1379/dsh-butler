@@ -1938,6 +1938,60 @@ const POPOUT_MAX_HEIGHT = 800
 const POPOUT_DEFAULT_HEIGHT = 680
 const POPOUT_WIDTH = 420
 
+/** 记「这只窗口还开着」的文件名，落在小窗自己的 profile 目录里。 */
+const POPOUT_PID_FILE = 'butler-window.json'
+
+/** 小窗的固定 profile 目录（localStorage 全靠它，不能每次换新的）。 */
+export function popOutProfileDir() {
+  return join(String(process.env.LOCALAPPDATA ?? '') || homedir(), 'butler-panel-profile')
+}
+
+/**
+ * 读上一次起的那只窗口的 pid（没有/读坏了都返回 0）。
+ * @param {string} profileDir
+ * @returns {number}
+ */
+function readPopOutPid(profileDir) {
+  try {
+    const raw = JSON.parse(readFileSync(join(profileDir, POPOUT_PID_FILE), 'utf8'))
+    const pid = Number(raw?.pid)
+    return Number.isInteger(pid) && pid > 0 ? pid : 0
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * 写/清那只 pid 记录。失败了不算错——只是下一次点「弹出」会退化成「看不见已有窗口」。
+ * @param {string} profileDir
+ * @param {number} pid 0 = 清掉
+ */
+function writePopOutPid(profileDir, pid) {
+  try {
+    mkdirSync(profileDir, { recursive: true })
+    const file = join(profileDir, POPOUT_PID_FILE)
+    if (!pid) {
+      rmSync(file, { force: true })
+      return
+    }
+    writeFileSync(file, JSON.stringify({ pid, at: new Date().toISOString() }), 'utf8')
+  } catch {
+    // profile 目录不可写（权限/被占）：窗口照样能开，只是下次认不出来。
+  }
+}
+
+/** pid 还活着吗（signal 0 = 只探活，不真发信号）。 */
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM = 进程在，只是不归我们管；ESRCH 才是真没了。
+    return error?.code === 'EPERM'
+  }
+}
+
 /**
  * 起一个 Edge `--app` 小窗指向面板。
  *
@@ -1974,7 +2028,15 @@ export function popOutWindow(body = {}, req = {}, deps = {}) {
   }
 
   const url = 'http://' + host + '/butler/panel?ws=' + encodeURIComponent(ws)
-  const profileDir = join(String(process.env.LOCALAPPDATA ?? '') || homedir(), 'butler-panel-profile')
+  const profileDir = popOutProfileDir()
+  // Edge 是单实例的：同一个 profile 第二次 spawn，新进程会立刻退出，**而且不会把
+  // 已经在的那只窗口提到前台**。以前这里闭眼 spawn 完就回 ok:true，人看到的是
+  // 「点了没反应」。现在先认一遍上次记下的 pid：还活着就直说 alreadyOpen，不 spawn。
+  const knownPid = readPopOutPid(profileDir)
+  if (knownPid && isPidAlive(knownPid)) {
+    return { ok: true, alreadyOpen: true, pid: knownPid, width: POPOUT_WIDTH, height }
+  }
+
   const args = [
     '--app=' + url,
     '--user-data-dir=' + profileDir,
@@ -1993,7 +2055,11 @@ export function popOutWindow(body = {}, req = {}, deps = {}) {
   // 异步 error（路径被删/权限不对）不接住会变成 unhandled 'error'，直接把宿主带崩。
   if (typeof child?.on === 'function') child.on('error', () => {})
   if (typeof child?.unref === 'function') child.unref()
-  return { ok: true, pid: child?.pid ?? 0, width: POPOUT_WIDTH, height }
+  const pid = child?.pid ?? 0
+  // 记下来「这只窗口开着」：下次点「弹出」就能凭它认出 alreadyOpen，而不是默默
+  // spawn 一个立刻退出的进程、再回一个什么都没发生的 ok:true。
+  writePopOutPid(profileDir, pid)
+  return { ok: true, alreadyOpen: false, pid, width: POPOUT_WIDTH, height }
 }
 
 export function apply(ctx, rawConfig = {}) {

@@ -285,6 +285,9 @@ const requests = []
 // state 的返回体默认就是上面那块假板。某些断言要造「真读不到板」的样子（data.error 有值），
 // 用 stateStub 临时换一次返回体——设在里面的东西只影响 state，preview 的桩不受影响。
 let stateStub = null
+// 缺陷 1 的前端那半要喂一份 /butler/local/popout 的返回体：默认 ok:true 且**没有**
+// alreadyOpen。用 popoutStub 临时换（跟 stateStub 一个路子）。
+let popoutStub = null
 globalThis.fetch = async (url, init) => {
   const target = String(url)
   const method = init?.method ?? 'GET'
@@ -292,6 +295,9 @@ globalThis.fetch = async (url, init) => {
   requests.push({ url: target, method, body })
   if (method === 'POST' && target.includes('butler/api/preview')) {
     return { json: async () => previewPayload(String(body?.cardId ?? '')) }
+  }
+  if (popoutStub && target.includes('butler/local/popout')) {
+    return { json: async () => popoutStub }
   }
   if (stateStub && target.includes('butler/api/state')) {
     return { json: async () => stateStub }
@@ -324,7 +330,10 @@ const mod = captured.factory((name) => {
   if (name === 'react-dom/client') return { createRoot: () => ({ render: (el) => { panelEl = el } }) }
   throw new Error('未知模块：' + name)
 })
-const fakeCtx = { get: () => undefined }
+// ctx.get 默认什么都不给（面板的「当前工作区」反查就落空）；个别断言要造一个真工作区
+// 时才临时换上 ctxGet——比如「弹出」那条路必须拿到 ws 才会发请求。
+let ctxGet = () => undefined
+const fakeCtx = { get: (name) => ctxGet(name) }
 mod.apply(fakeCtx)
 check('client.js 的出口有 apply()', typeof mod.apply === 'function')
 check('apply() 后拿到 Panel 元素', panelEl !== null && panelEl.type !== null)
@@ -491,6 +500,40 @@ check('blocked 卡的左边框是 blocked 色（#d59c95）', edgeColor(rows[2]) 
 check('doing 卡的状态胶囊带 doing 色', badgeColor(rows[0]) === '#c4a671', badgeColor(rows[0]))
 check('review 卡的状态胶囊带 review 色', badgeColor(rows[1]) === '#7db1ca', badgeColor(rows[1]))
 check('blocked 卡的状态胶囊带 blocked 色', badgeColor(rows[2]) === '#d59c95', badgeColor(rows[2]))
+
+// ————————————————————————————————————————————————
+// 八点五、「正文未填」标签：prompt 空着就得在卡面上写出这五个字（t117 / a6）
+// ————————————————————————————————————————————————
+// 病根：卡面第 3 层显示的是 `note`，审阅区填的是 `prompt`。板上有一批老卡的 prompt
+// 是空的、note 里写着「board.json 被删过，正文没能恢复」——人看到「卡上有字」但
+// 「框是空的」，以为面板没把内容带进来。空着必须看着像空着，不能只靠 placeholder 暗示。
+const nopromptTagOf = (row) => walk(row).find((n) => n.type === 'div' && text(n) === '正文未填')
+// 假板上 prompt 空着的卡（c1/c2/c4/c5 都是空，c3 也没写）——标签要跟这个集合一一对上。
+const LIVE_NO_PROMPT = LIVE.filter((card) => !String(card.prompt ?? '').trim())
+const LIVE_WITH_PROMPT = LIVE.filter((card) => String(card.prompt ?? '').trim())
+check('假板里确实有「prompt 空」和「prompt 非空」两种卡（否则这两条断言验不到东西）',
+  LIVE_NO_PROMPT.length > 0 && LIVE_WITH_PROMPT.length + ARCH.filter((c) => String(c.prompt ?? '').trim()).length > 0,
+  'noPrompt=' + LIVE_NO_PROMPT.length + ' withPrompt=' + (LIVE_WITH_PROMPT.length + ARCH.filter((c) => String(c.prompt ?? '').trim()).length))
+check('prompt 空着的卡一枚不少地挂上「正文未填」标签（' + LIVE_NO_PROMPT.length + ' 枚）',
+  cardRows().filter((row) => nopromptTagOf(row) !== undefined).length === LIVE_NO_PROMPT.length,
+  'got=' + cardRows().filter((row) => nopromptTagOf(row) !== undefined).length + ' want=' + LIVE_NO_PROMPT.length)
+check('prompt 空着的正是 c3（没白话的老卡）', nopromptTagOf(rowOfTitle('没白话的老卡')) !== undefined,
+  JSON.stringify(walk(rowOfTitle('没白话的老卡')).map(text).filter((t) => t === '正文未填')))
+check('有 prompt 的卡不渲染这枚标签（p3 归档卡有 prompt，切过去也不该有）',
+  LIVE_WITH_PROMPT.every((card) => nopromptTagOf(rowOfTitle(card.title)) === undefined)
+  && archivedRows().every((row) => nopromptTagOf(row) === undefined),
+  JSON.stringify(LIVE_WITH_PROMPT.map((card) => card.title)))
+check('「正文未填」标签用 theme.blocked 上色（11px 的小提醒，不抢状态色）', (() => {
+  const tag = nopromptTagOf(rowOfTitle('没白话的老卡'))
+  return Number(tag?.props?.style?.fontSize) === 11
+    && String(tag?.props?.style?.color ?? '').toLowerCase() === '#d59c95'
+})(), JSON.stringify({
+  fontSize: nopromptTagOf(rowOfTitle('没白话的老卡'))?.props?.style?.fontSize,
+  color: nopromptTagOf(rowOfTitle('没白话的老卡'))?.props?.style?.color,
+}))
+check('「正文未填」标签的 title 说清卡面那段字是 note、不是派出正文',
+  /note/.test(String(nopromptTagOf(rowOfTitle('没白话的老卡'))?.props?.title ?? '')),
+  String(nopromptTagOf(rowOfTitle('没白话的老卡'))?.props?.title))
 
 // ————————————————————————————————————————————————
 // 九、验收闸：review 卡才出「通过」「打回」
@@ -736,6 +779,28 @@ check('只读参考框下面的说明说清「可以读、不许改」',
 check('审阅区把守则段单独标出来', text(c3PreviewRow).includes('工人守则.md（通用，改它会影响所有卡）'))
 check('守则全文摊出来了', text(c3PreviewRow).includes('只做卡上那件事。'))
 check('审阅区显示工人会收到多少字', /工人会收到 \d+ 字/.test(text(c3PreviewRow)), text(c3PreviewRow).slice(0, 120))
+// 缺陷 4：卡上没写正文时，这个数字里裹着兜底文案。后端 preview 回 fromCardPrompt:
+// false，前端得**在字面上**说清「其中正文是兜底」，不然人看到「工人会收到 6512 字」
+// 会以为「卡已经写好了」。只认兜底那两个字，不认整句，防止改词把意思弄丢。
+check('c3 的 preview 回报 fromCardPrompt:false（正文是兜底）',
+  previewPayload('c3')?.fromCardPrompt === false, JSON.stringify(previewPayload('c3')?.fromCardPrompt))
+check('正文是兜底时，首行字数说明里点出「兜底」', (() => {
+  // 只认那串字数**自己**的文本。以前是 `text(c3PreviewRow).includes('兜底')`，
+  // 但同一行下面还有「工人会收到这段兜底：」——把那句删掉，这条断言照样绿。
+  // 判据得能分辨真假：钉到承载字数的那个 span 上。
+  const span = walk(c3PreviewRow).find((n) => n.type === 'span' && /工人会收到 \d+ 字/.test(text(n)))
+  return String(text(span) ?? '').includes('兜底')
+})(), (() => {
+  const span = walk(c3PreviewRow).find((n) => n.type === 'span' && /工人会收到 \d+ 字/.test(text(n)))
+  return JSON.stringify(text(span))
+})())
+check('正文是兜底时，首行那串字数用 theme.blocked 上色（不跟正文同色）', (() => {
+  // 这里不能用下面那个 ONYX_BLOCKED（它在本段之后才定义），就地取一次 onyx 的 blocked。
+  const blocked = (clientSource.match(/id: 'onyx'[\s\S]*?blocked: '(#[0-9a-fA-F]{6})'/) ?? [])[1]
+  const span = walk(c3PreviewRow).find((n) => n.type === 'span' && /工人会收到 \d+ 字/.test(text(n)))
+  return String(blocked).toLowerCase() !== ''
+    && String(span?.props?.style?.color ?? '').toLowerCase() === String(blocked).toLowerCase()
+})(), String(walk(c3PreviewRow).find((n) => n.type === 'span' && /工人会收到 \d+ 字/.test(text(n)))?.props?.style?.color))
 check('审阅区显示这次用的权限档', text(c3PreviewRow).includes('权限 danger-full-access'))
 check('审阅区里有「通过并派出去」和「取消」',
   previewGoBtn() !== undefined && buttonOf('取消') !== undefined)
@@ -757,6 +822,19 @@ check('正文空着时，派不出去的理由紧贴在按钮旁边',
   JSON.stringify(text(parentOf(previewGoBtn()))))
 check('正文空着时一次 dispatch 都没发', postTo('dispatch').length === 0,
   JSON.stringify(requests.map((r) => r.url)))
+// 缺陷 2 的补断言：`disabled: true` 让浏览器**不派发** click，所以真点下去什么都不会
+// 发生——这是实测症状「按了没反应」。这里绕过 disabled，直接调 React props 上的 onClick，
+// 验的是「按钮背后那条路会说实话」：一进 confirmDispatch 就撞上正文空这道闸，弹一句
+// 带「没写正文」的 toast，并且照旧不发 dispatch。c116 负责把理由摆到按钮旁边（视觉），
+// 这张断言负责钉住「万一被点到，人也能知道为什么」。
+check('「通过并派出去」有 onClick（不是一颗点不动的死按钮）',
+  typeof previewGoBtn()?.props?.onClick === 'function',
+  typeof previewGoBtn()?.props?.onClick)
+await act(() => previewGoBtn().props.onClick())
+check('绕过 disabled 直接调 onClick：toast 说清「没写正文」',
+  text(tree).includes('没写正文'), JSON.stringify(nodes().map(text).filter((t) => t.includes('正文')).slice(0, 5)))
+check('绕过 disabled 直接调 onClick：仍然一次 dispatch 都没发',
+  postTo('dispatch').length === 0, JSON.stringify(requests.map((r) => r.url)))
 
 // —— 审阅区还开着的时候，卡面上那颗「派出去」不重复渲染 ——
 check('审阅区开着时卡面上不再有「派出去」（要派点审阅区里那颗）',
@@ -907,7 +985,9 @@ check('标题层最多两行（inline WebkitLineClamp=2）',
   walk(c1Now).some((n) => n.type === 'div' && n.props?.style?.WebkitLineClamp === 2 && text(n) === '带会话的在做卡'))
 check('摘要层显示 note', walk(c1Now).some((n) => text(n) === '第一层的备注文字'))
 check('没 note 也没 prompt 的卡不渲染摘要层',
-  !walk(rowOfTitle('卡住的卡')).some((n) => String(n.props?.style?.marginTop) === '3'))
+  // 老写法查「卡上有没有 marginTop:3 的节点」，c117 加的「正文未填」标签也是
+  // marginTop:3，撞上了。摘要层自己带 key='summary'，按 key 认才认得住。
+  !walk(rowOfTitle('卡住的卡')).some((n) => n.props?.key === 'summary'))
 check('有会话的卡 meta 拆成多个独立 span', walk(c1Now).filter((n) => n.type === 'span').length >= 5,
   'got=' + walk(c1Now).filter((n) => n.type === 'span').length)
 check('会话代号只显示前 8 位', walk(c1Now).some((n) => text(n) === 'session-'))
@@ -1247,6 +1327,53 @@ check('独立窗口：没有「收起」按钮（收起来就点不到了）', b
 globalThis.window.__BUTLER_STANDALONE__ = false
 await paint()
 check('非独立窗口：出现「弹出」', buttonCount('弹出') === 1, 'got=' + buttonCount('弹出'))
+
+// ————————————————————————————————————————————————
+// 十六点五、弹出：alreadyOpen 必须说话（t117 / 缺陷 1 的前端那半）
+// ————————————————————————————————————————————————
+// 后端 `popOutWindow` 认出「同一 profile 已经有一只窗口开着」时会回 alreadyOpen:true
+// （Edge 单实例，再 spawn 一个进程会自己退、也不会把老窗口提前）。以前前端对
+// alreadyOpen 一声不吭，人看到的就是「按了没反应」。这条断言钉住：收到 alreadyOpen
+// 时必须 setToast，且文案里点出「已经开着」。
+ctxGet = (name) => {
+  if (name === 'sessions') {
+    return { list: { getSnapshot: () => ({ byId: { s1: { id: 's1', retainedBy: { mainView: 1 } } } }) } }
+  }
+  if (name === 'workspaces') {
+    return { list: { getSnapshot: () => ({ items: [{ path: 'C:\\ws-demo', sessionIds: ['s1'] }] }) } }
+  }
+  return undefined
+}
+requests.length = 0
+popoutStub = { ok: true, alreadyOpen: true, pid: 4321, width: 420, height: 680 }
+await act(() => buttonOf('弹出').props.onClick())
+const popoutReq = requests.filter((r) => r.method === 'POST' && String(r.url).includes('butler/local/popout')).at(-1)
+check('点「弹出」打出 POST butler/local/popout', popoutReq !== undefined,
+  JSON.stringify(requests.map((r) => r.method + ' ' + r.url)))
+check('弹出 body 带 ws（后端只认目录，不收 URL）', popoutReq?.body?.ws === 'C:\\ws-demo',
+  JSON.stringify(popoutReq?.body))
+check('后端回 alreadyOpen 时，面板弹一句 toast（不许静默）',
+  text(tree).includes('已经开着'), JSON.stringify(nodes().map(text).filter((t) => t.includes('开'))))
+check('alreadyOpen 的 toast 点出「可能被别的窗口挡住」（给下一步怎么办）',
+  text(tree).includes('挡住'), JSON.stringify(nodes().map(text).filter((t) => t.includes('挡'))))
+
+// 反例：第一次弹（alreadyOpen:false）说话就多余了——不该冒出一句「已经开着」。
+popoutStub = { ok: true, alreadyOpen: false, pid: 4322, width: 420, height: 680 }
+await act(() => buttonOf('弹出').props.onClick())
+check('alreadyOpen:false 的 toast 里没有「已经开着」（不报假警）',
+  !text(tree).includes('已经开着'), JSON.stringify(nodes().map(text).filter((t) => t.includes('开'))))
+
+// 反例：后端判失败（比如没找到 Edge）→ 报它给的原话，别吞成成功。
+popoutStub = { ok: false, error: '没找到 Edge（试过 msedge.exe）' }
+await act(() => buttonOf('弹出').props.onClick())
+check('弹出失败 → 把后端的 error 原文亮出来',
+  text(tree).includes('没找到 Edge'), JSON.stringify(nodes().map(text).filter((t) => t.includes('Edge'))))
+popoutStub = null
+ctxGet = () => undefined
+states.length = 0
+effectsRun.clear()
+await paint()
+
 check('非独立窗口：出现「收起」', buttonCount('收起') === 1, 'got=' + buttonCount('收起'))
 check('非独立窗口：退回 330px 浮窗', tree.props?.style?.width === 330, String(tree.props?.style?.width))
 check('非独立窗口：没有 maxWidth（330 就是它的宽）', tree.props?.style?.maxWidth === undefined, String(tree.props?.style?.maxWidth))
@@ -1864,9 +1991,13 @@ await paint()
 check('空主线 + 有 error：error 原文照旧上屏', text(tree).includes(REAL_ERROR), text(tree).slice(0, 160))
 check('空主线 + 有 error：不显示「还没写主线」', !text(tree).includes('还没写主线'), text(tree).slice(0, 160))
 check('空主线 + 有 error：用 theme.blocked 错误色', (() => {
-  const row = nodes().find((n) => n.type === 'div' && text(n) === REAL_ERROR)
-  return String(row?.props?.style?.color ?? '').toLowerCase() === String(ONYX_BLOCKED).toLowerCase()
-})(), String(nodes().find((n) => n.type === 'div' && text(n) === REAL_ERROR)?.props?.style?.color))
+  // 错误句现在是「主线条」那张卡里的唯一子节点，于是外层卡片自己的 text() 也等于
+  // 这一句，而卡片带 color: theme.text。取**最深**的那个（里层那句），别取到外框。
+  const hits = nodes().filter((n) => n.type === 'div' && text(n) === REAL_ERROR)
+  const row = hits.at(-1)
+  return hits.length > 0 && String(row?.props?.style?.color ?? '').toLowerCase() === String(ONYX_BLOCKED).toLowerCase()
+})(), JSON.stringify(nodes().filter((n) => n.type === 'div' && text(n) === REAL_ERROR)
+  .map((n) => String(n.props?.style?.color))))
 check('空主线 + 有 error：不出现「填主线」入口（板都没读到，别给个写不进去的按钮）',
   buttonCount('填主线') === 0, 'got=' + buttonCount('填主线'))
 
@@ -1877,6 +2008,44 @@ states.length = 0
 effectsRun.clear()
 await paint()
 check('有主线：主线原样显示', text(tree).includes('把缺口补上'), text(tree).slice(0, 160))
+// 缺陷 5：主线原来只是一段没边界的文字，跟下面卡片列表只隔一条 1px 线、同色同字号，
+// 视觉上连成一片。现在它是**一张板级信息卡**：淡底 + 圆角 + 内边距 + 跟卡片区之间的间距。
+const mainlineCard = () => nodes().find((n) => n.props?.key === 'mainlinecard')
+check('主线整块是一张卡（有 key=mainlinecard 的容器）', mainlineCard() !== undefined,
+  JSON.stringify(walk(tree).filter((n) => n.props?.key === 'mainlinecard').length))
+check('主线条有淡底（background 不是 transparent）', (() => {
+  const bg = String(mainlineCard()?.props?.style?.background ?? '')
+  return bg !== '' && bg !== 'transparent'
+})(), String(mainlineCard()?.props?.style?.background))
+check('主线条有圆角（borderRadius >= 6）',
+  Number(mainlineCard()?.props?.style?.borderRadius ?? 0) >= 6,
+  String(mainlineCard()?.props?.style?.borderRadius))
+check('主线条有内边距（padding 不是 0）', (() => {
+  const pad = mainlineCard()?.props?.style?.padding
+  return pad !== undefined && pad !== 0 && String(pad) !== '0'
+})(), String(mainlineCard()?.props?.style?.padding))
+check('主线条跟下面的卡片区留了间距（>= 8，且不超过 16——别再连成一片，也别开出一条沟）',
+  Number(mainlineCard()?.props?.style?.marginBottom ?? 0) >= 8
+  && Number(mainlineCard()?.props?.style?.marginBottom ?? 0) <= 16,
+  String(mainlineCard()?.props?.style?.marginBottom))
+check('主线条的标签走 FS_LABEL 那一档（加粗 + 次要色，不跟正文同号同色）', (() => {
+  // 卡片里的标题行：mainlinecard 的父容器里那个 text 等于「主线」的节点。
+  // 字号认 client.js 里的 FS_LABEL 常量本身，不写死数字——常量改了断言跟着走。
+  const fsLabel = Number((clientSource.match(/const FS_LABEL = (\d+)/) ?? [])[1])
+  const card = mainlineCard()
+  const holder = card ? parentOf(card) : undefined
+  const label = walk(holder).find((n) => text(n) === '主线')
+  const muted = (clientSource.match(/id: 'onyx'[\s\S]*?muted: '(#[0-9a-fA-F]{6})'/) ?? [])[1]
+  return fsLabel > 0
+    && Number(label?.props?.style?.fontSize) === fsLabel
+    && Number(label?.props?.style?.fontWeight ?? 0) >= 600
+    && String(label?.props?.style?.color ?? '').toLowerCase() === String(muted).toLowerCase()
+})(), JSON.stringify((() => {
+  const card = mainlineCard()
+  const holder = card ? parentOf(card) : undefined
+  const label = walk(holder).find((n) => text(n) === '主线')
+  return { fontSize: label?.props?.style?.fontSize, fontWeight: label?.props?.style?.fontWeight, color: label?.props?.style?.color }
+})()))
 check('有主线：不出现「还没写主线」', !text(tree).includes('还没写主线'))
 check('有主线：不出现「读不到 board.json」', !text(tree).includes('读不到 board.json'))
 check('有主线：没有「填主线」按钮', buttonCount('填主线') === 0, 'got=' + buttonCount('填主线'))
