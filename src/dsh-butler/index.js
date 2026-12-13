@@ -11,6 +11,15 @@ import { withFileLock } from './board-lock.js'
 import { isGeneratedId, nextId, usedNumbers } from './card-ids.js'
 import { resolveDataDir } from './data-dir.js'
 import { createSettleHealth, recordSettleFailure, recordSettleSuccess } from './settle-health.js'
+import { ARCHIVABLE_STATUSES, CARD_STATUS_LABEL, DERIVED_CARD_FIELDS, HARD_KEEP_CARD_FIELDS, PERMISSION_PRESETS, hasField, presetOrderKey } from './card-shape.js'
+import { isLoopback, localHostOk, requestToken } from './http-guards.js'
+import { workerFallbackBody, scopeBlockOf, skillsBlockOf, plainPrompt, tidyPlain } from './worker-text.js'
+import { reminderCardOf, reminderSessionOf, reminderUpdateError } from './reminders-view.js'
+import { assignIdsToFresh } from './card-ids-fresh.js'
+import { defaultConfig } from './config-shape.js'
+import { BOOTWORD_FILE, WORKER_RULES_FILE, WORKER_RULES_LOCAL_FILE, CLI_PLACEHOLDER, bundledCliPath, expandCliPlaceholder } from './bootword-consts.js'
+import { AUTO_APPROVE_ESCALATE, AUTO_APPROVE_TEST, AUTO_APPROVE_VETO } from './approve-patterns.js'
+import { staticFiles } from './static-files.js'
 
 // 三者本来就可以不同：cordis.patch.yml 里 insert.name 是包名（宿主拿去解析模块），
 // insert.id 是补丁里的标签，这里导出的 name 是插件运行期身份。同机 dsh-see-screen
@@ -24,14 +33,14 @@ export const name = 'dsh-butler'
 export const inject = ['webServer', 'connection']
 
 const ROUTE = '/butler/api'
-const HERE = dirname(fileURLToPath(import.meta.url))
+export const HERE = dirname(fileURLToPath(import.meta.url))
 // 压缩次数不需要秒级新鲜度，60 秒一次够用，避免每轮轮询重解日志。
 const COMPACTION_TTL_MS = 60_000
 
 // —— 执行结算（t32）——
 // 会话跑完要在会话日志里留一条 turn/end，卡据此从「在做」推到「待验收」。
 // 结算不是实时需求（等人来看的活），60 秒一轮足够，别去挤 state 的响应时间。
-const SETTLE_INTERVAL_MS = 60_000
+export const SETTLE_INTERVAL_MS = 60_000
 // 一轮最多结算多少张卡 / 多少块板：卡多的时候不能把整轮拉成几十秒。
 const SETTLE_MAX_CARDS = 20
 const SETTLE_MAX_BOARDS = 20
@@ -40,7 +49,7 @@ const SETTLE_MAX_BOARDS = 20
 const SETTLE_TAIL_BYTES = 512 * 1024
 // 日志多久没动就认作断了。实测 952 个真实轮次里，一轮之内的最长静默是 9 分 19 秒
 // （等一个慢工具回话），所以 30 分钟留了三倍余量，正常跑着的会话不会被误判成中断。
-const SETTLE_STALE_MS = 30 * 60 * 1000
+export const SETTLE_STALE_MS = 30 * 60 * 1000
 // —— 三档判活 ——
 // 刚派出去的会话不能被判死：派卡到会话落盘、起第一个 turn 之间有一段窗口，
 // 这段时间里日志文件可能还不存在、或者刚建好还是空的，任何「没活动」的判定都是假的。
@@ -76,12 +85,12 @@ const SETTLE_KIND_STATUS = {
 // 现在落到插件执行层：结算轮顺带确认管家会话名下有没有巡卡提醒，没有就建一条。
 //
 // 每半小时跟开机词对齐；设 0 = 整机关掉（调试或不想被打断时用）。
-const PATROL_INTERVAL_MS = 30 * 60 * 1000
+export const PATROL_INTERVAL_MS = 30 * 60 * 1000
 // 认领只认这个前缀：删的时候只删自己建的，用户自己建的提醒绝不连带删。
-const PATROL_TITLE_PREFIX = '巡卡 · '
+export const PATROL_TITLE_PREFIX = '巡卡 · '
 // 宿主的 every/after selector 有下限 60 秒，低于会被拒。这里先夹一道，
 // 免得把 patrolIntervalMs 配成 30 秒的人得到「建提醒失败」而不是「按 60 秒跑」。
-const PATROL_MIN_SELECTOR_SECONDS = 60
+export const PATROL_MIN_SELECTOR_SECONDS = 60
 
 /**
  * 宿主的 HTTP 端口。每次重启都变，只能从 $DSH_WEB_URL 读，不能写死。
@@ -280,7 +289,7 @@ const WATCH_SHELL_WRITE_RE = /(^|[\s;|&(])(set-content|out-file|add-content|new-
 const WATCH_PATH_KEY_RE = /^(path|paths|file|files|file_path|filepath|file_paths|notebook_path|dir|directory|folder|cwd|target|targets|destination|dest|source|sources|output|out)$/i
 
 /** $DSH_HOME，默认 ~/.dsh */
-function dshHome() {
+export function dshHome() {
   return process.env.DSH_HOME || join(homedir(), '.dsh')
 }
 
@@ -457,7 +466,7 @@ function decodeFrames(buf, maxFrames = 40) {
   return text
 }
 
-const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()
+export const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()
 
 // 标题轴（参考 09 篇 §4）。接力轴前缀放最前、主线名永远在尾段。
 // 字节预算（最保守档 ≤59，覆盖宿主的 min(80−前缀,64)）：
@@ -2063,55 +2072,7 @@ export function popOutWindow(body = {}, req = {}, deps = {}) {
 }
 
 export function apply(ctx, rawConfig = {}) {
-  const config = {
-    boardPath: '',
-    workspaceCwd: '',
-    sessionsRoot: join(dshHome(), 'sessions'),
-    // 归档的会话（workspace.json 的 global.archivedSessionIds）默认不显示。
-    // 设 false 恢复旧行为，排查用。
-    hideArchivedSessions: true,
-    // 「说人话」用的模型。别写死在调用处：不同 profile 的默认模型不一样，
-    // 会话级配置还能把 agent-default-model 覆盖成别的（实测见过 qodercn / dmodel）。
-    // 这两个值只是兜底，config 里给了就用 config 的。
-    plainProvider: 'buddy',
-    plainModel: 'deepseek-v4.1-flash',
-    // 翻译是点一下就等的交互，不能无限挂着。超时走 abort，流会以 aborted 收尾。
-    plainTimeoutMs: 20_000,
-    // 执行结算的间隔和「多久没动算断了」。都做成可配：
-    // 间隔给 0 = 关掉自动结算；staleMs 放宽，跑长任务的机器可以设大一点。
-    settleIntervalMs: SETTLE_INTERVAL_MS,
-    settleStaleMs: SETTLE_STALE_MS,
-    // 巡卡间隔：0 = 不建巡卡提醒。默认半小时，跟开机词第 9 条对齐。
-    patrolIntervalMs: PATROL_INTERVAL_MS,
-    // 自动批准「工人为了跑测试而提权」的审批请求。
-    // 默认关：这是替人做决定，必须用户显式打开。打开后也只批一条很窄的路径
-    // （reason 里同时出现 escalate sandbox 和 test），其余一律交回人类。
-    autoApproveTests: false,
-    // 派卡时若请求和卡上都没给 permission，用这个档。
-    //
-    // 为什么默认 danger-full-access（2026-11-10 定，实测换来的）：
-    // 以前两个都空就 null，等于沿用宿主默认的 workspace-write。但派出去的会话
-    // **必然**要碰两件事，而这两件在 workspace-write 下全被挡：
-    //   1. 写 board.json —— board-lock 是 tmp+rename，搬陈旧锁也靠 rename
-    //   2. 跑 test/all.mjs —— handoff 的 spawnSync 管道 stdio、appoint 改 src 下文件
-    // 结果每张卡都要人手动点两次 allowed-once（c54 实测连点两次）。
-    // 派卡本来就在本工区内干活，卡有 scope 圈范围，靠 scope 抽查兜底更实在。
-    //
-    // 要收紧：卡上写 permission 字段，或 CLI 传 --permission，都会盖掉这个默认值。
-    // 设成 '' 则退回老行为（不动权限）。
-    dispatchDefaultPermission: 'danger-full-access',
-    // 同时最多几张卡在跑。0 = 不限（回到老行为）。
-    //
-    // 为什么要有这个（2026-11-27 加）：之前 dispatch 里一个判断都没有，
-    // 派二十张就是二十个真实会话同时跑。卡一多，人抽查不过来，出了问题
-    // 也说不清是哪张引起的——这正是「派出去就不管」的土壤。
-    // 默认 3：一个人能在半小时内看完的并发量。
-    //
-    // 超限拒绝而不是排队：排队意味着「点了派卡但没派」，人以为派出去了。
-    // 拒绝并说清现在几张在跑，人才知道要等还是先 abort 一张。
-    maxConcurrentDoing: 3,
-    ...rawConfig,
-  }
+  const config = defaultConfig(rawConfig)
 
   // —— 路径推导（c6：分享出去的第一个硬障碍）——
   //
@@ -2302,12 +2263,6 @@ export function apply(ctx, rawConfig = {}) {
     return null
   }
 
-  // 排法照宿主的：先 order，再 id。order 缺省或非数字的排最后——
-  // 面板下拉的顺序只影响好看，真正要紧的是「有哪几个」，所以不为此报错。
-  const presetOrderKey = (item) => {
-    const order = Number(item?.order)
-    return Number.isFinite(order) ? order : Number.POSITIVE_INFINITY
-  }
 
   /**
    * 列出可用预设。**不抛**：服务不可用/读清单抛错都返回 { ok:false, error, presets:[] }，
@@ -2430,15 +2385,7 @@ export function apply(ctx, rawConfig = {}) {
   const logTitlesPath = (boardPath) => join(dataDirOf(boardPath), 'session-titles.json')
   const logCompactionPath = (boardPath) => join(dataDirOf(boardPath), 'session-compaction.json')
 
-  // 只允许本机：remoteAddress 可能是裸 v4、裸 v6 或 v4-mapped v6。
-  const isLoopback = (req) => {
-    const remote = req.socket?.remoteAddress ?? ''
-    return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
-  }
 
-  // Host 头也必须是本机写法。浏览器发来的请求 remoteAddress 恒为 127.0.0.1，
-  // 光看 socket 挡不住 DNS rebinding（evil.com → 127.0.0.1），见 isLocalHostHeader。
-  const localHostOk = (req) => isLocalHostHeader(req.headers?.host)
 
   // .butler-token 属于「插件的运行数据」，按数据目录（dataDirOf）算。
   // 但**老工作区的 token 还在 board.json 旁边**（c49 之前生成的，没人会去重新生成），
@@ -2466,9 +2413,6 @@ export function apply(ctx, rawConfig = {}) {
     return ''
   }
 
-  // 顺手把可用的 token 交给独立小窗，让它自己带 x-butler-token 头。
-  // 网页跨源拿不到这个值，本机进程本来就能直接读板目录那个文件，所以不降低防护。
-  const requestToken = (req) => String(req.headers['x-butler-token'] ?? '').trim()
 
   const tokenMatches = async (req) => {
     const got = requestToken(req)
@@ -2772,30 +2716,6 @@ export function apply(ctx, rawConfig = {}) {
     return result
   }
 
-  // 卡上由系统写入、面板编辑条从来不碰的生命周期字段。前端发回来的卡缺这些字段，
-  // 只可能是它手里的快照本来就没有（前端 bug / 老版本前端 / 手搓的请求），
-  // 不是「要清掉」，所以缺了就沿用旧值。
-  // 唯一硬还原的是 sessionId：抹掉它等于把派出去的活悄悄降级成台账卡，
-  // 那正是验收闸要防的那件事，显式给空也不接受。
-  const HARD_KEEP_CARD_FIELDS = ['sessionId']
-
-  /**
-   * 能归档的状态白名单：只有 done。
-   *
-   * 归档的语义是「这活干完了，记录留着，但别占着主看板」。所以只放行终态。
-   * 参考设计 kira905/dsh-task-board-local 放的是 done/failed，我们板子上没有 failed，
-   * 最接近的是 blocked——**故意不放行**：blocked 不是终态，它是「卡住了，要人来看」的报警，
-   * 归档它等于把报警关掉，而看板上最该被看见的就是那几张。真要清掉一张没救的卡，
-   * 那是删除的活（走 replaceCards 整表替换），不是归档。
-   * review 同理：还没结账的活不能自己藏起来。
-   */
-  const ARCHIVABLE_STATUSES = ['done']
-  // 报错文案用的中文状态名。前端有 STATUS_LABEL，后端只在这句错误里用得上，不必共享。
-  const CARD_STATUS_LABEL = { done: '已收', doing: '在做', todo: '未开', blocked: '卡住', review: '待验收' }
-  // state() 现算出来的派生字段，从来不进 board.json。万一历史板被写脏过带上了，
-  // 也不能靠「缺失即保留」把它一直续命下去。
-  const DERIVED_CARD_FIELDS = ['session']
-  const hasField = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key)
 
   /**
    * 逐张卡合并 patch.cards：字段保护 + 验收闸（后端这道是底线，前端藏按钮只是体验）。
@@ -2912,75 +2832,6 @@ export function apply(ctx, rawConfig = {}) {
     return { cards, rejected }
   }
 
-  /**
-   * 给新加的卡发号，并把重号掐掉。
-   *
-   * 为什么放在后端而不是只在面板里发号：面板只是入口之一（CLI、脚本、
-   * 第三方调用都能直接 POST /butler/api/board 加卡）。前端发号改一次
-   * 只能管住面板那一条路，本板就是这么乱的——面板只认 `^c(\d+)$`，
-   * 一批手工建的 `t*` 卡它看不见，从 c1 重新数，于是和 CLI 发的号撞。
-   *
-   * 规则见 card-ids.js：认号不认前缀、只增不复用。
-   * 这里只处理「没有 id」和「id 撞了」两种；人工起的描述型 id
-   * （`s1-bridge`、`example-1`）不参与数字号分配，原样留着。
-   *
-   * 不拒绝请求：加卡是用户当场点了按钮的，宁可给它换个号也不能丢。
-   * 换号时会顺手把 `idWas` 记到卡上——人能看到「你写的 c5 被改成 c68 了」。
-   *
-   * 返回值带 `renumbered`（不是 `rejected`）：换号不是错误，只是提醒，
-   * 不该让整个请求回 409。
-   */
-  const assignIdsToFresh = (oldCards, mergedCards) => {
-    const oldIds = new Set(
-      (oldCards ?? []).map((c) => (c && typeof c === 'object' ? String(c.id ?? '') : '')).filter(Boolean),
-    )
-    // 号（不是 id）的占用表，贯穿整个合并结果。判定用「号」而不是「id」，
-    // 就是这套要治的病根：老逻辑只比 id 字符串，于是 c5 和 t5 各发各的，
-    // 谁都不认为自己撞了——可人看到的就是两个 5 号。
-    const takenNumbers = usedNumbers(oldCards ?? [])
-    const out = []
-    const renumbered = []
-    const assign = () => {
-      const assigned = nextId([...takenNumbers].map((n) => ({ id: 'c' + n })), 'c')
-      takenNumbers.add(Number(assigned.slice(1)))
-      return assigned
-    }
-    for (const card of mergedCards) {
-      if (!card || typeof card !== 'object') {
-        out.push(card)
-        continue
-      }
-      const id = String(card.id ?? '').trim()
-      // 旧卡（含刚被合并过的）照旧，不动它的号——哪怕板上本来就有重号。
-      // 历史重号该由人决定留哪个，不该被一次普通写板悄悄改掉。
-      if (id && oldIds.has(id)) {
-        const n = Number((id.match(/^[A-Za-z]*(\d+)$/) ?? [])[1])
-        if (Number.isFinite(n)) takenNumbers.add(n)
-        out.push(card)
-        continue
-      }
-      if (!id) {
-        out.push({ ...card, id: assign() })
-        continue
-      }
-      // 新卡带号：人工起的描述型 id（s1-bridge / example-1）原样留着，
-      // 它不占数字号；生成型的号要看号撞没撞，撞了就换。
-      if (!isGeneratedId(id)) {
-        out.push(card)
-        continue
-      }
-      const n = Number((id.match(/^[A-Za-z]*(\d+)$/) ?? [])[1])
-      if (!Number.isFinite(n) || takenNumbers.has(n)) {
-        const assigned = assign()
-        renumbered.push({ from: id, to: assigned })
-        out.push({ ...card, id: assigned, idWas: id })
-        continue
-      }
-      takenNumbers.add(n)
-      out.push(card)
-    }
-    return { cards: out, renumbered }
-  }
 
   /**
    * 面板写板（加卡/改主线/存提议）。这是写侧，所以无板时**可以**落盘：
@@ -3054,11 +2905,6 @@ export function apply(ctx, rawConfig = {}) {
     return renameSession(sessionId, label)
   }
 
-  /**
-   * 合法权限档，只有这三个（宿主侧只认这些 preset 名）。
-   * 卡上写别的值就是错，不静默忽略——静默忽略会让卡作者以为权限设上了。
-   */
-  const PERMISSION_PRESETS = ['read-only', 'workspace-write', 'danger-full-access']
 
   /**
    * 给某个会话设权限档（c44）。
@@ -4451,32 +4297,6 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  /**
-   * 把宿主的一条提醒 record 摊成面板/CLI 能用的形状（c104）。
-   *
-   * 为什么要单独摊一层，而不是把 record 原样吐出去：宿主的 record 是它的内部结构
-   * （驼峰 everySeconds、branded 的 id、还有 prompt 全文），面板只需要「哪条 / 多久一次 /
-   * 下次什么时候 / 对应哪张卡」。原样吐出去，面板就得懂宿主的字段名，
-   * 宿主改一个字段面板全瞎。
-   *
-   * 对应哪张卡是**按标题认的**，不是按 id 存的：提醒是结算轮按标题前缀建的
-   * （`巡卡 · c1、c2`），标题里点的是卡 id。所以这里把前缀后面那段按 `、` 拆开，
-   * 逐个去 board.cards 里找 id 或 title 对得上的。认不出就给 null——
-   * 卡可能已经被删了，那不是错，只是连不过去。
-   */
-  const reminderCardOf = (title, cards) => {
-    const raw = String(title ?? '')
-    if (!raw.startsWith(PATROL_TITLE_PREFIX)) return { cardId: null, patrol: false }
-    const list = Array.isArray(cards) ? cards : []
-    const tokens = raw.slice(PATROL_TITLE_PREFIX.length).split('、').map((item) => item.trim()).filter(Boolean)
-    for (const token of tokens) {
-      const hit = list.find((card) => card
-        && typeof card === 'object'
-        && (String(card.id ?? '') === token || String(card.title ?? '') === token))
-      if (hit) return { cardId: String(hit.id ?? ''), patrol: true, cardTitle: String(hit.title ?? '') }
-    }
-    return { cardId: null, patrol: true }
-  }
 
   const reminderView = (record, cards) => {
     const title = String(record?.title ?? '')
@@ -4496,17 +4316,6 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  // 管家会话名下的提醒从哪来：只认 board.butler.sessionId，**不碰 catalog()**——
-  // 那个是全机器所有会话的任务清单（c104 卡里明确不做全宿主任务管理）。
-  const reminderSessionOf = async (boardPath) => {
-    const loaded = await readBoardOrBlank(boardPath)
-    const cards = Array.isArray(loaded.board?.cards) ? loaded.board.cards : []
-    return {
-      sessionId: String(loaded.board?.butler?.sessionId ?? ''),
-      cards,
-      missing: loaded.missing === true,
-    }
-  }
 
   /**
    * 只读：管家会话名下的提醒清单（c104）。
@@ -4546,18 +4355,6 @@ export function apply(ctx, rawConfig = {}) {
     return { ok: true, available: true, reminders, sessionId: info.sessionId }
   }
 
-  // update 的失败码 → 人话。宿主给的是机器码，面板/CLI 直接吐码等于让用户猜。
-  const reminderUpdateError = (code) => {
-    switch (String(code ?? '')) {
-      case 'schedule_not_found': return '这条提醒已经不在了（宿主会在会话停止时把它删掉）'
-      case 'schedule_ended': return '这条提醒已经结束了，改不了'
-      case 'schedule_conflict': return '这条提醒刚被别人改过，刷新页面看一眼再改'
-      case 'frequency_too_high': return '间隔太短，宿主要求至少 ' + PATROL_MIN_SELECTOR_SECONDS + ' 秒'
-      case 'invalid_rule': return '宿主不认这条规则（可能这条记录本身坏了）'
-      case 'subagent_session': return '这个会话是子会话，宿主不接提醒'
-      default: return '宿主没改成功' + (code ? '：' + code : '')
-    }
-  }
 
   /**
    * 改 / 删一条提醒（c104）。
@@ -4911,53 +4708,8 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  /**
-   * 开机词文件名。t43 之前只认「板目录里那一份」，结果 11 个工作区里 10 个点了
-   * 「复制开机词」都没反应——因为开机词只写在了项目根那一个工作区。
-   *
-   * 现在的判断：开机词是**插件自带的资产**，不是某个工作区的资产。就像 index.js
-   * 不会每个工作区放一份，开机词也不该逼用户在每个工作区各放一份。
-   * 所以三层查找（见 bootwordCandidates / readBootword）：
-   *   1. 当前工作区的 管家开机词.md —— 支持单个项目自己定制
-   *   2. 插件目录（HERE）的 管家开机词.md —— 插件自带，所有工作区共用
-   *   3. 都没有 → ok:false + 一句中文原因（不 500）
-   */
-  const BOOTWORD_FILE = '管家开机词.md'
 
-  /**
-   * 工人守则文件名（2026-11-04 新增）。
-   *
-   * 为什么单独拆一份：卡里写「做什么、已知什么、走哪条路、怎么验收」，
-   * 守则写「不许越界、怎么算完、汇报规矩、写代码的硬规矩」。
-   * 这两类东西的更新频率和读者都不一样：
-   *   - 卡是一次性的，一张卡只派一次
-   *   - 守则是每张卡都要的，而且改一次全体受益
-   *
-   * 之前把守则那段逐字抄进每张卡的 prompt，结果五张卡各抄一遍 635 字，
-   * 卡越写越长，工人读到的「约束」比「任务」还多，反而更容易跑偏。
-   * 现在 dispatch 时统一拼一次，卡只写任务本身。
-   *
-   * 查找顺序跟开机词一样（工作区那份优先，插件自带兜底），
-   * 但**读不到不算错**：守则是加强项，没有它卡照样能派，只是少一层边界提醒。
-   */
-  const WORKER_RULES_FILE = '工人守则.md'
-  /** 本仓库层守则（c97）：只对某个工作区成立的规则，不随插件发出去。 */
-  const WORKER_RULES_LOCAL_FILE = '工人守则.local.md'
 
-  /**
-   * 把守则/开机词里的 `{{CLI}}` 换成 CLI 的真实绝对路径（c67）。
-   *
-   * 为什么是占位符而不是直接写路径：这两份文件是**给人看的、可以自己改的**，
-   * 而插件装在哪个目录因人因机而异（源码开发是 src/dsh-butler/，装进 profile 是
-   * node_modules/dsh-butler/）。把本机绝对路径写进插件自带的那份，换个用户就是错的。
-   * 所以文件里只写 `{{CLI}}`，谁读进来谁替换——工作区里用户自己那份也一样能用。
-   *
-   * 不替换的后果是用户照抄一条 `node scripts/butler.mjs move ...`，
-   * 而新工作区根本没有 scripts/ 这个目录（那正是 c67 要消掉的坑）。
-   */
-  const CLI_PLACEHOLDER = '{{CLI}}'
-  const bundledCliPath = () => join(HERE, 'butler-cli.mjs')
-  const expandCliPlaceholder = (text) => (typeof text === 'string' ? text.split(CLI_PLACEHOLDER).join(bundledCliPath()) : text)
 
   /** 某个板的工人守则绝对路径。 */
   const workerRulesPath = (boardPath) => join(boardDir(boardPath), WORKER_RULES_FILE)
@@ -4978,92 +4730,8 @@ export function apply(ctx, rawConfig = {}) {
     [workerRulesLocalPath(boardPath), join(HERE, WORKER_RULES_LOCAL_FILE)],
   ], { expand: expandCliPlaceholder })
 
-  /**
-   * 卡的范围声明 → 拼进派活正文的一段话（2026-11-04）。
-   *
-   * 为什么要这个：工人会话跑偏的典型形态不是「不干活」，是**顺着线索往外摸**——
-   * 本来改一个函数，读到一个可疑的报错，去查那个报错，又发现隔壁模块有问题……
-   * 实测过两次：一次 30 步还在读代码，一次在翻 config.json 的无关配置。
-   * 事后检查（读完会话日志再判越界）成本高、而且得有人去看，所以改成**事前把范围说清**。
-   *
-   * 卡的 `scope` 字段是一个字符串数组，每项是一条路径（相对工作区或绝对）。
-   * 没写 scope 的卡不拼这段——不能凭空给所有老卡编一个范围出来。
-   *
-   * 注意措辞：写「允许碰这些」比写「不许碰别的」管用。工人拿到黑名单会想
-   * 「那这个算不算」，拿到白名单就知道边界在哪。
-   */
-  const scopeBlockOf = (card) => {
-    const listOf = (raw) => {
-      if (!Array.isArray(raw)) return []
-      return raw.map((item) => String(item ?? '').trim()).filter(Boolean)
-    }
-    const writeList = listOf(card?.scope)
-    // 只读参考（readScope）：跟 scope 同构的一份路径清单，但语义相反——
-    // 这些路径**可以读、一个字节都不许改**。为什么要单列：以前只有一份
-    // 「只允许改动」清单，卡上想点名「这几个文件是参考，读它们别动它们」
-    // 时无处可写，只能在正文里用嘴说，工人拿到的是散文不是边界。
-    const readList = listOf(card?.readScope)
-    // 两份都空就一个字都不拼：不能凭空给老卡长出范围和标题。
-    if (!writeList.length && !readList.length) return ''
-    const bullet = (item) => '- `' + item + '`'
-    const sections = []
-    if (writeList.length) {
-      sections.push(
-        '这张卡**只允许改动**下面这些路径：\n\n' + writeList.map(bullet).join('\n'),
-      )
-    }
-    // 只有 readScope 时这一段单独出现（上面那段不出现），标题照旧是 `## 范围`。
-    if (readList.length) {
-      sections.push(
-        '下面这些是**只读参考**，可以读，但一个字节都不许改：\n\n' + readList.map(bullet).join('\n'),
-      )
-    }
-    const lines = ['## 范围', '', sections.join('\n\n')]
-    // 收尾这两行是写白名单的补充说明（「白名单之外的可以读、读到就够了」），
-    // 只有在写了可改路径时才说得通：只有只读段时「回到上面这些路径继续」
-    // 指的就是不许改的那批，拼上去会自相矛盾。
-    if (writeList.length) {
-      lines.push(
-        '',
-        '别的文件可以读（不看代码没法干活），但**读到就够了**——需要改的话先停下，',
-        '在交接里写一句「这里也有问题」，然后回到上面这些路径继续。',
-      )
-    }
-    return lines.join('\n')
-  }
 
-  /**
-   * 卡上没写 prompt 时，工人拿到的兜底正文。
-   *
-   * 抽成函数而不是在两处各写一遍：dispatch 和 preview 必须发**同一个字符串**。
-   * 分开抄两份的话，改了一处忘了另一处，面板预览的就不是工人真收到的那段话，
-   * 「派之前先看一眼」这件事就白做了。test/dispatch-preview.mjs 里有一条断言
-   * 专门比这两处（三段拼起来要正好等于 text）。
-   */
-  const workerFallbackBody = (card) =>
-    `任务卡 ${card.id}：${card.title}\n\n目标是把这个活干完，干完写交接：干完什么、还剩什么、下一步是什么。`
 
-  /**
-   * 卡上点名的 skill → 工人正文里的「这张卡点名的 skill」一段。
-   *
-   * 为什么要单独一段而不是在守则里提一句：工人会话里**有** skill 清单也**有**
-   * `skill` 工具，但没人点名它不会主动去读（c107 的会话里 skill 调用是 0 次）。
-   * 卡上写了 `skills`，就把名字列在这里、叫它动手前先读；没写的一个字都不拼，
-   * 老卡行为不变。
-   */
-  const skillsBlockOf = (card) => {
-    const names = Array.isArray(card?.skills)
-      ? card.skills.map((item) => String(item ?? '').trim()).filter(Boolean)
-      : []
-    if (!names.length) return ''
-    return [
-      '## 这张卡点名的 skill',
-      '',
-      '动手前先用 `skill` 工具读一遍，**它不会自己加载**：',
-      '',
-      ...names.map((name) => '- `' + name + '`'),
-    ].join('\n')
-  }
 
   /**
    * 拼出「工人会话真正收到的那段话」：卡正文 + 范围 + 点名的 skill + 工人守则，
@@ -5440,52 +5108,7 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  /**
-   * 「说人话」的提示词。卡的标题是写给干活的人看的（「修 dispatch 不传 workspaceId
-   * 导致会话不进索引」），普通人只想知道「这活干成了有什么好处」。
-   * 明确要求：术语换成日常说法、只给一句、不解释、看不出就直说看不出——
-   * 宁可回答「看不出这活在干什么」，也不要模型自己编一句像样的废话。
-   */
-  const plainPrompt = (card) => {
-    const lines = [
-      '你负责把技术任务标题翻成大白话，给完全不懂技术的人看。',
-      '',
-      '要求：',
-      '1. 只输出一句话，中文，20 字以内，说清「这件事做成了有什么用 / 解决了什么麻烦」。',
-      '2. 不要出现技术术语。英文单词、字段名、函数名、模块名（例如 dispatch、workspaceId、索引、路由、接口、组件、缓存）一律换成日常说法。',
-      '3. 只说结果和好处，不说怎么做的。',
-      '4. 只输出那句话本身：不要引号、不要编号、不要「这句话是」之类的开头，不要任何解释。',
-      '5. 实在看不出这活在干什么，就只输出：看不出这活在干什么。',
-      '',
-      '任务卡标题：' + String(card?.title ?? '').trim(),
-    ]
-    const note = clean(card?.note).slice(0, 200)
-    if (note) lines.push('备注：' + note)
-    const brief = clean(card?.prompt).slice(0, 300)
-    if (brief) lines.push('派活时用的说明：' + brief)
-    return lines.join('\n')
-  }
 
-  /** 模型有时会把答案裹在引号里再补一句解释，收一下，只留一句话。 */
-  const tidyPlain = (text) => {
-    let out = clean(text)
-    // 先取出成对括号里的内容：模型爱写「答案是「xxx」」这种。
-    const pairs = [['「', '」'], ['『', '』'], ['“', '”'], ['《', '》'], ['"', '"'], ["'", "'"], ['`', '`']]
-    for (const [open, close] of pairs) {
-      if (!out.startsWith(open)) continue
-      const end = out.indexOf(close, open.length)
-      if (end > open.length) {
-        out = out.slice(open.length, end)
-        break
-      }
-    }
-    // 多行/多句只认第一句（模型偶尔会追加解释）。
-    const cut = out.search(/[。！？!?]/)
-    if (cut >= 0) out = out.slice(0, cut)
-    // 剩下的零散包裹符号去掉。
-    out = out.replace(/^[「『"'`“”‘’《]+/, '').replace(/[」』"'`“”‘’》]+$/, '').trim()
-    return out.length > 60 ? out.slice(0, 60) + '…' : out
-  }
 
   /**
    * 调一次模型，把卡翻成大白话。返回 { ok, plain } 或 { ok:false, error }。
@@ -5813,17 +5436,6 @@ export function apply(ctx, rawConfig = {}) {
     }),
   )
 
-  // 独立小窗：给宿主外面的浏览器窗口用，所以不做 fence（只读，只有本机能开）。
-  //
-  // 它跟 DSH 窗口里那个内嵌小窗跑的是同一份 client.js（2026-11-28 收敛，t17）：
-  // panel.html 只是一个启动壳，把 vendor 的 React + client.js 拉起来。
-  // 页面上写操作要过 /butler/api/* 的 fence，靠的是这里内联注入的 token——
-  // 没有它，整个窗口只能读（panel-data 免 fence）不能写，就是 t11 那个 403。
-  const staticFiles = [
-    { path: '/butler/client.js', file: 'client.js', type: 'text/javascript; charset=utf-8' },
-    { path: '/butler/vendor/react.js', file: join('vendor', 'react.production.min.js'), type: 'text/javascript; charset=utf-8' },
-    { path: '/butler/vendor/react-dom.js', file: join('vendor', 'react-dom.production.min.js'), type: 'text/javascript; charset=utf-8' },
-  ]
 
   for (const item of staticFiles) {
     ctx.effect(() =>
@@ -6062,26 +5674,6 @@ export function apply(ctx, rawConfig = {}) {
     }),
   )
 
-  // —— 审批自动应答器 ——
-  //
-  // 宿主把审批当 waterfall 发：`ctx.waterfall(scopeTarget(agent, agent), 'approval/request', req, next)`。
-  // 监听器返回结果就替这个 agent 作答，返回 undefined（或调 next()）就交给下一个。
-  // 合法返回值只有四个：allowed-once / rejected / cancelled / unavailable，**只有 allowed-once 是放行**。
-  // 策略是 'never' 时服务直接 rejected，不会走到这里；所以这里的判定只在 'ask' 下起作用。
-  //
-  // 只批一条窄路径：reason 里同时有「escalate sandbox」和**明确的测试命令路径**——
-  // 即工人为了跑 `node test/*.mjs` 申请提权。其余一律返回 undefined 交给人。
-  // **判断错最坏会把别人正在干的事拦掉**，所以条件按「与」而不是「或」，且写审计后可回溯。
-  //
-  // 为什么不再用 /test/i：太宽。实测 'escalate sandbox to delete latest backup' 里
-  // latest 含 "test" 也会放行，一条删除申请被自动批了。改成认命令路径，只认
-  // `node test/xxx.mjs`（`node\s+test\/[\w-]+\.mjs` 已含 all.mjs，显式再列一条便于阅读）。
-  const AUTO_APPROVE_ESCALATE = /escalate\s+sandbox/i
-  const AUTO_APPROVE_TEST = /node\s+test\/all\.mjs|node\s+test\/[\w-]+\.mjs/
-  // 反向否决，优先级高于放行：这些 reason 说明**沙箱环境本身坏了**（工作区 ACL/授权
-  // 没建起来），不是被策略挡住。批了也没用——下一次照样起不来，只会把环境问题
-  // 伪装成「已解决」，所以一律交给人。
-  const AUTO_APPROVE_VETO = /sandbox setup|grantWrite|SetNamedSecurityInfoW/i
   const autoApproveListener = (req) => {
     // 开关关着就一句话不说，让下一个人（人类应答者）接。
     if (!config.autoApproveTests) return undefined

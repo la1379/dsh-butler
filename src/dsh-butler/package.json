@@ -35,7 +35,16 @@
     "vendor/",
     "管家开机词.md",
     "工人守则.md",
-    "butler-cli.mjs"
+    "butler-cli.mjs",
+    "card-shape.js",
+    "http-guards.js",
+    "worker-text.js",
+    "reminders-view.js",
+    "card-ids-fresh.js",
+    "config-shape.js",
+    "bootword-consts.js",
+    "approve-patterns.js",
+    "static-files.js"
   ],
   "repository": {
     "type": "git",
