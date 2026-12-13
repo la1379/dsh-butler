@@ -15,4 +15,6 @@ export const localHostOk = (req) => isLocalHostHeader(req.headers?.host)
 
 // 顺手把可用的 token 交给独立小窗，让它自己带 x-butler-token 头。
 // 网页跨源拿不到这个值，本机进程本来就能直接读板目录那个文件，所以不降低防护。
-export const requestToken = (req) => String(req.headers['x-butler-token'] ?? '').trim()
+// 上面两条都用 `?.` 兜住残缺的 req，这条也一样：没有 headers 时给空串。
+// 在闸门里抛异常会变成 500，看着像「服务端坏了」，实际只是没带 token。
+export const requestToken = (req) => String(req.headers?.['x-butler-token'] ?? '').trim()

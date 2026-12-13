@@ -123,6 +123,26 @@ if (!route) {
   // 来源不是本机：token 对也不放行（localGate 的第二道闸）。
   out = await call({ headers: auth, remote: '10.0.0.7', body: { cardId: 'r1', verdict: 'approve' } })
   check('来源不是本机被挡 403', out.code === 403, 'code=' + out.code)
+  check('来源不是本机时板没被写', cardOf('r1')?.status === 'review', cardOf('r1')?.status)
+
+  // IPv6 本机地址也是本机：双栈监听时 node 给的 remoteAddress 可能是 '::1'。
+  // 少了这段，把 isLoopback 里 `|| remote === '::1'` 删掉整套仍然是绿的
+  // ——闸门静默变严一点都不报错，症状只是「某些机器上 CLI 全 403」。
+  out = await call({ headers: auth, remote: '::1', body: { cardId: 'r1', verdict: 'approve' } })
+  check('来源是 IPv6 回环 ::1 时放行', out.code !== 403, 'code=' + out.code)
+  check('::1 放行后真把卡批了（不是只过闸不干活）', cardOf('r1')?.status === 'done', cardOf('r1')?.status)
+
+  // v4-mapped 写法同理：同一台机器在双栈上的另一种 remoteAddress 形态。
+  writeFileSync(boardPath, JSON.stringify(makeBoard(), null, 2) + '\n', 'utf8')
+  out = await call({ headers: auth, remote: '::ffff:127.0.0.1', body: { cardId: 'r1', verdict: 'approve' } })
+  check('来源是 v4-mapped ::ffff:127.0.0.1 时放行', out.code !== 403, 'code=' + out.code)
+  check('v4-mapped 放行后真把卡批了', cardOf('r1')?.status === 'done', cardOf('r1')?.status)
+
+  // 反向：IPv6 里非回环的地址仍然挡（别为了放行 ::1 把整段 v6 都放开）。
+  writeFileSync(boardPath, JSON.stringify(makeBoard(), null, 2) + '\n', 'utf8')
+  out = await call({ headers: auth, remote: 'fe80::1', body: { cardId: 'r1', verdict: 'approve' } })
+  check('来源是 IPv6 非回环 fe80::1 被挡 403', out.code === 403, 'code=' + out.code)
+  check('IPv6 非回环时板没被写', cardOf('r1')?.status === 'review', cardOf('r1')?.status)
 
   // 卡不在待验收：闸放行了，但 reviewCard 自己拒绝（400）。
   out = await call({ headers: auth, body: { cardId: 'r2', verdict: 'approve' } })
