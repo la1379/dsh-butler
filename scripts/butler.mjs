@@ -512,13 +512,65 @@ export async function loadBoard(boardPath = BOARD_PATH) {
  * writeHandoff 这类「改的是别人的东西、跟板无关」的场景留的，
  * 改卡的命令一律走 mutateBoard。
  */
+// —— 原子写的 rename 重试（同宿主那一套，见 src/dsh-butler/index.js 的 writeJsonAtomic）——
+// 锁管得住两个**写者**排队，管不住**读者**：杀软扫描 / 同步盘 / 索引服务在那一瞬间开着
+// board.json，Windows 上 rename 直接返回 EPERM。宿主那边早就重试了（c102），CLI 这两处
+// 一次都没有——CI 上 6 个进程并发 add 就撞上了：一条命令整条失败，那张卡静默丢掉。
+//
+// 只重试这三种：都是「别人占着句柄，过一会儿就好」。写死成白名单，不做「其余都重试」，
+// 那会把磁盘满、跨卷这种真问题多掩盖五遍然后照样失败。
+// 延迟跟宿主取同一个序列，两边行为对得上，排查时不用记两套。
+const CLI_RENAME_RETRYABLE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const CLI_RENAME_RETRY_DELAYS = Object.freeze([20, 40, 80, 160, 320])
+
+const sleepMs = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms))
+
+// 抽成模块级引用，只为让测试塞一个「前 N 次必抛 EPERM」的假实现。
+// 生产路径上它就是 node:fs/promises 的 rename。
+let renameImpl = rename
+
+/** 测试专用：传 null 恢复真的 rename。生产代码不该调。 */
+export function setRenameImplForCliTest(impl) {
+  renameImpl = impl ?? rename
+}
+
+/** 最近一次 CLI 原子写的重试情况：{attempts, retries, code}；成功时 code 是 null。 */
+let lastCliRenameState = null
+
+export function lastCliRename() {
+  return lastCliRenameState
+}
+
+async function renameWithRetry(from, to) {
+  const record = { attempts: 0, retries: 0, code: null }
+  for (let attempts = 1; ; attempts += 1) {
+    try {
+      await renameImpl(from, to)
+      record.attempts = attempts
+      record.retries = attempts - 1
+      record.code = null
+      lastCliRenameState = record
+      return record
+    } catch (error) {
+      const code = error?.code ?? ''
+      record.attempts = attempts
+      record.retries = attempts - 1
+      record.code = code
+      lastCliRenameState = record
+      // 不可恢复的码 / 延迟用完 —— 抛给调用方，且**不删 tmp**：留给人看现场。
+      if (!CLI_RENAME_RETRYABLE_CODES.has(code) || record.retries >= CLI_RENAME_RETRY_DELAYS.length) throw error
+      await sleepMs(CLI_RENAME_RETRY_DELAYS[record.retries])
+    }
+  }
+}
+
 export async function saveBoard(board, boardPath = BOARD_PATH) {
   if (!boardPath) throw new Error('saveBoard 缺 boardPath')
   return withFileLock(boardPath, {}, async () => {
     board.updated = new Date().toISOString()
     const tmp = boardPath + '.tmp-' + process.pid
     await writeFile(tmp, JSON.stringify(board, null, 2) + '\n', 'utf8')
-    await rename(tmp, boardPath)
+    await renameWithRetry(tmp, boardPath)
     return board
   })
 }
@@ -544,7 +596,7 @@ export async function mutateBoard(boardPath, fn, options = {}) {
     next.updated = new Date().toISOString()
     const tmp = boardPath + '.tmp-' + process.pid
     await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')
-    await rename(tmp, boardPath)
+    await renameWithRetry(tmp, boardPath)
     return 'result' in box ? box.result : next
   })
 }
