@@ -517,6 +517,7 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
   const prevLocation = globalThis.location
   const prevFetch = globalThis.fetch
   const prevConfirm = globalThis.confirm
+  const prevPrompt = globalThis.prompt
   const storageMap = new Map()
   globalThis.document = {
     baseURI: 'http://dsh.internal/',
@@ -534,6 +535,9 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
   }
   globalThis.location = { origin: 'http://127.0.0.1:60578' }
   globalThis.window = globalThis
+  // 照真宿主：Electron 里 prompt() 直接抛，不是返回 null。
+  // 谁再把它请回来，运行时立刻炸——不只靠文本断言。
+  globalThis.prompt = () => { throw new Error('prompt() is not supported.') }
 
   const frontRequests = []
   globalThis.fetch = async (url, init) => {
@@ -544,7 +548,12 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
     })
     return { json: async () => ({ ok: true, board: fakeBoard, sessions: [] }) }
   }
-  globalThis.confirm = () => true
+  // confirmThrows：让桩照「被换成抛异常的宿主」那样炸，专门跑 client.js 里叫停那处 catch。
+  let confirmThrows = false
+  globalThis.confirm = () => {
+    if (confirmThrows) throw new Error('confirm() is not supported.')
+    return true
+  }
 
   let capturedMod = null
   let panelEl = null
@@ -696,6 +705,30 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
     JSON.stringify(frontRequests.map((req) => req.url)))
   check('前端：叫停 body 带 cardId=c1', abortPost?.body?.cardId === 'c1', String(abortPost?.body?.cardId))
 
+  // confirm 抛异常（宿主哪天把它也换成抛错的桩）：catch 那条路得走通——
+  // onClick 正常返回、一个 POST 都不发、明说「没叫停成」。
+  confirmThrows = true
+  frontRequests.length = 0
+  // onClick 是 async：它内部炸了不会同步抛，而是返回一个被拒的 promise。同步抛和被拒两头都接住。
+  let abortThrown = null
+  try {
+    const clicked = buttonOf('叫停').props.onClick()
+    if (clicked && typeof clicked.catch === 'function') clicked.catch((err) => { abortThrown = err })
+    await new Promise((res) => setTimeout(res, 60))
+    await renderPanel()
+  } catch (err) {
+    abortThrown = err
+  }
+  check('前端：叫停 confirm 抛异常：onClick 没把异常漏出来', abortThrown === null,
+    String(abortThrown?.stack ?? abortThrown))
+  check('前端：叫停 confirm 抛异常：一个 POST 都不发',
+    frontRequests.filter((req) => req.method === 'POST').length === 0,
+    JSON.stringify(frontRequests.map((req) => req.method + ' ' + req.url)))
+  check('前端：叫停 confirm 抛异常：toast 说「这儿弹不出确认框，没叫停成」',
+    nodes().some((n) => text(n) === '这儿弹不出确认框，没叫停成'),
+    JSON.stringify(nodes().filter((n) => text(n).includes('确认框')).map(text)))
+  confirmThrows = false
+
   // 恢复全局环境，别污染后面的断言
   globalThis.document = prevDocument
   globalThis.window = prevWindow
@@ -703,6 +736,7 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
   globalThis.location = prevLocation
   globalThis.fetch = prevFetch
   globalThis.confirm = prevConfirm
+  globalThis.prompt = prevPrompt
 }
 
 // ————————————————————————————————————————————————

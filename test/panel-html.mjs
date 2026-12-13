@@ -179,6 +179,9 @@ globalThis.localStorage = {
 }
 globalThis.location = { origin: 'http://127.0.0.1:60578', search: '' }
 globalThis.window = globalThis
+// 照真宿主：Electron 里 prompt() 直接抛，不是返回 null。
+// 谁再把它请回来，运行时立刻炸——不只靠文本断言。
+globalThis.prompt = () => { throw new Error('prompt() is not supported.') }
 // 独立窗口标记：panel.html 里就是这一句。client.js 靠它决定「铺满整页、不浮动、不拖」。
 globalThis.window.__BUTLER_STANDALONE__ = true
 
@@ -288,9 +291,15 @@ globalThis.fetch = async (url, init) => {
 
 // confirm 桩留着：删卡 / 叫停两处的原生确认框没改（t47 只给它们各包了一层 try/catch）。
 let confirmReply = true
+// confirmThrows：让桩照「被换成抛异常的宿主」那样炸，专门跑 client.js 里那两处 catch。
+let confirmThrows = false
 // 记下每次 confirm 的文案：t46 之后卡面上也能删卡，两处都得是同一句问话。
 const confirmCalls = []
-globalThis.confirm = (message) => { confirmCalls.push(String(message)); return confirmReply }
+globalThis.confirm = (message) => {
+  confirmCalls.push(String(message))
+  if (confirmThrows) throw new Error('confirm() is not supported.')
+  return confirmReply
+}
 
 // ————————————————————————————————————————————————
 // 五、加载 client.js，从 createRoot.render 抓 Panel
@@ -1571,6 +1580,33 @@ await act(() => faceBtnOf(rowOfTitle('没白话的老卡'), FACE_DELETE).props.o
 check('卡面删除 confirm 回 false：一个请求都不发', requests.length === 0,
   JSON.stringify(requests.map((r) => r.url)))
 confirmReply = true
+
+// confirm 抛异常（宿主哪天把它也换成抛错的桩）：catch 那条路得走通——
+// onClick 正常返回、一个请求都不发、明说「没删成」。
+await paint()
+confirmThrows = true
+confirmCalls.length = 0
+requests.length = 0
+// onClick 是 async：它内部炸了不会同步抛，而是返回一个被拒的 promise。同步抛和被拒两头都接住。
+let deleteThrown = null
+try {
+  await act(() => {
+    const clicked = faceBtnOf(rowOfTitle('没白话的老卡'), FACE_DELETE).props.onClick()
+    if (clicked && typeof clicked.catch === 'function') clicked.catch((err) => { deleteThrown = err })
+  })
+} catch (err) {
+  deleteThrown = err
+}
+check('卡面删除 confirm 抛异常：onClick 没把异常漏出来', deleteThrown === null,
+  String(deleteThrown?.stack ?? deleteThrown))
+check('卡面删除 confirm 抛异常：还是问了 confirm（炸在 confirm 里，不是没走到）',
+  confirmCalls.length === 1, 'got=' + confirmCalls.length)
+check('卡面删除 confirm 抛异常：一个请求都不发', requests.length === 0,
+  JSON.stringify(requests.map((r) => r.url)))
+check('卡面删除 confirm 抛异常：toast 说「这儿弹不出确认框，没删成」',
+  nodes().some((n) => text(n) === '这儿弹不出确认框，没删成'),
+  JSON.stringify(nodes().filter((n) => text(n).includes('确认框')).map(text)))
+confirmThrows = false
 
 // 收拾：把临时那张退回未开的卡拿掉
 board.cards = board.cards.filter((card) => card.id !== 'q1')

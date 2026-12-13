@@ -121,13 +121,21 @@ globalThis.localStorage = {
 }
 globalThis.location = { origin: 'http://127.0.0.1:60578' }
 globalThis.window = globalThis
+// 照真宿主：Electron 里 prompt() 直接抛，不是返回 null。
+// 谁再把它请回来，运行时立刻炸——不只靠文本断言。
+globalThis.prompt = () => { throw new Error('prompt() is not supported.') }
 
 const requests = []
 let confirmReply = true
+// confirmThrows：让桩照「被换成抛异常的宿主」那样炸（目前这套没有要它的断言，留开关对齐另外几套）。
+let confirmThrows = false
 // 当前 feed 给面板的板。t39 那节要换一份乱序板，所以留个可变的钩子，
 // 不然只能靠改同一个对象，前面的断言会跟着漂。
 let fetchBoard = board
-globalThis.confirm = () => confirmReply
+globalThis.confirm = () => {
+  if (confirmThrows) throw new Error('confirm() is not supported.')
+  return confirmReply
+}
 globalThis.fetch = async (url, init) => {
   requests.push({
     url: String(url),

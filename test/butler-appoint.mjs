@@ -633,6 +633,9 @@ globalThis.document = {
 globalThis.localStorage = { getItem: () => null, setItem() {} }
 globalThis.location = { origin: 'http://127.0.0.1:60578' }
 globalThis.window = globalThis
+// 照真宿主：Electron 里 prompt() 直接抛，不是返回 null。
+// 谁再把它请回来，运行时立刻炸——不只靠文本断言。
+globalThis.prompt = () => { throw new Error('prompt() is not supported.') }
 
 // 剪贴板桩：记下写进去的文本，好断言「复制的内容就是开机词全文」
 const clipboardWrites = []
