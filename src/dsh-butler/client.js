@@ -521,6 +521,29 @@ const settleText = (card) => {
       return []
     }
 
+    // —— 字号层级（c116，治 a1）——
+    // 病根：全文件 fontSize: 12 出现 69 次，字段标签（「模型」「预设」）和说明文字一个大小、
+    // 颜色也接近，只能靠读内容分谁是标签。用户原话：「说明性文字，怎么能跟【模型】这样的
+    // 文字一个大小呢」。
+    //
+    // 现在按「这个字承不承载任务」分四档，只在本卡动过的区域用（审阅区、卡壳、章节标题）：
+    //   FS_LABEL 字段标签 12px + 600 + 字距 0.4 + theme.text —— 短词，靠字重站出来
+    //   FS_BODY  正文     13px —— 输入框里真正要读的字
+    //   FS_HINT  说明     11px + 400 + theme.muted —— 标签下面那一句
+    //   FS_META  元信息   11px + MONO —— 字数、权限档、模型名这类数字和标识
+    // 标签 12 / 说明 11 差一档是有意的：卡上那句铁律是「标签和说明文字不许同字号」，
+    // 而 a1 的病根恰恰是两者都是 12px，只剩颜色在分。11px 已经是这个窗宽（420）的底线，
+    // 所以往上提标签（保持 12 的下限）而不是往下压说明。
+    const FS_LABEL = 12
+    const FS_BODY = 13
+    const FS_HINT = 11
+    const FS_META = 11
+
+    // 间距走 8 的倍数（c116，治 a6）：块与块之间 8，紧挨着的图标+字、并排小按钮 4。
+    // 原先 gap 是 5 和 6 混着（同一个列表里两种都有），排到第十张卡才看出歪。
+    const GAP_BLOCK = 8
+    const GAP_TIGHT = 4
+
     function editInputStyle(theme) {
       return {
         width: '100%', padding: '3px 6px', borderRadius: 4, fontSize: 12,
@@ -530,8 +553,10 @@ const settleText = (card) => {
       }
     }
 
-    // 字号一律 ≥12px：用户坐远了看，10 / 10.5 / 11 这几个档位在 420 宽的窗里就是看不清。
-    // 提亮以后 muted 已经够 4.5:1，不再靠 opacity 压淡——压淡等于把刚提上来的对比度又还回去。
+    // 12px 下限现在只管正文和卡面：用户坐远了看，10 / 10.5 在 420 宽的窗里就是看不清。
+    // 11px 只给标签 / 说明 / 元信息这类短词（见上面 FS_*），靠字重和颜色分层。
+    // 提亮以后 muted 已经够 4.5:1，不再靠 opacity 压淡——压淡等于把刚提上来的对比度又还回去，
+    // 所以 hint 用满不透明的 muted，不做「muted + opacity 0.85」那种第二道压淡。
     // accent 底上写什么颜色的字：不再写死 theme.bg。
     // 深色套 accent 是亮色、bg 是暗色，压上去就是「浅底深字」，bg 刚好；
     // 但浅色套（雾蓝）底板和 accent 都偏亮，bg 当字色会糊。所以这里按「谁跟 accent 对比度高用谁」算，
@@ -640,7 +665,7 @@ const settleText = (card) => {
       // 用中性描边（不按状态上色）+ 虚线 + 低透明度，hover 也不恢复成 1。
       if (archived) {
         return {
-          marginBottom: 5, padding: '6px 8px', borderRadius: 4,
+          marginBottom: GAP_BLOCK, padding: '8px 8px', borderRadius: 4,
           border: '1px dashed ' + theme.border,
           borderLeft: '3px dashed ' + theme.muted,
           background: theme.surface,
@@ -648,7 +673,7 @@ const settleText = (card) => {
         }
       }
       return {
-        marginBottom: 5, padding: '6px 8px', borderRadius: 4,
+        marginBottom: GAP_BLOCK, padding: '8px 8px', borderRadius: 4,
         border: '1px solid ' + (tinted ? edge + '2e' : theme.border),
         borderLeft: '3px solid ' + edge,
         // 卡片比页面亮一层（surface），已收卡更亮一点（alt）表示「翻过去了」；
@@ -693,11 +718,58 @@ const settleText = (card) => {
     // 位置跟编辑条同一层级：卡片下方、卡壳之内。用一道虚线把它跟卡面分开，
     // 让它读起来像「这张卡临时摊开的一层」，不是卡上又多了一行。
     // 颜色只用 theme.*，一个十六进制都不写死——四套主题都得跟着走。
+    //
+    // position: relative 是给右上角那对按钮当锚点的（c116，治 a2）：
+    // 按钮以前挂在首行的 marginLeft: 'auto' 上，落在「这一行的行尾」而不是
+    // 「这张卡的右上角」，换行之后位置还会漂。现在绝对定位钉死在右上角。
+    // 同时留出右上角那 8px 内边距，按钮不会贴着虚线边框。
     function previewWrapStyle(theme) {
       return {
-        marginTop: 6, paddingTop: 6, borderTop: '1px dashed ' + theme.border,
-        display: 'flex', flexDirection: 'column', gap: 5,
+        marginTop: 8, paddingTop: 8, borderTop: '1px dashed ' + theme.border,
+        display: 'flex', flexDirection: 'column', gap: GAP_BLOCK,
+        position: 'relative',
       }
+    }
+
+    // 审阅区右上角那对按钮（通过并派出去 / 取消）。
+    // 绝对定位而不是 flex 靠 auto 推：推出来的位置取决于这一行还塞了多少字，
+    // 字多的卡和字少的卡按钮会差好几个像素，看着就是「随手放的」。
+    // 竖排是为了让「派不出去」那句理由正好贴在按钮下面（c116，治 a2）。
+    function previewActionsStyle() {
+      return {
+        position: 'absolute', top: 8, right: 8,
+        display: 'flex', flexDirection: 'column', alignItems: 'flex-end',
+        gap: GAP_TIGHT,
+        zIndex: 1,
+      }
+    }
+
+    // 输入框行高跟内容走（c116，治 a4）：原先 rows 写死成 9/5/3/3，
+    // 实测四个框高 179/105/68/68px，而 value 全是空串、placeholder 只有一两行——
+    // 用户原话「这些框空白部分太多」。
+    // 空框给 emptyRows（正文 4 行，是唯一一定要写的框；其余 3 行），
+    // 有内容就按行数长，但封顶 14 行——再多就该滚动，否则一张卡把面板顶穿。
+    function previewRows(text, emptyRows) {
+      const value = String(text ?? '')
+      if (!value.trim()) return emptyRows
+      const lines = value.split('\n').length
+      return Math.min(Math.max(lines + 1, 3), 14)
+    }
+
+    // 字段标签（正文 / 可改 / 只读参考 / 点名的 skill）：12px + 600 + 字距。
+    // 四个框共用这一个函数，字号、颜色、marginBottom 不许各写一遍——
+    // 一旦各写一遍，下次改层级就会漏掉其中一个（c116 的 a3 就是这么来的）。
+    // 行内的「预设 / 模型」用的也这几个值，只是不要那块下边距（见 previewInlineLabelStyle）。
+    function previewInlineLabelStyle(theme) {
+      return {
+        fontSize: FS_LABEL, fontWeight: 600, letterSpacing: 0.4,
+        lineHeight: 1.4, color: theme.text, fontFamily: SANS,
+        WebkitAppRegion: 'no-drag', flex: '0 0 auto',
+      }
+    }
+
+    function previewLabelStyle(theme) {
+      return { ...previewInlineLabelStyle(theme), display: 'block' }
     }
 
     // 审阅区里的输入框：正文、范围都用它。底色比卡再暗一档（alt 在暗色主题下更深），
@@ -705,7 +777,7 @@ const settleText = (card) => {
     function previewInputStyle(theme) {
       return {
         width: '100%', boxSizing: 'border-box', resize: 'vertical',
-        padding: '5px 7px', borderRadius: 4, fontSize: 12, lineHeight: 1.55,
+        padding: '5px 7px', borderRadius: 4, fontSize: FS_BODY, lineHeight: 1.55,
         fontFamily: SANS, color: theme.text, background: theme.alt,
         border: '1px solid ' + theme.border, outline: 'none',
         WebkitAppRegion: 'no-drag', wordBreak: 'break-word',
@@ -722,16 +794,32 @@ const settleText = (card) => {
     }
 
     // 审阅区的说明文字：比正文再淡一档，字号也小一档。
+    // 不再叠 opacity——muted 已经够淡，再压一道对比度就掉到读不清（见上面 onAccent 那段）。
     function previewHintStyle(theme) {
-      return { fontSize: 12, lineHeight: 1.5, color: theme.muted }
+      return {
+        fontSize: FS_HINT, lineHeight: 1.5, color: theme.muted, fontFamily: SANS,
+      }
+    }
+
+    // 兜底正文那一段（c116，第 3 页总评的真问题）。
+    // 以前这句兜底塞在 placeholder 里：58 个灰字看着像「卡已经写好了」，
+    // 实际 value 是空串，点派出去会被闸门拦。现在框里只留一句短提示，
+    // 兜底原文单独一行放在框下面，并说清「派出去时用的就是这段」。
+    // 字号跟着 hint 走但用 blocked 色：它不是说明，是一条警告（这段会被真的发出去）。
+    function previewFallbackStyle(theme) {
+      return {
+        fontSize: FS_HINT, lineHeight: 1.55, color: theme.blocked,
+        fontFamily: SANS, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+        marginTop: GAP_TIGHT,
+      }
     }
 
     // 卡内联输入条（t47）：打回原因 / 发给会话的一句话就在这儿写。
     // 跟审阅区一个做法——一道虚线跟卡面分开，读起来像「这张卡临时摊开的一层」。
     function inlineWrapStyle(theme) {
       return {
-        marginTop: 6, paddingTop: 6, borderTop: '1px dashed ' + theme.border,
-        display: 'flex', flexDirection: 'column', gap: 5,
+        marginTop: 8, paddingTop: 8, borderTop: '1px dashed ' + theme.border,
+        display: 'flex', flexDirection: 'column', gap: GAP_BLOCK,
       }
     }
 
@@ -756,8 +844,8 @@ const settleText = (card) => {
     // userSelect 必须显式写 text：内嵌小窗拖拽时整块是 none，这里的全文要能选中复制。
     function expandWrapStyle(theme) {
       return {
-        marginTop: 4, paddingTop: 6, borderTop: '1px dashed ' + theme.border,
-        display: 'flex', flexDirection: 'column', gap: 5, userSelect: 'text',
+        marginTop: 8, paddingTop: 8, borderTop: '1px dashed ' + theme.border,
+        display: 'flex', flexDirection: 'column', gap: GAP_BLOCK, userSelect: 'text',
       }
     }
 
@@ -2357,66 +2445,105 @@ const settleText = (card) => {
             // 再派，所以只要草稿里有正文，存完那一趟就过得去闸门。只看后端的
             // canDispatch 会让「空卡→当场补正文→按钮还是灰的」变成死路（人只能先取消、
             // 去别的入口改卡、再回来）。两处都看，语义是「存完这一下能不能派」。
-            const canGo = preview.canDispatch === true || String(preview.body ?? '').trim().length > 0
-            const emptyBody = String(preview.body ?? '').trim().length === 0
+            // 能不能派：只看**正文框里现写的东西**（c116，治 a2 的「灰按钮没理由」）。
+            // 以前是 `preview.canDispatch === true || 草稿有字`：canDispatch 来自后端那份快照
+            // （建审阅区那一刻卡上有没有 prompt），跟草稿不是一个东西。于是「卡本来有正文、
+            // 人把它清空」时按钮还是亮的，点下去弹一句 toast 就没了——按钮在说谎。
+            // 真正的闸门在后端 dispatch（trim 之后要有东西），这里只要跟它同口径：
+            // 草稿 trim 之后有字就能派（点下去会先把草稿存回卡里），没字就灰着。
+            const draftBody = String(preview.body ?? '')
+            const canGo = draftBody.trim().length > 0
+            const blocked = !canGo || previewLoading === card.id
             return h('div', { key: 'preview', style: previewWrapStyle(theme) },
-              // 顶部一行：字数 + 权限档 + 两颗按钮，一眼看完「这次派出去是什么规格」。
+              // 右上角：两颗按钮钉在这张卡的角上（c116，治 a2）。
+              // 以前它们在首行的行尾，靠 marginLeft: 'auto' 推过去——那是「这一行」的
+              // 行尾，不是「这张卡」的右上角；首行字一多按钮就被挤到中间去。
+              h('div', { key: 'actions', style: previewActionsStyle() },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT } },
+                  h('button', {
+                    key: 'previewCancel',
+                    title: '不派了，卡上一个字节都不动',
+                    onClick: cancelPreview,
+                    style: plainBtnStyle(theme, theme.muted),
+                  }, '取消'),
+                  h('button', {
+                    key: 'previewGo',
+                    title: canGo
+                      ? '先把正文和范围存回卡里，再建会话派出去'
+                      : '这张卡没写正文，派不出去——先把要做的事写进正文框',
+                    disabled: blocked,
+                    onClick: () => confirmDispatch(),
+                    style: {
+                      padding: '2px 9px', borderRadius: 4,
+                      cursor: blocked ? 'not-allowed' : 'pointer',
+                      fontSize: FS_LABEL, fontFamily: SANS, fontWeight: 700,
+                      letterSpacing: 0.2,
+                      background: canGo ? theme.accent : theme.alt,
+                      color: canGo ? onAccent(theme) : theme.muted,
+                      border: '1px solid ' + (canGo ? theme.accent : theme.border),
+                      // 禁用态必须自己降透明度：浏览器默认的 disabled 在深色底上几乎看不出来，
+                      // 点下去没反应又不像坏掉，就成了 a2 的「按了无反馈」。
+                      opacity: blocked ? 0.45 : 1,
+                      transition: 'opacity .12s ease, background .12s ease',
+                      WebkitAppRegion: 'no-drag',
+                    },
+                  }, previewLoading === card.id ? '派着…' : '通过并派出去'),
+                ),
+                // 派不出去的理由紧贴按钮：挪到离按钮 400px 的正文框下面，没人会往下翻去找。
+                // 只在这一处说，正文框下面那句重复的红字已经删了。
+                !canGo && h('div', {
+                  style: {
+                    fontSize: FS_HINT, lineHeight: 1.4, color: theme.blocked,
+                    fontFamily: SANS, whiteSpace: 'nowrap',
+                  },
+                }, '正文空着，派不出去'),
+              ),
+              // 首行只留元信息（字数 + 权限档），右侧给按钮组留出宽度，不许压字。
               h('div', {
-                style: { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' },
+                key: 'meta',
+                style: {
+                  display: 'flex', flexWrap: 'wrap', gap: GAP_TIGHT, alignItems: 'center',
+                  paddingRight: 168, minHeight: 20,
+                },
               },
                 h('span', {
                   style: { fontSize: 12, fontFamily: MONO, color: theme.text, letterSpacing: 0.2 },
                 }, '工人会收到 ' + preview.bytes + ' 字' + (edited ? '（改过，字数按原样算）' : '')),
                 h('span', {
-                  style: { fontSize: 12, fontFamily: MONO, color: theme.accent },
+                  style: {
+                    fontSize: FS_META, fontFamily: MONO, color: theme.accent,
+                    fontVariantNumeric: 'tabular-nums',
+                  },
                   title: '这张卡派出去会用这个权限档',
                 }, preview.permission ? '权限 ' + preview.permission : '权限 不设'),
-                h('button', {
-                  key: 'previewGo',
-                  title: canGo
-                    ? '先把正文和范围存回卡里，再建会话派出去'
-                    : '这张卡没写正文，派不出去——先把要做的事写进正文框',
-                  disabled: !canGo || previewLoading === card.id,
-                  onClick: () => confirmDispatch(),
-                  style: {
-                    marginLeft: 'auto', padding: '2px 9px', borderRadius: 3,
-                    cursor: canGo ? 'pointer' : 'not-allowed',
-                    fontSize: 12, fontFamily: SANS, fontWeight: 700,
-                    background: canGo ? theme.accent : theme.alt,
-                    color: canGo ? onAccent(theme) : theme.muted,
-                    border: '1px solid ' + (canGo ? theme.accent : theme.border),
-                  },
-                }, previewLoading === card.id ? '派着…' : '通过并派出去'),
-                h('button', {
-                  key: 'previewCancel',
-                  title: '不派了，卡上一个字节都不动',
-                  onClick: cancelPreview,
-                  style: plainBtnStyle(theme, theme.muted),
-                }, '取消'),
               ),
               // 预设：这次用哪个 agent 预设建会话。改它会随正文一起存回卡里
               // （跟正文/范围同级：是这张卡的规格），所以下面写了「改完会存进卡里」。
               // 宿主没有 agentPresets 服务时整块换成一句说明，下拉不出现——
               // 给一个空的、点了没反应的下拉比明说「这个宿主认不了预设」更糟。
+              //
+              // 标签一律在控件上方、hint 在最下面（c116，治 a3）：以前预设/模型是
+              // 「标签 + 控件同行」，四个输入框却是「控件 + 说明在下」，同屏两种顺序，
+              // 读的人分不清哪句话在说哪个框。
               h('div', {
                 key: 'presetBox',
-                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
               },
+                h('span', { style: previewLabelStyle(theme) }, '预设'),
                 h('div', {
-                  style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+                  style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
                 },
-                  h('span', { style: { fontSize: 12, fontFamily: MONO, color: theme.text } },
-                    '预设 '),
                   presetsError
-                    ? h('span', { style: { fontSize: 12, fontFamily: SANS, color: theme.muted } },
+                    ? h('span', { style: previewHintStyle(theme) },
                         '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话')
                     : h('select', {
                         value: String(preview.agentPreset ?? ''),
                         title: '这张卡派出去用哪个 agent 预设；不选就是宿主默认预设',
                         style: {
-                          padding: '2px 6px', borderRadius: 3, fontSize: 12, fontFamily: MONO,
-                          background: theme.alt, color: theme.text,
+                          padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
+                          fontFamily: MONO, background: theme.alt, color: theme.text,
                           border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
+                          maxWidth: '100%',
                         },
                         onChange: (event) => setPreview({ ...preview, agentPreset: String(event.target.value ?? '') }),
                       },
@@ -2436,7 +2563,7 @@ const settleText = (card) => {
                   // 卡上写的预设不在清单里（宿主删了/改了名）：如实说出来，别静默显示成默认。
                   String(preview.agentPreset ?? '') && !presetsError
                     && !presetList.some((item) => item.id === String(preview.agentPreset ?? ''))
-                    ? h('span', { style: { fontSize: 12, fontFamily: SANS, color: theme.blocked } },
+                    ? h('span', { style: { fontSize: FS_HINT, fontFamily: SANS, color: theme.blocked } },
                         '卡上写的 ' + preview.agentPreset + ' 不在宿主的清单里，派出去会报错')
                     : null,
                 ),
@@ -2489,84 +2616,89 @@ const settleText = (card) => {
                   '只对这一次生效，不存进卡里；派完会把这个会话换成这个模型，'
                   + '宿主的默认模型派完就还原'),
               ),
-              // 卡正文：能改。卡上没有 prompt 时如实说「现在用的是兜底」，并摊出那句兜底原文。
+              // 卡正文：能改。标签 → 框 → hint 三段，四个框一律这个顺序（c116，治 a3）。
+              // 空正文时框里只放一句短提示，兜底原文单独一行放框下面——
+              // 塞进 placeholder 看着像「已经写好了」，实际 value 是空串（第 3 页总评）。
               h('div', {
                 key: 'bodyBox',
-                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
               },
+                h('span', { style: previewLabelStyle(theme) }, '正文'),
                 h('textarea', {
-                  rows: 9,
+                  rows: previewRows(preview.body, 4),
                   value: preview.body,
-                  placeholder: fallbackText,
+                  placeholder: '这张卡还没写正文。写清楚要做什么，工人才能干。',
                   style: previewInputStyle(theme),
                   onChange: (event) => setPreview({ ...preview, body: String(event.target.value ?? '') }),
                 }),
-                !preview.fromCardPrompt && h('div', { style: previewHintStyle(theme) },
-                  '这张卡没写正文，现在用的是兜底：' + fallbackText),
-                // 闸门对应的那行红字：正文框空着就出现（填一个字就消失）。
-                // 文案要跟后端 dispatch 报的同一句话——两处说法不一样，人会以为
-                // 「面板说 A、点了报 B」是两个不同的毛病。
-                emptyBody && h('div', {
-                  style: { fontSize: 12, fontFamily: SANS, color: theme.blocked },
-                }, '这张卡没写正文，工人收到的只有一行标题。先把要做的事写进卡里再派。'),
+                h('div', { style: previewHintStyle(theme) },
+                  '工人实际收到的内容；改了会存回卡里'),
+                !preview.fromCardPrompt && h('div', {
+                  key: 'fallback',
+                  style: previewFallbackStyle(theme),
+                }, '派出去时正文还是空的，工人会收到这段兜底：' + fallbackText),
               ),
               // 范围：一行一个路径，改完会随正文一起存回卡里。
               h('div', {
                 key: 'scopeBox',
-                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
               },
+                h('span', { style: previewLabelStyle(theme) }, '可改（scope）'),
                 h('textarea', {
-                  rows: 5,
+                  rows: previewRows(preview.scopeText, 3),
                   value: preview.scopeText,
                   placeholder: '一行一个路径，不写就是不限',
                   style: previewInputStyle(theme),
                   onChange: (event) => setPreview({ ...preview, scopeText: String(event.target.value ?? '') }),
                 }),
                 h('div', { style: previewHintStyle(theme) },
-                  '这是卡的 scope（只许改这些），改完会存进卡里'),
+                  '一行一个路径：这张卡只许改这些'),
               ),
               // 只读参考（readScope）：可以读、一个字节都不许改。跟 scope 分开两个框——
               // 混在一个框里存回去就变成「这些也能改」了，那正是这张卡要修的东西。
               h('div', {
                 key: 'readScopeBox',
-                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
               },
+                h('span', { style: previewLabelStyle(theme) }, '只读参考（readScope）'),
                 h('textarea', {
-                  rows: 3,
+                  rows: previewRows(preview.readScopeText, 3),
                   value: preview.readScopeText,
-                  placeholder: '只读参考，一行一个路径：可以读，但不许改',
+                  placeholder: '一行一个路径：可以读，但不许改',
                   style: previewInputStyle(theme),
                   onChange: (event) => setPreview({ ...preview, readScopeText: String(event.target.value ?? '') }),
                 }),
                 h('div', { style: previewHintStyle(theme) },
-                  '这是卡的 readScope（只读参考），改完会存进卡里'),
+                  '一行一个路径：可以读，一个字节都不许改'),
               ),
               // 卡上点名的 skill：一行一个。工人会话里有 skill 清单也有 skill 工具，但没人点名
               // 它不会主动去读——写在这里，派出去的正文里就会多一段叫它先读。
               h('div', {
                 key: 'skillsBox',
-                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
               },
+                h('span', { style: previewLabelStyle(theme) }, '点名的 skill'),
                 h('textarea', {
-                  rows: 3,
+                  rows: previewRows(preview.skillsText, 3),
                   value: preview.skillsText,
                   placeholder: 'coding-skill',
                   style: previewInputStyle(theme),
                   onChange: (event) => setPreview({ ...preview, skillsText: String(event.target.value ?? '') }),
                 }),
                 h('div', { style: previewHintStyle(theme) },
-                  'skill（一行一个，卡上点名的会先被读一遍）'),
+                  '一行一个名字：工人动手前会先读一遍'),
               ),
               // 守则：只读。改它会影响所有卡，所以面板上只给看、给滚。
               h('div', {
                 key: 'rulesBox',
-                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
               },
-                h('div', { style: previewHintStyle(theme) },
-                  '工人守则.md（通用，改它会影响所有卡）'),
+                h('span', { style: previewLabelStyle(theme) }, '工人守则'),
                 rulesText
                   ? h('div', { style: previewReadonlyStyle(theme) }, rulesText)
                   : h('div', { style: previewHintStyle(theme) }, '没有守则文件，这次只发正文和范围'),
+                h('div', { style: previewHintStyle(theme) },
+                  '工人守则.md（通用，改它会影响所有卡）'),
               ),
             )
           })(),

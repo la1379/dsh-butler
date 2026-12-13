@@ -700,15 +700,25 @@ const c3Areas = textareasOf(c3PreviewRow)
 check('审阅区里有正文、范围、只读参考、skill 四个输入框', c3Areas.length === 4, 'got=' + c3Areas.length)
 check('skill 框初值是卡的 skills（c3 没点名，空着）', c3Areas[3]?.props?.value === '',
   JSON.stringify(c3Areas[3]?.props?.value))
-check('skill 框下面说清楚「卡上点名的会先被读一遍」',
-  text(c3PreviewRow).includes('skill（一行一个，卡上点名的会先被读一遍）'), '')
+check('skill 框下面的说明说清「工人动手前会先读一遍」',
+  // 改的是文案不是行为：c116 把「标签混在说明句里」拆成了「标签在上、hint 在下」，
+  // 这句说明现在只承担「读了会怎样」，不再重复 skill 这个词。
+  text(c3PreviewRow).includes('一行一个名字：工人动手前会先读一遍'), '')
 check('skill 框 placeholder 点了个例子（coding-skill）', c3Areas[3]?.props?.placeholder === 'coding-skill',
   JSON.stringify(c3Areas[3]?.props?.placeholder))
-check('正文框是多行（rows 9 左右）', Number(c3Areas[0]?.props?.rows) >= 8, String(c3Areas[0]?.props?.rows))
+check('正文框空着时是 4 行（写死 9 行是 a4 的错行为）',
+  // 旧断言钉 `rows >= 8`，钉的正是「179px 的框装 3 行字」这个毛病本身。
+  // 现在按内容算：空框给 4 行（唯一一定要写的框），有内容按行数长。
+  Number(c3Areas[0]?.props?.rows) === 4, String(c3Areas[0]?.props?.rows))
 check('正文框初值是卡上的 prompt（c3 没写，空着）', c3Areas[0]?.props?.value === '',
   JSON.stringify(c3Areas[0]?.props?.value))
-check('卡上没写正文时如实标出「现在用的是兜底」',
-  text(c3PreviewRow).includes('这张卡没写正文，现在用的是兜底：'))
+check('正文框空着时框里只放一句短提示，不再塞兜底正文',
+  // 旧断言查的是「现在用的是兜底」；现在兜底挪到框下面单独一行。
+  // 这一条改成钉**占位符里不许有兜底原文**——那正是「看着像已填好」的来源。
+  String(c3Areas[0]?.props?.placeholder ?? '') === '这张卡还没写正文。写清楚要做什么，工人才能干。'
+  && !String(c3Areas[0]?.props?.placeholder ?? '').includes('任务卡'), String(c3Areas[0]?.props?.placeholder))
+check('兜底正文单独一行摊在框下面（不再藏在 placeholder 里）',
+  text(c3PreviewRow).includes('派出去时正文还是空的，工人会收到这段兜底：'))
 check('兜底正文原文摊出来了（任务卡 c3：没白话的老卡…）',
   text(c3PreviewRow).includes('任务卡 c3：没白话的老卡'))
 check('范围框初值是卡的 scope（c3 没有，空着）', c3Areas[1]?.props?.value === '',
@@ -718,10 +728,11 @@ check('只读参考框初值是卡的 readScope（c3 是 project.md）',
 check('只读参考框是多行但比正文矮（rows 3~5）',
   Number(c3Areas[2]?.props?.rows) >= 2 && Number(c3Areas[2]?.props?.rows) <= 6,
   String(c3Areas[2]?.props?.rows))
-check('范围下面说清楚「只许改、改完会存进卡里」',
-  text(c3PreviewRow).includes('这是卡的 scope（只许改这些），改完会存进卡里'))
-check('只读参考下面说清楚「可以读但不许改」',
-  text(c3PreviewRow).includes('这是卡的 readScope（只读参考），改完会存进卡里'))
+check('范围框下面的说明说清「只许改这些」',
+  // 同 skill：标签「可改（scope）」移到框上方，说明只剩「一行一个、只许改这些」。
+  text(c3PreviewRow).includes('一行一个路径：这张卡只许改这些'))
+check('只读参考框下面的说明说清「可以读、不许改」',
+  text(c3PreviewRow).includes('一行一个路径：可以读，一个字节都不许改'))
 check('审阅区把守则段单独标出来', text(c3PreviewRow).includes('工人守则.md（通用，改它会影响所有卡）'))
 check('守则全文摊出来了', text(c3PreviewRow).includes('只做卡上那件事。'))
 check('审阅区显示工人会收到多少字', /工人会收到 \d+ 字/.test(text(c3PreviewRow)), text(c3PreviewRow).slice(0, 120))
@@ -734,8 +745,16 @@ check('审阅区里有「通过并派出去」和「取消」',
 // 放在「取消」之前测：那时候审阅区还开着，按钮还在树里。
 check('正文空着时「通过并派出去」是禁用的', previewGoBtn()?.props?.disabled === true,
   JSON.stringify(previewGoBtn()?.props?.disabled))
-check('正文空着时给了一行红字说清怎么办',
-  text(c3PreviewRow).includes('这张卡没写正文，工人收到的只有一行标题。先把要做的事写进卡里再派。'))
+check('正文空着时，派不出去的理由紧贴在按钮旁边',
+  // 旧断言查的是正文框下面那句长红字（离按钮 400px）。c116 把理由挪到按钮正下方，
+  // 长句只留在 title 里。这里改成钉「紧邻」：按钮组的容器里同时有按钮和这行字。
+  (() => {
+    const btn = previewGoBtn()
+    if (!btn) return false
+    const group = parentOf(parentOf(btn)) ?? parentOf(btn)
+    return text(group).includes('正文空着，派不出去')
+  })(),
+  JSON.stringify(text(parentOf(previewGoBtn()))))
 check('正文空着时一次 dispatch 都没发', postTo('dispatch').length === 0,
   JSON.stringify(requests.map((r) => r.url)))
 
@@ -2247,6 +2266,132 @@ globalThis.window.__BUTLER_STANDALONE__ = true
 states.length = 0
 effectsRun.clear()
 await paint()
+
+// ————————————————————————————————————————————————
+// 二十二、视觉层级与栅格（c116）：字号分档 / 8px 节奏 / 标签在框上方 / 按钮在右上角
+// ————————————————————————————————————————————————
+// 这一节存在的理由：c116 之前的验收全在查「有没有这句话」，没有一条查「排得对不对」。
+// 所以审阅区长成了「四个同号同色标签 + 179px 高却只写 3 行的框 + 两个位置随字漂的按钮」，
+// 每条旧断言都绿着。下面这些查的是**几何关系**（y 轴顺序、像素节奏、字号比较），
+// 改文案不会让它们变红，把版式改回去才会。
+{
+  const sizeOf = (node) => Number(node?.props?.style?.fontSize ?? 0)
+  const gapOf = (node) => Number(node?.props?.style?.gap ?? -1)
+
+  globalThis.window.__BUTLER_STANDALONE__ = false
+  await bootModelBoard()
+  requests.length = 0
+  await act(() => dispatchBtnOf(rowOfTitle('要派出去的模型卡')).props.onClick())
+  const geoRow = () => rowOfTitle('要派出去的模型卡')
+  const previewBox = () => walk(geoRow()).find((n) => n.props?.key === 'preview')
+  // 一切都在审阅区**里面**找：卡面自己也有一个 key='meta'（状态/模型那一行），
+  // 从整张卡上找会先撞到它，断言就查错了对象。
+  const inPreview = () => walk(previewBox())
+  const areasIn = () => textareasOf(previewBox())
+  const actionsBox = () => inPreview().find((n) => n.props?.key === 'actions')
+  const metaBox = () => inPreview().find((n) => n.props?.key === 'meta')
+
+  // 先把正文清空：这张卡的 prompt 非空、派得出去，不清空就测不到空正文那一档。
+  await act(() => areasIn()[0].props.onChange({ target: { value: '' } }))
+
+  // —— 1) 字段标签在控件上方（渲染顺序里标签必须排在它那个框前面） ——
+  const LABEL_TEXTS = ['预设', '模型', '正文', '可改（scope）', '只读参考（readScope）', '点名的 skill', '工人守则']
+  const labelMissing = LABEL_TEXTS.filter((t) => !inPreview().some((n) => text(n) === t))
+  check('审阅区七个字段标签一个都不少（改名换序过程中不许丢）',
+    labelMissing.length === 0, JSON.stringify(labelMissing))
+
+  // 顺序断言：走的是渲染树的下标，不认文案。c116 之前这四个框是「先框后说明」，
+  // 而预设/模型是「先标签后控件」——同屏两种顺序，人分不清那句说明是给谁的（a3）。
+  const BOXES = [
+    { key: 'bodyBox', label: '正文' },
+    { key: 'scopeBox', label: '可改（scope）' },
+    { key: 'readScopeBox', label: '只读参考（readScope）' },
+    { key: 'skillsBox', label: '点名的 skill' },
+  ]
+  for (const box of BOXES) {
+    const node = inPreview().find((n) => n.props?.key === box.key)
+    const kids = walk(node)
+    const labelAt = kids.findIndex((n) => text(n) === box.label)
+    const areaAt = kids.findIndex((n) => n.type === 'textarea')
+    check(`${box.label}：标签排在框前面（label → 框 → 说明，四个框一个顺序）`,
+      labelAt >= 0 && areaAt >= 0 && labelAt < areaAt, `label=${labelAt} textarea=${areaAt}`)
+    check(`${box.label}：说明排在框后面（跟标签分居框的两侧，不会看串）`,
+      labelAt >= 0 && areaAt >= 0 && kids.length - 1 > areaAt, `textarea=${areaAt} last=${kids.length - 1}`)
+  }
+
+  const bodyLabel = inPreview().find((n) => text(n) === '正文')
+  check('标签字号比框里的正文小一档（标签 12 / 正文 13：层级靠字号+字重，不靠同号换色）',
+    sizeOf(bodyLabel) < sizeOf(areasIn()[0]), sizeOf(bodyLabel) + ' vs ' + sizeOf(areasIn()[0]))
+  check('标签是 600 字重（短词靠字重站出来）',
+    Number(bodyLabel?.props?.style?.fontWeight ?? 0) >= 600, String(bodyLabel?.props?.style?.fontWeight))
+
+  // 只取「说明句本身」那些节点：用精确整句匹配，不靠正则包含——
+  // 父容器的 text() 会连子节点一起拼出来，包含匹配会把外层盒子也算进来。
+  const HINT_TEXTS = ['一行一个名字：工人动手前会先读一遍', '一行一个路径：这张卡只许改这些']
+  const hintNodes = HINT_TEXTS.map((t) => inPreview().find((n) => text(n) === t)).filter(Boolean)
+  check('说明文字 11px，比标签还小一档（三档：标签 12 / 正文 13 / 说明 11）',
+    hintNodes.length === HINT_TEXTS.length && hintNodes.every((n) => sizeOf(n) === 11),
+    JSON.stringify(hintNodes.map(sizeOf)))
+  check('说明文字不叠 opacity（muted 已经够淡，再压就读不清）',
+    hintNodes.every((n) => n.props?.style?.opacity === undefined),
+    JSON.stringify(hintNodes.map((n) => n.props?.style?.opacity ?? null)))
+
+  // —— 2) 8px 栅格 ——
+  check('审阅区外框 gap 是 8（不写 5/6 这种半格）', gapOf(previewBox()) === 8, String(gapOf(previewBox())))
+  check('审阅区跟卡面之间是 8 的倍数（marginTop + paddingTop）',
+    (Number(previewBox()?.props?.style?.marginTop ?? 0)
+      + Number(previewBox()?.props?.style?.paddingTop ?? 0)) % 8 === 0,
+    previewBox()?.props?.style?.marginTop + ' + ' + previewBox()?.props?.style?.paddingTop)
+  check('审阅区是 position: relative（右上角按钮拿它当锚点）',
+    previewBox()?.props?.style?.position === 'relative', String(previewBox()?.props?.style?.position))
+
+  // —— 3) 框高跟内容走 ——
+  check('正文框空着时只有 4 行（179px 装 3 行字就是 a4）',
+    Number(areasIn()[0]?.props?.rows) === 4, String(areasIn()[0]?.props?.rows))
+  await act(() => areasIn()[0].props.onChange({ target: { value: 'a\nb\nc\nd\ne\nf' } }))
+  const grown = Number(areasIn()[0]?.props?.rows)
+  check('正文写进 6 行后框跟着长高（高度不再钉死）', grown > 4, String(grown))
+  await act(() => areasIn()[0].props.onChange({
+    target: { value: Array.from({ length: 40 }, (_, i) => 'line' + i).join('\n') },
+  }))
+  const capped = Number(areasIn()[0]?.props?.rows)
+  check('正文写进 40 行时封顶 14 行（再多就该滚动，不许把卡顶穿）', capped === 14, String(capped))
+  await act(() => areasIn()[0].props.onChange({ target: { value: '' } }))
+
+  // —— 4) 按钮钉在右上角 ——
+  check('按钮组绝对定位在右上角（不是 marginLeft auto 的行尾）',
+    actionsBox()?.props?.style?.position === 'absolute'
+    && actionsBox()?.props?.style?.right !== undefined
+    && actionsBox()?.props?.style?.top !== undefined,
+    JSON.stringify(actionsBox()?.props?.style ?? null))
+  check('按钮组自己不用 marginLeft: auto 定位',
+    String(actionsBox()?.props?.style?.marginLeft ?? 'none') === 'none',
+    String(actionsBox()?.props?.style?.marginLeft))
+  check('「通过并派出去」身上也没有 marginLeft auto',
+    String(previewGoBtn()?.props?.style?.marginLeft ?? 'none') === 'none',
+    String(previewGoBtn()?.props?.style?.marginLeft))
+
+  // —— 5) 空正文：理由紧贴按钮 + 显式降透明度 ——
+  check('正文空着时按钮禁用并显式降透明度（0.45，不靠浏览器默认的看不见）',
+    previewGoBtn()?.props?.disabled === true
+    && Number(previewGoBtn()?.props?.style?.opacity ?? 1) < 1,
+    JSON.stringify({
+      disabled: previewGoBtn()?.props?.disabled,
+      opacity: previewGoBtn()?.props?.style?.opacity,
+    }))
+  check('派不出去的理由就在按钮组里（离按钮不超过一层）',
+    text(actionsBox()).includes('正文空着，派不出去'), JSON.stringify(text(actionsBox())))
+
+  // —— 6) 首行元信息给按钮让位 ——
+  check('首行元信息给右上角按钮留了空间（paddingRight >= 150）',
+    Number(metaBox()?.props?.style?.paddingRight ?? 0) >= 150,
+    String(metaBox()?.props?.style?.paddingRight))
+  check('字数与权限档用等宽数字（tabular-nums，数字跳动时不抖）',
+    walk(metaBox()).some((n) => String(n.props?.style?.fontVariantNumeric ?? '') === 'tabular-nums'),
+    JSON.stringify(walk(metaBox()).map((n) => n.props?.style?.fontVariantNumeric)))
+
+  await act(() => buttonOf('取消').props.onClick())
+}
 
 // ————————————————————————————————————————————————
 // 二十一、收尾：真实 board.json 一个字节没动
