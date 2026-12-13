@@ -377,21 +377,34 @@ const settleText = (card) => {
     // 归档标记：卡上带 archivedAt 就是归档了（缺失=在板上），跟 dispatchedAt 一个风格。
     const isArchived = (card) => Boolean(card?.archivedAt)
 
-    // 「几个工人正在跑」（2026-12-07 改，原口径是「有会话的卡」，用户说那个数没用）。
+    // 「几个工人在跑」（2026-12-07 改第一次，2026-12-12 改第二次，用户两次给了现场）。
     // 收起胶囊上那个数字和展开后卡片区标题旁边那个数字都走这一处。
     //
-    // 口径 = 在板上（走 isArchived）**且在做**（status=doing）**且真有会话**。
-    // 三条缺一不可：
-    //   - 归档卡不算，它连看板都不在主列里；
-    //   - 待验收/已收不算，那活已经停了，会话还挂着但没人在跑；
-    //   - 没有 sessionId 的「在做」卡不算——这种卡（比如 c25）压根没派出去过，
-    //     永远停在 doing 也不会有人结算，把它数成工人就是骗人。
-    // 「正在跑」只到这个精度：宿主不给我「这一轮是不是在跑」的清单（见 index.js
-    // 的 livenessIndex，running 恒为空集），能确认的只有「派出去了且还没交活」。
-    const runningWorkerCount = (list) => (list ?? [])
-      .filter((card) => !isArchived(card))
-      .filter((card) => String(card?.status ?? 'todo') === 'doing')
-      .filter((card) => String(card?.sessionId ?? '').trim()).length
+    // 2026-12-07 那一版口径 = 在板上 + status=doing + 真有会话，回答的是「派出去了还没交活」。
+    // 2026-12-12 用户报现场：面板写「在跑 2」、实际 3 个会话活着。根因是**工人自己会推卡**
+    // （工人守则教它 `move <卡> review`），推完 review 它还要跑几分钟收尾——
+    // c109 就是这么跑的：19:55:40 推 review，19:58:36 才 turn/end。那三分钟里
+    // 卡是 review、会话还活着，按 doing 数就少算一个。
+    //
+    // 所以现在这个数**不数卡，数会话**：后端 state() 回 `runningSessions`
+    // （解会话日志尾巴判出来的、此刻真在跑的会话 id 数组，见 index.js 的 collectRunningSessions）。
+    // 它已经自己做了两件事：只把 doing/review 的卡当候选（别的状态不可能有人在跑）、
+    // 只读日志还热的那些（省掉 9.9MB 尾巴解压）。前端只管数长度。
+    //
+    // 兜底照旧：老宿主/接口还没这个字段时（undefined），退回 2026-12-07 那版口径
+    // （doing + 有会话）。宁可少算一个，也不能因为字段缺失把数字变成 0——
+    // 0 会被读成「插件坏了」，少一个只是不准。
+    //
+    // 2026-12-12 补：后端把 runningSessions 回了但**全空**时不能再退回去按卡数。
+    // 空数组是「判过了，确实没有人在跑」这个结论，按 doing 数会把刚推 review 收尾的
+    // 会话又算回来，正好是这次要修的那个错。所以只看字段在不在，不看它空不空。
+    const runningWorkerCount = (list, runningSessions) => {
+      if (Array.isArray(runningSessions)) return runningSessions.length
+      return (list ?? [])
+        .filter((card) => !isArchived(card))
+        .filter((card) => String(card?.status ?? 'todo') === 'doing')
+        .filter((card) => String(card?.sessionId ?? '').trim()).length
+    }
 
     // 能不能「给这个会话发消息 / 叫停」（t42）。
     // 只认「在做 + 真有会话」：没 sessionId 的台账卡没人在听；review/done 已经跑完了，
@@ -1738,10 +1751,9 @@ const settleText = (card) => {
 
       if (!open && !standalone) {
         // 数量 = **几个工人正在跑**（2026-12-07 改，用户原话：「缩小后显示的数字有什么用吗，
-        // 你不如显示有几个工人正在跑」）。原口径是「有会话的卡」，那个数回答不了
-        // 「现在有没有人在干活」——一张待验收的卡也带着会话，会话还挂着但人早停了。
-        // 口径统一走 runningWorkerCount（在板上 + 在做 + 真有会话），展开后标题旁边那个数同源。
-        const runningCount = runningWorkerCount(data?.board?.cards)
+        // 你不如显示有几个工人正在跑」）。口径走 runningWorkerCount：后端判会话，
+        // 前端只数长度（2026-12-12 起不再按卡的状态数，理由都在那个函数上面）。
+        const runningCount = runningWorkerCount(data?.board?.cards, data?.runningSessions)
         // 收起后固定回右下角原位置：展开是「你刚拖到哪」，收起是「它本来在哪」。
         return h('div', {
           ref: boxRef,
@@ -1784,10 +1796,10 @@ const settleText = (card) => {
       const visibleCards = sortCards(filterCards(cards, statusFilter))
       const shownArchived = visibleCards.filter((card) => isArchived(card))
       const shownLive = visibleCards.filter((card) => !isArchived(card))
-      // 跟收起胶囊上那个数字同一个口径（见 runningWorkerCount）：在板上 + 在做 + 有会话。
+      // 跟收起胶囊上那个数字同一个口径（见 runningWorkerCount）：数后端判出来的在跑会话。
       // 摆在卡片区标题旁边让人能自己核对——「卡片 N 张」是板上总数，
-      // 「在跑 M 个」是其中真派出去了还没交活的，两个数不同名不同义，别当成 bug。
-      const runningTotal = runningWorkerCount(cards)
+      // 「在跑 M 个」是其中此刻真有工人在干的，两个数不同名不同义，别当成 bug。
+      const runningTotal = runningWorkerCount(cards, data?.runningSessions)
       // 会话列表（t41）：原来只列「有卡认领的会话」，用户没法在这里开一个新会话
       //（新会话还没派活，一个卡都没有）。改成列这个工作区的**全部会话**：
       // 开张要能从列表里点到它，光靠「派过活的」那几条根本点不到。
@@ -2754,7 +2766,7 @@ const settleText = (card) => {
             h('span', { key: '__sep', style: { color: theme.muted, fontWeight: 400, opacity: 0.5 } }, '·'),
             h('span', {
               key: '__runningcount',
-              title: '板上这些卡里，在做且真有会话的（不含已归档）',
+              title: '此刻真在跑的会话数（解会话日志判出来的，不是按卡的状态数的）',
               style: {
                 color: runningTotal > 0 ? theme.accent : theme.muted,
                 fontWeight: 400, letterSpacing: 0.2,

@@ -271,6 +271,16 @@ const previewPayload = (cardId) => {
   }
 }
 
+// 后端「此刻真在跑的会话」：新版 state() 会回 runningSessions，面板按长度数「在跑 N」。
+// 桩这里按老口径推一份（在做 + 有会话 + 没归档），这样：
+//   ① 老断言（x1 那张在做卡算 1 个）照旧成立；
+//   ② 面板走的是**新路径**（数数组长度），不是退回按卡状态数的兜底——
+//      兜底分支另有一条断言专门验（把 runningSessions 去掉再看数）。
+// 要把「刚推 review 还在收尾」那种会话算进来，用 stateStub 单独造一份返回体。
+const deriveRunningSessions = (b) => (b?.cards ?? [])
+  .filter((card) => !card.archivedAt && String(card.status ?? '') === 'doing' && card.sessionId)
+  .map((card) => card.sessionId)
+
 const requests = []
 // state 的返回体默认就是上面那块假板。某些断言要造「真读不到板」的样子（data.error 有值），
 // 用 stateStub 临时换一次返回体——设在里面的东西只影响 state，preview 的桩不受影响。
@@ -286,7 +296,7 @@ globalThis.fetch = async (url, init) => {
   if (stateStub && target.includes('butler/api/state')) {
     return { json: async () => stateStub }
   }
-  return { json: async () => ({ ok: true, board, sessions: [] }) }
+  return { json: async () => ({ ok: true, board, sessions: [], runningSessions: deriveRunningSessions(board) }) }
 }
 
 // confirm 桩留着：删卡 / 叫停两处的原生确认框没改（t47 只给它们各包了一层 try/catch）。
@@ -1920,20 +1930,27 @@ await paint()
 check('恢复原板：主线回到「把缺口补上」', text(tree).includes('把缺口补上'))
 
 // ————————————————————————————————————————————————
-// 二十点八、收起胶囊上那个数字：数「几个工人在跑」（2026-12-07 改口径）
+// 二十点八、收起胶囊上那个数字：数「几个工人在跑」
 // ————————————————————————————————————————————————
-// 来路有两版：
+// 来路有三版：
 //   2026-12-06 —— 用户报账「胶囊上显示 62，面板里只有 25 张」，改成「在板上 + 有会话」；
-//   2026-12-07 —— 用户说「缩小后显示的数字有什么用吗，你不如显示有几个工人正在跑」。
-// 现在口径 = 在板上（走 isArchived）+ **在做** + 真有会话。待验收的卡也不算：
-// 它会话还挂着但活已经停了，数进去就是骗人。
+//   2026-12-07 —— 用户说「缩小后显示的数字有什么用吗，你不如显示有几个工人正在跑」，
+//                 改成「在板上 + 在做 + 真有会话」；
+//   2026-12-12 —— 用户报「面板写 2、实际 3 个会话活着」。根因是工人推完 review 还会接着
+//                 收尾几分钟（c109：19:55:40 推 review，19:58:36 才结束），按卡状态数会漏。
+//                 现在这个数由后端 state() 的 runningSessions 决定（解会话日志判出来的），
+//                 前端只数长度；字段缺失才退回按卡状态数。
+//
+// 所以这一节的断言分两半：
+//   ① 老口径该排除的仍然排除（归档 / 没派过 / 待验收但这轮没真在跑）；
+//   ② 新口径独有的：待验收的卡如果真在跑，要算进来；后端不给字段时退回老口径。
 const savedCardsOwned = board.cards.slice()
 const OWNED_CARDS = [
-  // 在板上 + 在做 + 有会话：唯一算数的那个
+  // 在板上 + 在做 + 有会话：老口径也算的那个
   { id: 'x1', title: '正在跑的工人卡', status: 'doing', sessionId: 'session-own01' },
-  // 已归档 + 有会话：不算
+  // 已归档 + 有会话：不算（连看板都不在主列里）
   { id: 'x2', title: '归档了的会话卡', status: 'done', archivedAt: '2026-10-01T00:00:00.000Z', sessionId: 'session-own02' },
-  // 待验收 + 有会话：不算（旧口径会数它，那是这版专门要排除的）
+  // 待验收 + 有会话但**没在跑**：不算。这版专门要排除它——活停了，会话还挂着。
   { id: 'x4', title: '等人验收的卡', status: 'review', sessionId: 'session-own04' },
   // 在做但没有会话：不算（没派出去过的账本卡，永远停在 doing）
   { id: 'x5', title: '在做但没派过的卡', status: 'doing' },
@@ -1972,6 +1989,51 @@ check('收起态：整颗胶囊是「◆ 管家 在跑 1」（旧口径会显示
 check('收起态：胶囊 title 说清有几个工人在跑', 
   String(capsule()?.props?.title ?? '') === '有 1 个工人在跑。点开看板',
   JSON.stringify(capsule()?.props?.title))
+
+// 2026-12-12 的主修点：**待验收的卡如果此刻真在跑，要算进来**。
+// 造一份「x1 在做、x4 待验收，两个会话都活着」的后端返回体——
+// 换成老口径（按卡状态数 doing）这里只会得到 1，而真实情况是 2 个工人在跑。
+// 这就是用户报的那个「面板写 2、实际 3」，只是把差额缩到一张卡。
+const runningCardsWithReview = { ok: true, board: { ...board, cards: OWNED_CARDS }, sessions: [],
+  runningSessions: ['session-own01', 'session-own04'] }
+storage.set('dsh-butler:open', '0')
+globalThis.window.__BUTLER_STANDALONE__ = false
+stateStub = runningCardsWithReview
+states.length = 0
+effectsRun.clear()
+await paint()
+check('收起态：待验收但会话还在跑的，算进去（后端判出 2 个 → 写「在跑 2」，老口径只会写 1）',
+  capsuleCount() !== undefined && text(capsuleCount()) === '在跑 2',
+  JSON.stringify({ capsule: text(capsule()), count: text(capsuleCount()) }))
+check('收起态：同一条数在 title 上也对得上',
+  String(capsule()?.props?.title ?? '') === '有 2 个工人在跑。点开看板',
+  JSON.stringify(capsule()?.props?.title))
+
+// 后端回了字段但**是空数组**：这是「判过了，确实没人跑」的结论，不能退回按卡状态数。
+// 退回去的话 x1 那张在做卡又会被数成 1 个——等于这次修的东西原地转回去。
+storage.set('dsh-butler:open', '0')
+globalThis.window.__BUTLER_STANDALONE__ = false
+stateStub = { ok: true, board: { ...board, cards: OWNED_CARDS }, sessions: [], runningSessions: [] }
+states.length = 0
+effectsRun.clear()
+await paint()
+check('收起态：后端判出 0 个（空数组）时写「空闲」，不许退回按卡状态数出 1',
+  capsuleCount() !== undefined && text(capsuleCount()) === '空闲',
+  JSON.stringify({ capsule: text(capsule()), count: text(capsuleCount()) }))
+
+// 老宿主/还没升级的接口：返回体里压根没有 runningSessions 这个字段。
+// 这时才退回 2026-12-07 那版口径（在板上 + 在做 + 有会话），算出来是 1。
+// 宁可少算一个，也不能因为字段缺失把数字变成 0——0 会被读成「插件坏了」。
+storage.set('dsh-butler:open', '0')
+globalThis.window.__BUTLER_STANDALONE__ = false
+stateStub = { ok: true, board: { ...board, cards: OWNED_CARDS }, sessions: [] }
+states.length = 0
+effectsRun.clear()
+await paint()
+check('收起态：后端不给 runningSessions（老宿主）时退回按卡状态数，仍是「在跑 1」而不是 0',
+  capsuleCount() !== undefined && text(capsuleCount()) === '在跑 1',
+  JSON.stringify({ capsule: text(capsule()), count: text(capsuleCount()) }))
+stateStub = null
 
 // 全归档：一个都不该算，写「空闲」而不是留白（留白读不出是没人跑还是没数据）。
 board.cards = OWNED_CARDS.map((card) => (card.archivedAt
@@ -2023,11 +2085,13 @@ await paint()
 check('恢复原板：胶囊不会再出现（独立窗口形态）', capsule() === undefined)
 check('恢复原板：卡片区标题回到「卡片 ' + LIVE.length + ' 张」',
   liveCountSpan() !== undefined && text(liveCountSpan()) === '卡片 ' + LIVE.length + ' 张', JSON.stringify(text(liveCountSpan())))
-// 真实板上正在跑的：在做 + 有 sessionId 且没归档的那些（c1 在做；c2 待验收不算）。
-// 这里不写死数字，按同一套口径从 LIVE 现算——板换了（example / 真板）也能对上。
+// 真实板上正在跑的：这里数的是桩按老口径推出来的那份 runningSessions
+//（在板上 + 在做 + 有 sessionId）。断言要验的是「面板正确显示后端给的数」，
+// 不是「面板自己会判谁在跑」——判断在 index.js 那边，有自己的套（running-sessions.mjs）。
+// 数字不写死，从 LIVE 现算，板换了（example / 真板）也能对上。
 const expectRunning = LIVE.filter((card) => String(card?.status ?? 'todo') === 'doing'
   && String(card?.sessionId ?? '').trim()).length
-check('恢复原板：「在跑」只数在做且真有会话的（' + expectRunning + ' 个）',
+check('恢复原板：「在跑」显示的是后端给的那份清单（' + expectRunning + ' 个）',
   runningCountSpan() !== undefined
   && text(runningCountSpan()) === (expectRunning > 0 ? '在跑 ' + expectRunning + ' 个' : '空闲'),
   JSON.stringify({ shown: text(runningCountSpan()), expect: expectRunning }))

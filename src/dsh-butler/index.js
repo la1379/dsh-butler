@@ -829,6 +829,108 @@ export async function readSessionVerdict(file, options = {}) {
   return { state: 'running', liveness: livenessOf('session-running'), why: '日志里没有轮次事件', text, idleMs, lastActivityAt }
 }
 
+// 「可能有工人在跑」的两档状态。别的状态（done / blocked / todo）就算会话还挂着，
+// 那也是错位：活已经收了或者压根没人在干，不该拖慢面板那 10 秒一次的轮询。
+const RUNNING_CANDIDATE_STATUS = new Set(['doing', 'review'])
+
+/**
+ * 「现在到底有几个工人在跑」——按**会话**判，不按卡的状态判。
+ *
+ * 为什么不能按卡状态数（2026-12-12 用户报的现场，面板写「在跑 2」实际 3 个会话活着）：
+ * 工人自己会 `move <卡> review`（工人守则就是这么教它的），推完 review 它还会接着
+ * 跑几分钟收尾——c109 就是这么跑的：19:55:40 推 review，19:58:36 才 turn/end。
+ * 那三分钟里卡是 review、会话还活着，按 `status === 'doing'` 数就少算一个。
+ * 「卡在做」是人在账本上的记号，「工人在跑」是机器此刻的状态，本来就是两件事。
+ *
+ * 数据不用另读一遍盘：state() 里 collectSessions 已经把会话目录扫过一遍，
+ * 每条的 file / mtime 都在手上。两把筛子，先便宜后贵：
+ *   1. 只有 doing / review 的卡可能在跑（见 RUNNING_CANDIDATE_STATUS）
+ *   2. 会话日志 mtime 超过 staleMs（默认 30 分钟）的直接跳过，**连尾巴都不读**——
+ *      跑着的会话每个 step 都在追加日志，mtime 一定是新的；一个 stat 就能砍掉绝大多数
+ * 剩下的才 readSessionVerdict 去解日志尾巴。面板 10 秒轮询一次，不考虑这个代价，
+ * 卡一多整个 state() 就会慢到肉眼可见（实测 23 张卡全判一轮 380~460 ms，
+ * 读 9.9 MB 尾巴；筛完只剩 1 张、0.5 MB）。
+ *
+ * 兜底：一个候选都对不上会话记录（宿主没给 sessions / 会话目录读不到 / 老宿主）
+ * 时退回老口径（在做 + 有会话），并让 source 说出来。数字突然变 0 比少算一个
+ * 更容易被当成插件坏了。
+ *
+ * @param {Array<object>} cards     板上的卡（含归档卡也没关系，这里按 archivedAt 剔掉）
+ * @param {Array<object>} sessions  collectSessions 的结果（id / file / mtime）
+ * @param {{nowMs?: number, staleMs?: number, statuses?: Set<string>|null, skipStaleMtime?: boolean}} [options]
+ *        statuses / skipStaleMtime 是给测试量「筛子值多少」用的开关，正常运行别传。
+ * @returns {Promise<{sessions: string[], source: 'verdict'|'status', candidates: number, read: number}>}
+ */
+export async function collectRunningSessions(cards, sessions, options = {}) {
+  const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now()
+  const staleMs = Number.isFinite(Number(options.staleMs)) && Number(options.staleMs) > 0
+    ? Number(options.staleMs)
+    : SETTLE_STALE_MS
+  const statuses = options.statuses === null
+    ? null
+    : (options.statuses instanceof Set ? options.statuses : RUNNING_CANDIDATE_STATUS)
+  const skipStaleMtime = options.skipStaleMtime !== false
+
+  // 会话索引：目录名可能是裸 uuid 也可能是 session-<uuid>，两种写法都登记（卡上两种都见过）。
+  const byId = new Map()
+  for (const session of Array.isArray(sessions) ? sessions : []) {
+    if (!session || !session.id) continue
+    byId.set(session.id, session)
+    byId.set('session-' + normalizeSessionId(session.id), session)
+    byId.set(normalizeSessionId(session.id), session)
+  }
+
+  const candidates = (Array.isArray(cards) ? cards : []).filter((card) => card && typeof card === 'object'
+    && !card.archivedAt
+    && String(card.sessionId ?? '').trim()
+    && (statuses === null || statuses.has(String(card.status ?? 'todo'))))
+
+  const running = []
+  const seen = new Set()
+  let read = 0
+  let resolved = 0
+  for (const card of candidates) {
+    const session = byId.get(String(card.sessionId))
+    if (!session || !session.file) continue
+    resolved += 1
+    // 第二把筛子：日志这么久没动过的会话不可能还在跑。这里省掉的是整次解压。
+    if (skipStaleMtime && Number.isFinite(session.mtime) && session.mtime > 0
+      && nowMs - session.mtime > staleMs) continue
+    // 派出时刻用来算「刚派出去的宽限」：没记 dispatchedAt 的老卡传 0，退回只看 mtime。
+    const dispatchedAtMs = Date.parse(String(card.dispatchedAt ?? ''))
+    read += 1
+    let verdict
+    try {
+      verdict = await readSessionVerdict(session.file, {
+        nowMs,
+        staleMs,
+        startedAt: Number.isFinite(dispatchedAtMs) ? dispatchedAtMs : 0,
+        sessionId: String(card.sessionId),
+      })
+    } catch {
+      // 读不出来就当没在跑——这是「数数」不是「结账」，宁可少算一个也不要把它数成活的。
+      continue
+    }
+    if (verdict?.state !== 'running') continue
+    const id = String(card.sessionId)
+    if (seen.has(id)) continue
+    seen.add(id)
+    running.push(id)
+  }
+
+  // 候选一个都对不上会话记录：判不了，退回老口径（在做 + 有会话）。
+  if (candidates.length > 0 && resolved === 0) {
+    return {
+      sessions: candidates.filter((card) => String(card.status ?? 'todo') === 'doing')
+        .map((card) => String(card.sessionId)),
+      source: 'status',
+      candidates: candidates.length,
+      read,
+    }
+  }
+  return { sessions: running, source: 'verdict', candidates: candidates.length, read }
+}
+
 /** 解析一段可能是 JSON 字符串的入参；解不开就返回 null（不抛） */
 function parseMaybeJson(value) {
   if (value && typeof value === 'object') return value
@@ -2345,7 +2447,9 @@ export function apply(ctx, rawConfig = {}) {
     result.agentPresetsError = presets.ok ? '' : presets.error
 
     if (!boardPath) {
-      return { ...result, ok: false, error: 'boardPath 未配置', board: null, sessions: [] }
+      return {
+        ...result, ok: false, error: 'boardPath 未配置', board: null, sessions: [], runningSessions: [], runningSessionsSource: 'status',
+      }
     }
     let loaded
     try {
@@ -2440,6 +2544,14 @@ export function apply(ctx, rawConfig = {}) {
     const owned = new Set(cards.filter((card) => card.session).map((card) => card.session.id))
     result.board = { ...result.board, cards }
     result.sessions = sessions
+    // 「在跑 N」的真相在这里（2026-12-12 改）：按会话判，不按卡状态判。
+    // 口径和为什么要两把筛子都在 collectRunningSessions 的注释里，这里只说代价：
+    // state() 是面板 10 秒一次轮询的接口，所以只读 doing/review 且日志还热的那几张。
+    const running = await collectRunningSessions(cards, sessions, { nowMs })
+    result.runningSessions = running.sessions
+    // source 一并回：'status' 表示退回老口径了（宿主给不了会话清单），
+    // 面板/CLI 要能说出「这个数是按状态数的」而不是干瞪眼。
+    result.runningSessionsSource = running.source
     result.ownedCount = owned.size
     result.otherCount = Math.max(0, sessions.length - owned.size)
     result.now = Date.now()
