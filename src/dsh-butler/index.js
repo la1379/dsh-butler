@@ -1,6 +1,6 @@
 import { spawn as spawnProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -314,6 +314,85 @@ export async function readArchivedSessionIds() {
   } catch {
     return new Set()
   }
+}
+
+/**
+ * 会话投影缓存目录。宿主的 sessionController 每次请求都会把「这个会话现在用的模型」
+ * 落到 `modelSelection.val.lastUsed` 里，我们**只读**它，绝不解 zstd 会话日志。
+ */
+function sessionProjCacheDir() {
+  return join(dshHome(), 'storages', 'session_projcache', 'sessions')
+}
+
+/**
+ * 读一个工人会话**上一次落盘的模型选择**。
+ *
+ * 为什么要说「上一次」：这个值来自 projcache 的 `modelSelection.val.lastUsed`，
+ * 是宿主处理完一次模型请求才写进去的。派卡那一瞬间会话还没跑过任何一轮，
+ * 所以这里读到的一定是**上一次**的值（新会话就是读不到）。
+ * 读不到就当不知道（返回 null），绝不猜——猜出来的模型名进了面板，
+ * 用户会当成账看，那比什么都不显示坏得多。
+ *
+ * 容错：文件不存在 / 两种命名都没有 / JSON 坏了 / 字段缺失，一律返回 null。
+ * 这是「显示」用的数据，不是账，读坏了只能少显示一条。
+ */
+export async function readSessionModelSelection(sessionId, options = {}) {
+  const id = normalizeSessionId(sessionId)
+  if (!id) return null
+  const dir = options.dir || sessionProjCacheDir()
+  // 目录名两种写法都见过（session-<uuid> 和裸 uuid），两种都试一遍。
+  for (const name of ['session-' + id + '.json', id + '.json']) {
+    let data
+    try {
+      data = JSON.parse(await readFile(join(dir, name), 'utf8'))
+    } catch {
+      continue
+    }
+    const lastUsed = data?.record?.rows?.modelSelection?.val?.lastUsed
+    const provider = clean(lastUsed?.provider)
+    const model = clean(lastUsed?.model)
+    if (!provider || !model) continue
+    return { provider, model, reasoningEffort: clean(lastUsed?.reasoningEffort) || '' }
+  }
+  return null
+}
+
+/**
+ * 卡号 → 这个工人**上一次**实际用的模型（`{ provider, model, reasoningEffort }`）。
+ *
+ * 只算「真派的、还在做或待验收的、没归档的」卡：面板上「在跑 N」旁边要用的正是这一批，
+ * 而 state 是 10 秒一次轮询的接口，不适合把整板的卡都读一遍。
+ * 读不到某张卡就**不放进结果里**（而不是放一个空对象），面板据此显示「不知道」。
+ */
+export async function collectDispatchModels(cards, options = {}) {
+  const out = {}
+  const dir = options.dir || sessionProjCacheDir()
+  for (const card of Array.isArray(cards) ? cards : []) {
+    if (!card || typeof card !== 'object' || card.archivedAt) continue
+    const cardId = clean(card.id)
+    const sessionId = clean(card.sessionId)
+    if (!cardId || !sessionId) continue
+    const status = String(card.status ?? 'todo')
+    if (status !== 'doing' && status !== 'review') continue
+    const selection = await readSessionModelSelection(sessionId, { dir })
+    if (selection) out[cardId] = selection
+  }
+  return out
+}
+
+/**
+ * 解析 `provider/model` 写法。模型名里带斜杠的情况（网关转发的 id）按**第一个**
+ * 斜杠切：后面的整段都算模型名，这样才留得住 `anthropic/claude-x` 这种 id。
+ * 写错（没有斜杠 / 斜杠在头尾）返回 null，由调用方报错，别猜。
+ */
+export function parseModelSpec(value) {
+  const raw = clean(value)
+  const cut = raw.indexOf('/')
+  if (cut <= 0 || cut === raw.length - 1) return null
+  const provider = raw.slice(0, cut).trim()
+  const model = raw.slice(cut + 1).trim()
+  if (!provider || !model) return null
+  return { provider, model }
 }
 
 /**
@@ -2102,6 +2181,27 @@ export function apply(ctx, rawConfig = {}) {
     return null
   }
 
+  // 软注入的 agentDefaultModel，只给「派卡临时换模型、事后把全局默认还回去」用。
+  //
+  // 为什么需要它：宿主 `session/selectModel` 的实现里有一句
+  // `agentDefaultModel.saveSelection(selected)`——它会顺手把**用户全局的默认模型**
+  // 也改成这次派卡选的那个。用户在切模型的时候被插件悄悄改设置，比模型漂移更难受，
+  // 所以调之前存原值、调完立刻写回（见 dispatch 里 selectModel 那段）。
+  // 拿不到这个服务就不还（老宿主 / 服务没起来），也不因此拦派卡。
+  const getAgentDefaultModel = () => {
+    try {
+      const direct = ctx.agentDefaultModel
+      if (direct) return direct
+    } catch { /* 未注入或未就绪 */ }
+    try {
+      if (typeof ctx.get === 'function') {
+        const viaGet = ctx.get('agentDefaultModel')
+        if (viaGet) return viaGet
+      }
+    } catch { /* 同上 */ }
+    return null
+  }
+
   // 软注入的 schedule 服务，只给「巡卡提醒」用（2026-12-07）。
   //
   // 为什么不写进 export const inject：那是硬依赖，老宿主没有 schedule 时
@@ -2207,6 +2307,45 @@ export function apply(ctx, rawConfig = {}) {
       }
     } catch { /* 同上 */ }
     return null
+  }
+
+  /**
+   * 列出宿主当前的模型清单：`[{ id, name, models:[{ id, name }] }]`。
+   *
+   * **不抛**，形状跟 listAgentPresets 对齐：服务不可用/读清单抛错都返回
+   * `{ ok:false, error, providers: [] }`，由调用方决定是「拦下这次派卡」还是「照常派、
+   * 退回老行为」。也不缓存——catalog 会随用户切模型/装 provider 变，缓存一份就等于
+   * 「改了配置面板还显示旧的」。
+   *
+   * 故意**不**调 `resolveModelInfo` 去取 reasoning efforts：面板下拉只需要 id 和名字，
+   * 而 state 是 10 秒一次的轮询接口，每个模型多打一次 IPC 不值。
+   */
+  const listModelCatalog = async () => {
+    const svc = getLlm()
+    if (!svc || typeof svc.listProviders !== 'function' || typeof svc.listModels !== 'function') {
+      return { ok: false, error: 'llm 服务不可用', providers: [] }
+    }
+    let rawProviders
+    try {
+      rawProviders = await svc.listProviders()
+    } catch (error) {
+      return { ok: false, error: '读模型清单失败：' + (error?.message ?? error), providers: [] }
+    }
+    const providers = []
+    for (const item of Array.isArray(rawProviders) ? rawProviders : []) {
+      const id = clean(item?.id)
+      if (!id) continue
+      let models = []
+      try {
+        const rawModels = await svc.listModels(id)
+        models = (Array.isArray(rawModels) ? rawModels : [])
+          .map((model) => ({ id: clean(model?.id), name: clean(model?.name) || clean(model?.id) }))
+          .filter((model) => model.id)
+      } catch { models = [] }
+      providers.push({ id, name: clean(item?.name) || id, models })
+    }
+    if (!providers.length) return { ok: false, error: '宿主没报出任何 provider', providers: [] }
+    return { ok: true, error: '', providers }
   }
 
   // 板所在目录 = 用户工作区（board.json / 开机词 / 工人守则 / project.md 都在这）。
@@ -2445,6 +2584,11 @@ export function apply(ctx, rawConfig = {}) {
     const presets = await listAgentPresets()
     result.agentPresets = presets.presets
     result.agentPresetsError = presets.ok ? '' : presets.error
+    // 模型清单同理：面板派卡时给下拉，默认项「跟宿主默认」= 不传 --model。
+    // 拿不到（老宿主 / llm 没装）就空数组 + 原因，面板把下拉置灰，派卡行为退回老样子。
+    const catalog = await listModelCatalog()
+    result.modelCatalog = catalog.providers
+    result.modelCatalogError = catalog.ok ? '' : catalog.error
 
     if (!boardPath) {
       return {
@@ -2554,6 +2698,10 @@ export function apply(ctx, rawConfig = {}) {
     result.runningSessionsSource = running.source
     result.ownedCount = owned.size
     result.otherCount = Math.max(0, sessions.length - owned.size)
+    // 每张在跑的卡「用的哪个模型」：读的是那个工人会话 projcache 里**上一次**落盘的
+    // lastUsed（宿主处理完一轮请求才写），所以是「上次落盘的」不是「此刻的」。
+    // 只查 doing/review 那几张，读不到就不给键，面板据此显示「不知道」。
+    result.dispatchModels = await collectDispatchModels(cards)
     result.now = Date.now()
     return result
   }
@@ -2891,7 +3039,12 @@ export function apply(ctx, rawConfig = {}) {
   //
   // presetFromBody：同上，这一次派卡临时指定的 agentPreset（CLI 的 --preset），
   // 优过卡上的 card.agentPreset，同样不写回卡。
-  const dispatch = async (cardId, req, permissionFromBody, presetFromBody) => {
+  //
+  // modelFromBody：同上，这一次派卡临时指定用哪个模型（CLI 的 `--model provider/model`）。
+  // **不写回卡**、**不碰 profile 配置**，只对这一个会话生效一次。
+  // 为什么不做成「卡上带模型」：模型是环境属性（catalog 随 provider 增减、用户切模型），
+  // 卡是任务属性；把两者焊死，用户一切模型卡就报错，那时插件会显得在跟用户对着干。
+  const dispatch = async (cardId, req, permissionFromBody, presetFromBody, modelFromBody) => {
     const { ws, boardPath, workspaceCwd } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
     const controller = getSessionController()
     if (!controller) return { ok: false, error: 'sessionController 不可用' }
@@ -3047,6 +3200,54 @@ export function apply(ctx, rawConfig = {}) {
         }
       }
 
+      // 模型（2026-12-12）：`--model provider/model` 只对这一次派卡生效。
+      //
+      // 两件不同的事，别混：
+      // 1. **可见**：工人到底用的哪个模型，从 projcache 的 lastUsed 读（state 里回），
+      //    不靠这里。这一段的职责只是「这次指定」。
+      // 2. **校验必须在建会话之前**：`create` 已经把会话造出来了，再拿一个不存在的
+      //    provider/model 去 `selectModel`，宿主会拒，而我们手上就留了一个建好却没派活、
+      //    卡上也没记 sessionId 的野会话——面板上看不见，它却占着工作区资源。
+      //    所以先查清单，值不对直接返回，一个字都没造。
+      //
+      // 老宿主 / llm 服务拿不到清单：**放行、不带模型、只在报告里说一句**，
+      // 跟 agentPreset 的三层降级一个套路（拦下来等于「装新版插件就派不出卡」）。
+      let appliedModel = null
+      let modelNote = ''
+      const bodyModel = clean(modelFromBody)
+      if (bodyModel) {
+        const parsedModel = parseModelSpec(bodyModel)
+        if (!parsedModel) {
+          return {
+            ok: false,
+            error: '--model 的写法不对：' + bodyModel + '。应该是 provider/model，例如 llamacpp/qwen3-8b。',
+          }
+        }
+        const catalog = await listModelCatalog()
+        if (!catalog.ok) {
+          modelNote = catalog.error + '（这次没指定模型，按宿主默认模型跑）'
+        } else {
+          const providerEntry = catalog.providers.find((item) => item.id === parsedModel.provider)
+          const availableProviders = catalog.providers.map((item) => item.id).join(' / ')
+          if (!providerEntry) {
+            return {
+              ok: false,
+              error: '--model 里的 provider 不在清单里：' + parsedModel.provider + '。可用 provider：' + availableProviders,
+            }
+          }
+          const knownModels = providerEntry.models.map((item) => item.id)
+          if (!knownModels.includes(parsedModel.model)) {
+            const availableModels = knownModels.length ? knownModels.join(' / ') : '（这个 provider 没报出任何模型）'
+            return {
+              ok: false,
+              error: '--model 里的模型不在清单里：' + parsedModel.model + '。'
+                + providerEntry.id + ' 可用的模型：' + availableModels,
+            }
+          }
+          appliedModel = parsedModel
+        }
+      }
+
       // 硬闸门（2026-12-12）：**卡正文为空就不许派。**
       //
       // 病根实测：以前这里 `card.prompt || workerFallbackBody(card)` 会兜一句
@@ -3099,6 +3300,61 @@ export function apply(ctx, rawConfig = {}) {
       // 兜底权限档没设上时的原因（空 = 没出问题）。写在下面 prompt 之后，
       // 跟卡一起落盘，让面板/人看得见「这次其实没在目标权限下跑」。
       let fallbackPermissionSkipped = ''
+
+      // 真正换模型：`session/selectModel`（service sessionController）。
+      //
+      // 为什么不能用 `create({ model })`：SessionCreateRequest 的 schema 只有
+      // workspaceId / cwd / sessionId / agentPreset 四个键，strict codec 是
+      // additionalProperties: false，多塞一个 provider/model 会被宿主直接拒。
+      //
+      // 顺序是 create → selectModel → 还原全局默认 → prompt：
+      // selectModel 只对「下一个请求」生效（selectForNextRequest），所以必须在
+      // prompt 之前调；还原全局默认只是改设置，放 prompt 之前之后都行，
+      // 但早还原早安全——万一 prompt 抛了，设置也已经回原样了。
+      //
+      // **副作用要处理**：宿主那版 selectModel 末尾有一句
+      // `agentDefaultModel.saveSelection(selected)`，会把用户**全局默认模型**
+      // 也改成这次选的那个。用户在切模型时被插件悄悄改设置，比模型漂移更难受。
+      // 所以先读原值，调完立刻写回；写回失败要 console.warn 一行说清，别静默。
+      if (appliedModel) {
+        const defaults = getAgentDefaultModel()
+        let previousSelection = null
+        try {
+          if (defaults && typeof defaults.currentSelection === 'function') {
+            previousSelection = defaults.currentSelection()
+          }
+        } catch (error) {
+          console.warn('[dsh-butler] 读全局默认模型失败，这次换模型后无法还原：', error?.message ?? error)
+          previousSelection = null
+        }
+        try {
+          await controller.selectModel({
+            sessionId,
+            provider: appliedModel.provider,
+            model: appliedModel.model,
+          })
+        } catch (error) {
+          // 会话已经建出来了，这时不该装没事继续跑：工人会用**不是我指定的**模型干活，
+          // 而卡上记的 sessionId 又确实是这个会话。照旧返回但把 sessionId 带上，
+          // 让调用方/人能去收尸。
+          return {
+            ok: false,
+            error: '会话建好了但换模型失败：' + (error?.message ?? error),
+            sessionId,
+          }
+        }
+        if (previousSelection && defaults && typeof defaults.saveSelection === 'function') {
+          try {
+            await defaults.saveSelection(previousSelection)
+          } catch (error) {
+            // 写回失败 = 用户的全局默认已经被这次派卡改掉了。这条必须能看见。
+            console.warn(
+              '[dsh-butler] 全局默认模型没能还原成 ' + previousSelection.provider + '/' + previousSelection.model
+              + '，请手动检查设置：', error?.message ?? error,
+            )
+          }
+        }
+      }
 
       // 权限档在 prompt 之前设好：会话收到第一条消息时就已经在该有的权限里，
       // 不用「先被沙箱挡住 → 提审批 → 等自动批」这一圈（那圈里它可能已经走偏）。
@@ -3198,6 +3454,11 @@ export function apply(ctx, rawConfig = {}) {
         agentPreset: appliedPreset || null,
         // 预设有值但宿主没这个服务/清单读不到时的原因（不挡派卡，只提示）。
         agentPresetNote: presetNote || null,
+        // 这一趟实际换上去的模型（`provider/model`，空 = 没指定，跟宿主默认）。
+        // 回的是**真正调成功的那个**，不是想要的那个：清单拿不到时这里是 null，
+        // 配上 modelNote 人一眼能看出「--model 写了但这次没用上」。
+        model: appliedModel ? appliedModel.provider + '/' + appliedModel.model : null,
+        modelNote: modelNote || null,
       }
     })
   }
@@ -5349,7 +5610,8 @@ export function apply(ctx, rawConfig = {}) {
             const body = await readBody(req)
             // 面板/CLI 都可以在 body 里带一次性权限档（不写回卡），见 dispatch 开头。
             // --preset 同理：这一次派卡临时换个预设，也不写回卡。
-            json(res, 200, await dispatch(String(body.cardId ?? ''), req, body.permission, body.agentPreset))
+            // --model 同理：这一次派卡临时指定模型（`provider/model`），也不写回卡。
+            json(res, 200, await dispatch(String(body.cardId ?? ''), req, body.permission, body.agentPreset, body.model))
             return
           }
           if (action === 'say' && req.method === 'POST') {
@@ -5617,7 +5879,8 @@ export function apply(ctx, rawConfig = {}) {
           // dispatch 自己读 req.url 里的 ws（req.url 已含 query），这里原样透传。
           // body.permission 是这一次派卡的一次性权限档（CLI --permission），优先于卡上的。
           // body.agentPreset 同理（CLI --preset），也优先于卡上的 agentPreset。
-          const result = await dispatch(cardId, req, body.permission, body.agentPreset)
+          // body.model 同理（CLI --model），只对这一次生效，不写回卡。
+          const result = await dispatch(cardId, req, body.permission, body.agentPreset, body.model)
           json(res, result.ok ? 200 : 500, result)
         } catch (error) {
           json(res, 500, { ok: false, error: String(error?.message ?? error) })

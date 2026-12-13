@@ -1957,7 +1957,7 @@ async function main() {
       // 走 /butler/local/dispatch，不是 /butler/api/dispatch——后者有 fence，CLI 过不去。
       const cardId = rest[0]
       if (!cardId) {
-        console.error('用法: butler-cli.mjs dispatch <cardId> [--port <端口>] [--ws <工作区路径>] [--permission <权限档>] [--preset <预设id>]')
+        console.error('用法: butler-cli.mjs dispatch <cardId> [--port <端口>] [--ws <工作区路径>] [--permission <权限档>] [--preset <预设id>] [--model <provider/model>]')
         // 只设 exitCode 不调 process.exit：Windows 上 exit 撞 libuv 会崩（-1073740791）。
         process.exitCode = 2
         return
@@ -1994,6 +1994,28 @@ async function main() {
         }
         body.agentPreset = rawPreset
       }
+      // 临时的模型（CLI --model provider/model）：只对这一次派卡生效，**不写回卡**。
+      //
+      // 为什么只查「有个斜杠、两头都不空」而**不查清单**：可用模型清单在宿主手里
+      // （ctx.llm.listProviders / listModels），把清单一字不差抄进 CLI 就等于
+      // 「宿主装个 provider，CLI 得跟着改一版」，而 CLI 那份还是逐字同步的副本。
+      // 真正在不在清单里由插件在**建会话之前**拦（那边拿得到清单），报错里带可用清单。
+      // 这里只挡明显写错的形状，省一趟网络请求。
+      if (flags.model !== undefined) {
+        const rawModel = typeof flags.model === 'string' ? flags.model.trim() : ''
+        if (!rawModel) {
+          console.error('--model 要给值，写法是 provider/model，例如 buddy/glm-5.4')
+          process.exitCode = 1
+          return
+        }
+        const cut = rawModel.indexOf('/')
+        if (cut <= 0 || cut === rawModel.length - 1) {
+          console.error('--model 的写法不对：' + rawModel + '。应该是 provider/model，例如 buddy/glm-5.4')
+          process.exitCode = 1
+          return
+        }
+        body.model = rawModel
+      }
       const r = await postLocal('dispatch', body, flags)
       if (r.ok) {
         // 把目标工作区一起打出来（2026-11 加）。理由：这张卡派到哪个工作区去干活，
@@ -2009,6 +2031,11 @@ async function main() {
         if (presetBack) console.log(`  预设：${presetBack}`)
         // 宿主没有 agentPresets 服务时插件不拦派卡，但要说一句，免得以为预设生效了。
         if (r.data?.agentPresetNote) console.log(`  预设没生效：${r.data.agentPresetNote}`)
+        // 模型回执：这次真换成了哪个模型（空 = 没指定，工人跑的是宿主默认模型）。
+        // 跟预设回执一个道理——不显示的话，「--model 生没生效」只能靠翻会话才知道。
+        const modelBack = r.data?.model
+        if (modelBack) console.log(`  模型：${modelBack}（派完已把全局默认模型还原）`)
+        if (r.data?.modelNote) console.log(`  模型没指定上：${r.data.modelNote}`)
       } else {
         console.error('派卡失败：' + (r.error || r.data?.error || r.status))
         process.exitCode = 1

@@ -2097,6 +2097,158 @@ check('恢复原板：「在跑」显示的是后端给的那份清单（' + exp
   JSON.stringify({ shown: text(runningCountSpan()), expect: expectRunning }))
 
 // ————————————————————————————————————————————————
+// 二十点五、派卡时的模型（c115）：看得见 + 单次可覆盖
+// ————————————————————————————————————————————————
+// 口径：后端 state() 回 dispatchModels（卡号 → 上次落盘的 {provider, model}）和
+// modelCatalog（[{id, name, models:[{id, name}]}]）。面板只负责显示、把选中的带出去，
+// 「这个模型存不存在」由后端在建会话之前拦——这里不验那个。
+const MODEL_CARDS = [
+  { id: 'm1', title: '跑着的工人甲', status: 'doing', sessionId: 'session-mod01', prompt: '干点活' },
+  { id: 'm2', title: '跑着的工人乙', status: 'review', sessionId: 'session-mod02', prompt: '干点活' },
+  // m3 在跑但后端一个模型都没读到（刚派出去还没开口的新会话就是这样）：
+  // 面板要不吭声，不能自己填一个「默认」上去。
+  { id: 'm3', title: '还没开口的工人', status: 'doing', sessionId: 'session-mod03', prompt: '干点活' },
+  { id: 'm4', title: '要派出去的模型卡', status: 'todo', prompt: '这条卡要派出去' },
+]
+const MODEL_CATALOG = [
+  { id: 'buddy', name: 'Buddy', models: [{ id: 'glm-5.4', name: 'GLM 5.4' }, { id: 'deepseek-v4.1-flash', name: '' }] },
+  { id: 'llamacpp', name: 'llama.cpp', models: [{ id: 'qwen3-8b', name: '' }] },
+]
+const modelState = (over = {}) => ({
+  ok: true,
+  board: { ...board, cards: MODEL_CARDS },
+  sessions: [],
+  runningSessions: ['session-mod01', 'session-mod02', 'session-mod03'],
+  dispatchModels: {
+    m1: { provider: 'buddy', model: 'glm-5.4', reasoningEffort: 'high' },
+    m2: { provider: 'buddy', model: 'deepseek-v4.1-flash', reasoningEffort: '' },
+  },
+  modelCatalog: MODEL_CATALOG,
+  modelCatalogError: '',
+  agentPresets: [],
+  agentPresetsError: '',
+  ...over,
+})
+const bootModelBoard = async (stub) => {
+  board.cards = MODEL_CARDS
+  stateStub = stub ?? modelState()
+  globalThis.window.__BUTLER_STANDALONE__ = true
+  storage.set('dsh-butler:status', 'all')
+  storage.delete('dsh-butler:open')
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+}
+await bootModelBoard()
+
+// 「在跑」旁边那串模型：按 runningSessions 的顺序对卡，读不到模型的（m3）不占位。
+const runningModelSpan = () => nodes().find((n) => n.props?.key === '__runningmodels')
+check('在跑人数还是 3（模型没读到的那张也照算）',
+  runningCountSpan() !== undefined && text(runningCountSpan()) === '在跑 3 个',
+  JSON.stringify(text(runningCountSpan())))
+check('在跑旁边摊出每张卡用的模型（c115：m1 glm-5.4 / m2 deepseek-v4.1-flash）',
+  runningModelSpan() !== undefined && text(runningModelSpan()) === 'm1 glm-5.4 / m2 deepseek-v4.1-flash',
+  JSON.stringify(text(runningModelSpan())))
+check('读不到模型的那张（m3）不占位、也不写成默认',
+  runningModelSpan() !== undefined && !text(runningModelSpan()).includes('m3'),
+  JSON.stringify(text(runningModelSpan())))
+check('模型串的 title 说清是「上一次落盘」不是此刻',
+  String(runningModelSpan()?.props?.title ?? '').includes('上一次落盘'),
+  JSON.stringify(runningModelSpan()?.props?.title))
+check('有模型的卡在卡面上也标出来了（m1 那行写着 glm-5.4）',
+  walk(rowOfTitle('跑着的工人甲')).some((n) => n.type === 'span' && text(n) === 'glm-5.4'),
+  JSON.stringify(walk(rowOfTitle('跑着的工人甲')).map(text).slice(0, 14)))
+check('卡面那格的 title 带 provider/model 全文 + 说清读的是 lastUsed',
+  (() => {
+    const span = walk(rowOfTitle('跑着的工人甲')).find((n) => n.type === 'span' && text(n) === 'glm-5.4')
+    const title = String(span?.props?.title ?? '')
+    return title.includes('buddy/glm-5.4') && title.includes('lastUsed')
+  })(),
+  JSON.stringify(walk(rowOfTitle('跑着的工人甲')).find((n) => n.type === 'span' && text(n) === 'glm-5.4')?.props?.title))
+check('读不到模型的卡卡面上不出「未知」这种假信息',
+  !walk(rowOfTitle('还没开口的工人')).some((n) => n.type === 'span' && text(n) === '未知'),
+  JSON.stringify(walk(rowOfTitle('还没开口的工人')).map(text)))
+
+// 后端一个模型都没读到（老宿主 / projcache 都没有）：整条不渲染。
+await bootModelBoard(modelState({ dispatchModels: {} }))
+check('dispatchModels 为空时不在「在跑」旁边硬塞一行模型',
+  runningModelSpan() === undefined && text(runningCountSpan()) === '在跑 3 个',
+  JSON.stringify({ model: runningModelSpan() === undefined, count: text(runningCountSpan()) }))
+
+// —— 派卡预览：模型下拉 ——
+await bootModelBoard()
+requests.length = 0
+await act(() => dispatchBtnOf(rowOfTitle('要派出去的模型卡')).props.onClick())
+const modelRow = () => rowOfTitle('要派出去的模型卡')
+const modelSelect = () => walk(modelRow()).find((n) => n.type === 'select'
+  && String(n.props?.title ?? '').includes('这一次派卡用哪个模型'))
+const optionNodes = (node) => (node ? walk(node).filter((n) => n.type === 'option') : [])
+check('审阅区里有模型下拉（派卡那一刻能选，c115）', modelSelect() !== undefined,
+  JSON.stringify(walk(modelRow()).filter((n) => n.type === 'select').map((n) => n.props?.title)))
+check('模型下拉第一项是「（跟宿主默认）」，值是空串',
+  optionNodes(modelSelect()).length > 0 && optionNodes(modelSelect())[0].props?.value === ''
+  && text(optionNodes(modelSelect())[0]).includes('跟宿主默认'),
+  JSON.stringify(optionNodes(modelSelect()).map((n) => [n.props?.value, text(n)])))
+check('下拉按 provider 分组（两个 optgroup，label 是 provider 名）', (() => {
+  const groups = modelSelect() ? walk(modelSelect()).filter((n) => n.type === 'optgroup') : []
+  return groups.length === 2 && groups.map((g) => g.props?.label).join(',') === 'Buddy,llama.cpp'
+})(), JSON.stringify(modelSelect() ? walk(modelSelect()).filter((n) => n.type === 'optgroup').map((g) => g.props?.label) : []))
+check('选项的值是 provider/model（宿主要的那串）',
+  optionNodes(modelSelect()).map((n) => String(n.props?.value ?? '')).join(',')
+    === ',buddy/glm-5.4,buddy/deepseek-v4.1-flash,llamacpp/qwen3-8b',
+  JSON.stringify(optionNodes(modelSelect()).map((n) => n.props?.value)))
+check('下拉下面说清「只对这一次生效，不存进卡里」',
+  text(modelRow()).includes('只对这一次生效，不存进卡里'))
+
+// 不选（跟宿主默认）：dispatch body 里一个 model 键都不该有（跟老行为逐字节一样）。
+requests.length = 0
+await act(() => previewGoBtn().props.onClick())
+const defaultDispatch = lastPost('dispatch')
+check('不选模型时 dispatch body 只有 cardId（老行为不变）',
+  Object.keys(defaultDispatch?.body ?? {}).join(',') === 'cardId',
+  JSON.stringify(defaultDispatch?.body))
+
+// 选一个：dispatch body 带 model，而且卡上不许长出 model 字段。
+requests.length = 0
+await act(() => dispatchBtnOf(rowOfTitle('要派出去的模型卡')).props.onClick())
+await act(() => modelSelect().props.onChange({ target: { value: 'llamacpp/qwen3-8b' } }))
+check('选完下拉的值跟上了', modelSelect()?.props?.value === 'llamacpp/qwen3-8b',
+  JSON.stringify(modelSelect()?.props?.value))
+requests.length = 0
+await act(() => previewGoBtn().props.onClick())
+const modelDispatch = lastPost('dispatch')
+const modelBoard = lastPost('board')
+check('选了模型：dispatch body 带 cardId + model=llamacpp/qwen3-8b',
+  modelDispatch?.body?.cardId === 'm4' && modelDispatch?.body?.model === 'llamacpp/qwen3-8b',
+  JSON.stringify(modelDispatch?.body))
+check('模型不写回卡（存卡的 body 里 m4 没有 model 字段）',
+  modelBoard?.body?.cards?.find((card) => card.id === 'm4')?.model === undefined,
+  JSON.stringify(modelBoard?.body?.cards?.find((card) => card.id === 'm4')))
+
+// 宿主没给清单（老宿主 / llm 服务不可用）：不给空下拉，明说一句，照样能派。
+await bootModelBoard(modelState({ modelCatalog: [], modelCatalogError: 'llm 服务不可用' }))
+await act(() => dispatchBtnOf(rowOfTitle('要派出去的模型卡')).props.onClick())
+check('读不到模型清单时不出空下拉（出了点了也没反应）',
+  walk(modelRow()).find((n) => n.type === 'select'
+    && String(n.props?.title ?? '').includes('这一次派卡用哪个模型')) === undefined,
+  JSON.stringify(walk(modelRow()).filter((n) => n.type === 'select').map((n) => n.props?.title)))
+check('读不到清单时明说一句，并说这次按宿主默认跑',
+  text(modelRow()).includes('宿主没给模型清单') && text(modelRow()).includes('按宿主默认模型跑'),
+  JSON.stringify(text(modelRow()).slice(-200)))
+requests.length = 0
+await act(() => buttonOf('取消').props.onClick())
+check('读不到清单也能正常取消（一个 dispatch 都不发）', postTo('dispatch').length === 0,
+  JSON.stringify(requests.map((r) => r.url)))
+
+board.cards = savedCardsOwned
+stateStub = null
+storage.delete('dsh-butler:open')
+globalThis.window.__BUTLER_STANDALONE__ = true
+states.length = 0
+effectsRun.clear()
+await paint()
+
+// ————————————————————————————————————————————————
 // 二十一、收尾：真实 board.json 一个字节没动
 // ————————————————————————————————————————————————
 checkRealBoardUnchanged(REAL_BOARD, check)

@@ -406,6 +406,27 @@ const settleText = (card) => {
         .filter((card) => String(card?.sessionId ?? '').trim()).length
     }
 
+    // 工人实际用的模型（2026-12-12）。后端 state() 的 dispatchModels 是「卡号 → 上次落盘的
+    // 模型」，读不到就不放这个键——所以这里只认拿到的，拿不到就当不知道，绝不猜成宿主默认。
+    //
+    // 时间差要说清：派卡那一瞬间拿不到实际值（会话要等第一轮请求才有 request/header），
+    // 这是**上一次落盘**的 lastUsed。工人还没开过口的新会话，这里就是空的。
+    const modelLabelOf = (entry) => {
+      if (!entry || typeof entry !== 'object') return ''
+      const model = String(entry.model ?? '').trim()
+      if (!model) return ''
+      return model
+    }
+
+    // 某张卡上记着的模型「provider/model」原文（给 title 用，看得见是哪个 provider）。
+    const modelFullOf = (entry) => {
+      if (!entry || typeof entry !== 'object') return ''
+      const provider = String(entry.provider ?? '').trim()
+      const model = String(entry.model ?? '').trim()
+      if (!model) return ''
+      return provider ? provider + '/' + model : model
+    }
+
     // 能不能「给这个会话发消息 / 叫停」（t42）。
     // 只认「在做 + 真有会话」：没 sessionId 的台账卡没人在听；review/done 已经跑完了，
     // 再往里塞话只会让它无端开一轮新活（steer 的 wakeup 会唤醒空闲会话）。
@@ -1319,6 +1340,10 @@ const settleText = (card) => {
             // 不是只对这一次生效的东西（一次性覆盖那条路留给 CLI 的 --preset）。
             agentPreset: String(res.agentPreset ?? ''),
             origAgentPreset: String(res.agentPreset ?? ''),
+            // 模型（c115）：**只对这一次派卡生效，不写回卡**，所以没有 origModel——
+            // 跟预设那条路不同，这里不参与「存回卡里」的那次 patchCards。
+            // 初值永远是空串 = 跟宿主默认，卡上没有「模型」这个规格。
+            model: '',
             fromCardPrompt: res.fromCardPrompt === true,
             // 能不能派：后端给的（跟 dispatch 的硬闸门同源）。false 时那颗按钮禁掉，
             // 面板不自己再判一遍 prompt 空不空——两处各判一遍迟早飘。
@@ -1395,7 +1420,10 @@ const settleText = (card) => {
             '正文、范围、只读参考和点名的 skill 存好了',
           )
           if (!saved) return
-          await post('dispatch', { cardId })
+          // 模型只带这一次：选了具体模型才带 model 字段，没选就一个字段都不带——
+          // 不带等于「跟宿主默认」，跟以前逐字节一样（老宿主也认不出多出来的键）。
+          const modelPick = String(preview.model ?? '').trim()
+          await post('dispatch', modelPick ? { cardId, model: modelPick } : { cardId })
           setPreview(null)
         } finally {
           setPreviewLoading('')
@@ -1785,6 +1813,15 @@ const settleText = (card) => {
       // 「认不了预设」不是面板的故障，老宿主本来就该照常能用。
       const presetList = Array.isArray(data?.agentPresets) ? data.agentPresets : []
       const presetsError = String(data?.agentPresetsError ?? '')
+      // 模型清单（modelCatalog）：跟预设一样从 state 一起拿回来，不再单独打一条请求。
+      // 形状是 [{ id, name, models: [{ id, name }] }]；老宿主没有 llm 服务时后端回空数组 +
+      // 一句 error，这里就把下拉置灰、不报错——「读不到清单」不是面板的故障。
+      const modelCatalog = Array.isArray(data?.modelCatalog) ? data.modelCatalog : []
+      const modelCatalogError = String(data?.modelCatalogError ?? '')
+      // 每个在跑工人实际用的模型（卡号 → { provider, model }）。后端读不到就不放键。
+      const dispatchModels = data?.dispatchModels && typeof data.dispatchModels === 'object'
+        ? data.dispatchModels
+        : {}
       // 归档卡不进列也不进分母：state 照常返回它们（带 archivedAt），由前端决定藏不藏。
       // 这样「归档视图」只是前端一个筛选档位的事，接口不用动，别的调用方（CLI/小窗）也看得见全量。
       const liveCards = cards.filter((card) => !isArchived(card))
@@ -1800,6 +1837,28 @@ const settleText = (card) => {
       // 摆在卡片区标题旁边让人能自己核对——「卡片 N 张」是板上总数，
       // 「在跑 M 个」是其中此刻真有工人在干的，两个数不同名不同义，别当成 bug。
       const runningTotal = runningWorkerCount(cards, data?.runningSessions)
+      // 「在跑 N 个」旁边要能看出这 N 个各跑的是什么模型（c115）。
+      // 只列真在跑的卡：runningSessions 有就按会话对，没有（老宿主）就按 doing + 有会话对，
+      // 跟 runningWorkerCount 同一个口径，免得「数了 3 个、只列出 2 个模型」。
+      const runningCards = (() => {
+        const runningSessions = data?.runningSessions
+        if (Array.isArray(runningSessions)) {
+          const ids = new Set(runningSessions.map((id) => String(id ?? '')))
+          return cards.filter((card) => !isArchived(card) && ids.has(String(card?.sessionId ?? '')))
+        }
+        return cards
+          .filter((card) => !isArchived(card))
+          .filter((card) => String(card?.status ?? 'todo') === 'doing')
+          .filter((card) => String(card?.sessionId ?? '').trim())
+      })()
+      // 有模型的一行串起来；一个都没读到就整块不渲染（不给「模型：空」这种假信息）。
+      const runningModelText = runningCards
+        .map((card) => {
+          const label = modelLabelOf(dispatchModels[String(card.id ?? '')])
+          return label ? String(card.id ?? '') + ' ' + label : ''
+        })
+        .filter(Boolean)
+        .join(' / ')
       // 会话列表（t41）：原来只列「有卡认领的会话」，用户没法在这里开一个新会话
       //（新会话还没派活，一个卡都没有）。改成列这个工作区的**全部会话**：
       // 开张要能从列表里点到它，光靠「派过活的」那几条根本点不到。
@@ -2079,6 +2138,18 @@ const settleText = (card) => {
                 title: '会话代号（认人用，不是链接）',
                 style: { fontFamily: MONO },
               }, card.sessionId.slice(0, 8)))
+              // 这个工人上一次落盘用的模型（c115）。读不到就不出这一格——
+              // 显示「模型 未知」比不显示更吵，而读不到在新会话上是正常的。
+              const modelEntry = dispatchModels[String(card.id ?? '')]
+              const modelLabel = modelLabelOf(modelEntry)
+              if (modelLabel) {
+                items.push(h('span', {
+                  key: 'model',
+                  title: '这个工人上一次落盘用的模型：' + modelFullOf(modelEntry)
+                    + '（读的是会话的 lastUsed，不是此刻正在跑的那一轮）',
+                  style: { fontFamily: MONO, color: theme.muted },
+                }, modelLabel))
+              }
             }
             // 自动结算标记：会话跑完后插件自己把卡推走，这里说清楚是「为什么推的」，
             // 免得用户以为是自己或别人动了这张卡。虚线中性胶囊，跟「已归档」一个路子。
@@ -2371,6 +2442,52 @@ const settleText = (card) => {
                 ),
                 h('div', { style: previewHintStyle(theme) },
                   '改完会存进卡里（跟正文、范围一起）'),
+              ),
+              // 模型（c115）：跟预设**不一样**——它只对这一次派卡生效，不写回卡。
+              // 理由：模型是环境属性（宿主的模型清单会变、用户随时在切），卡是任务属性，
+              // 把两者焊死，切默认模型时这张卡就会被插件否认成「说好的模型没了」。
+              // 所以默认项叫「跟宿主默认」，选了才带 model 出去。
+              h('div', {
+                key: 'modelBox',
+                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+              },
+                h('span', { style: previewLabelStyle(theme) }, '模型'),
+                h('div', {
+                  style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
+                },
+                  modelCatalogError || modelCatalog.length === 0
+                    ? h('span', { style: previewHintStyle(theme) },
+                        '宿主没给模型清单'
+                        + (modelCatalogError ? '（' + modelCatalogError + '）' : '')
+                        + '，这次按宿主默认模型跑')
+                    : h('select', {
+                        value: String(preview.model ?? ''),
+                        title: '这一次派卡用哪个模型；不选就是跟宿主的默认模型走',
+                        style: {
+                          padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
+                          fontFamily: MONO, background: theme.alt, color: theme.text,
+                          border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
+                          maxWidth: '100%',
+                        },
+                        onChange: (event) => setPreview({ ...preview, model: String(event.target.value ?? '') }),
+                      },
+                        h('option', { value: '', key: 'auto' }, '（跟宿主默认）'),
+                        // 按 provider 分组：provider/model 才是宿主要的那串，光 model 名会撞。
+                        modelCatalog.map((provider) => h('optgroup', {
+                          key: 'prov-' + provider.id,
+                          label: provider.name || provider.id,
+                        }, (Array.isArray(provider.models) ? provider.models : []).map((item) => h('option', {
+                          key: 'model-' + provider.id + '-' + item.id,
+                          value: provider.id + '/' + item.id,
+                          title: provider.id + '/' + item.id,
+                        }, item.name && item.name !== item.id
+                          ? item.id + ' · ' + item.name
+                          : item.id)))),
+                      ),
+                ),
+                h('div', { style: previewHintStyle(theme) },
+                  '只对这一次生效，不存进卡里；派完会把这个会话换成这个模型，'
+                  + '宿主的默认模型派完就还原'),
               ),
               // 卡正文：能改。卡上没有 prompt 时如实说「现在用的是兜底」，并摊出那句兜底原文。
               h('div', {
@@ -2772,6 +2889,20 @@ const settleText = (card) => {
                 fontWeight: 400, letterSpacing: 0.2,
               },
             }, runningTotal > 0 ? '在跑 ' + runningTotal + ' 个' : '空闲'),
+            // 在跑的都是什么模型（c115）：新会话还没开过口时读不到，就整条不出现——
+            // 这里显示的是**上一次落盘**的模型，不是此刻正在跑的那一轮（注释见 modelLabelOf）。
+            runningModelText
+              ? h('span', {
+                key: '__runningmodels',
+                title: '这些工人上一次落盘用的模型（各自会话的 lastUsed）。'
+                  + '刚派出去还没开过口的会话没有这条记录，等它跑第一轮就会出来。',
+                style: {
+                  color: theme.muted, fontWeight: 400, fontFamily: MONO, fontSize: 11,
+                  letterSpacing: 0, overflow: 'hidden', textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap', maxWidth: '100%',
+                },
+              }, runningModelText)
+              : null,
           ], [
             // 状态筛选（t39）：一排 chip，每颗带张数。点一颗只看那类，再点同一颗回全部。
             // 归档不再单独开一个「显示归档」开关：归档就是一种状态，跟别的状态并列。
