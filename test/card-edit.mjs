@@ -198,6 +198,16 @@ const nodes = () => walk(tree)
 const button = (label) => nodes().find((n) => n.type === 'button' && text(n) === label)
 const buttons = (label) => nodes().filter((n) => n.type === 'button' && text(n) === label)
 const inputs = () => nodes().filter((n) => n.type === 'input')
+// 卡片编辑条上的输入框。
+//
+// 为什么不直接用 inputs()：c119 在卡片列表上方加了「短期目标便签」和「主线编辑」两个
+// 常驻输入框（client.js 的 __addnote / 主线那行），它们在树里排在卡片之前。原来那些
+// `inputs().find(n => n.type === 'input')` 取的是树里**第一个** input，于是就取到便签框：
+// 文字输进便签、回车走 addNote，POST body 里自然没有 cards。症状是「加卡后 cards 多一张 len=0」
+// 「改标题发了 POST board []」这类看着像功能坏了的红，实际是定位器选错了元素。
+// 这里按 placeholder 把面板级的两个排掉，只留卡片编辑条和加卡那行的框。
+const PANEL_PLACEHOLDERS = ['下一条短期目标', '一句话说清这条线要往哪走']
+const cardInputs = () => inputs().filter((n) => !PANEL_PLACEHOLDERS.includes(n.props?.placeholder))
 // 铅笔按钮每张卡一个，顺序跟 cards 一致
 const pencils = () => nodes().filter((n) => n.type === 'button' && text(n) === '✎')
 const postTo = (action) => requests.filter((r) => r.method === 'POST' && String(r.url).includes('butler/api/' + action))
@@ -361,7 +371,7 @@ const titleInput = inputs().find((n) => n.props.value === '原来叫这个')
 check('找到标题输入框', titleInput !== undefined, JSON.stringify(inputs().map((n) => n.props.value)))
 titleInput.props.onChange({ target: { value: '  改过的新标题  ' } })
 await render()
-const typed = inputs().find((n) => n.type === 'input')
+const typed = cardInputs()[0]
 typed.props.onKeyDown({ key: 'Enter', preventDefault() {} })
 await settle()
 const titlePost = lastBoardPost()
@@ -375,23 +385,23 @@ check('改标题写了 updatedAt', typeof titleC1?.updatedAt === 'string' && !Nu
 // —— 5. 标题清空不许存（存成功后编辑条会自动收起，这里重新点开） ——
 requests.length = 0
 await render()
-check('保存后编辑条自动收起', inputs().length === 0, JSON.stringify(inputs().map((n) => n.props.value)))
+check('保存后编辑条自动收起', cardInputs().length === 0, JSON.stringify(cardInputs().map((n) => n.props.value)))
 pencils()[0].props.onClick()
 await render()
-const emptyInput = inputs().find((n) => n.type === 'input')
+const emptyInput = cardInputs()[0]
 check('重新点开编辑条拿到输入框', emptyInput !== undefined, JSON.stringify(inputs().map((n) => n.props.value)))
 emptyInput.props.onChange({ target: { value: '   ' } })
 await render()
-inputs().find((n) => n.type === 'input').props.onKeyDown({ key: 'Enter', preventDefault() {} })
+cardInputs()[0].props.onKeyDown({ key: 'Enter', preventDefault() {} })
 await settle()
 check('标题只有空白：一个请求都不发', postTo('board').length === 0, JSON.stringify(requests.map((r) => r.url)))
 
 // —— 6. Esc 取消：不发请求，编辑条收起 ——
 requests.length = 0
-inputs().find((n) => n.type === 'input').props.onKeyDown({ key: 'Escape', preventDefault() {} })
+cardInputs()[0].props.onKeyDown({ key: 'Escape', preventDefault() {} })
 await render()
 check('Esc 取消不发请求', postTo('board').length === 0, JSON.stringify(requests.map((r) => r.url)))
-check('Esc 之后编辑条收起了', inputs().length === 0, JSON.stringify(inputs().map((n) => n.props.value)))
+check('Esc 之后编辑条收起了', cardInputs().length === 0, JSON.stringify(cardInputs().map((n) => n.props.value)))
 
 // —— 7. 删卡：必须二次确认 ——
 pencils()[0].props.onClick()
@@ -422,11 +432,11 @@ const addBtn = button('+ 加卡')
 check('底部有「+ 加卡」', addBtn !== undefined, '')
 addBtn.props.onClick()
 await render()
-const newInput = inputs().find((n) => n.type === 'input')
+const newInput = cardInputs()[0]
 check('加卡冒出输入框', newInput !== undefined, JSON.stringify(inputs().map((n) => n.props.value)))
 newInput.props.onChange({ target: { value: '新加的一张' } })
 await render()
-inputs().find((n) => n.type === 'input').props.onKeyDown({ key: 'Enter', preventDefault() {} })
+cardInputs()[0].props.onKeyDown({ key: 'Enter', preventDefault() {} })
 await settle()
 const addPost = lastBoardPost()
 const addedCards = addPost?.body?.cards ?? []
