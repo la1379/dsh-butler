@@ -2945,6 +2945,344 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  /**
+   * dispatch 第一段（c127 从 dispatch 里搬出来，行为不变）：
+   * 在锁里读板、过并发上限、把待办提议就地转成卡。
+   *
+   * 成功返回 { ok: true, board, cards, card }；失败直接返回要原样交回去的
+   * { ok: false, ... }（里面的 runningCards / maxConcurrentDoing 一个都不少），
+   * 由 dispatch 原样 return。提议转卡那段会写盘，所以它必须在锁里被调。
+   */
+  const loadDispatchTarget = async (boardPath, cardId) => {
+    // 无板 = 这个工作区一张卡都没有，没东西可派。不自动建板（派卡不是建板的理由），
+    // 直接把话说明白，让用户先在面板上建一张卡。
+    const { board, missing, corrupt } = await readBoardOrBlank(boardPath)
+    if (missing) return { ok: false, error: '这个工作区还没有板（没有 board.json），先在面板上建一张卡' }
+    // 板坏了：按空白板往下走会「没有这张卡」，然后提议转卡那段还可能写盘。
+    // 所以在这里就停，把真实原因说清楚。
+    if (corrupt) return { ok: false, error: corruptBoardError(boardPath) }
+    const cards = Array.isArray(board.cards) ? board.cards : []
+    let card = cards.find((item) => item.id === cardId)
+
+    // 并发上限（2026-11-27）：数一遍现在有几张真在跑，超了就不派。
+    //
+    // 为什么放在这里、放在提议转卡之前：提议转卡会写一次盘（把提议标 accepted、
+    // 把卡推进 cards）。要是在那之后再拒绝，板上就留下一个「提议被接受了但
+    // 卡没派出去」的半截状态，下次看板的人不知道为什么。所以先判、后写。
+    //
+    // 为什么不把正在派的这张卡算进去：重新派一张 doing 卡（改了 prompt 再派）
+    // 是常规操作，它本来就在 doing 里，算进去等于自占一个名额，上限就变成
+    // 「最多 2 张」了。所以排除它自己。
+    //
+    // 0 = 不限：老行为，给「我知道自己在干什么」的人留个后门。
+    const maxDoing = Number(config.maxConcurrentDoing)
+    if (Number.isFinite(maxDoing) && maxDoing > 0) {
+      const running = cards.filter(
+        (item) => item.status === 'doing' && item.sessionId && item.id !== cardId,
+      )
+      if (running.length >= maxDoing) {
+        const list = running
+          .slice(0, 5)
+          .map((item) => item.id + '「' + String(item.title ?? '').slice(0, 20) + '」')
+          .join('、')
+        return {
+          ok: false,
+          error: '现在已经有 ' + running.length + ' 张卡在做（上限 ' + maxDoing + ' 张）：'
+            + list + (running.length > 5 ? ' 等' : '')
+            + '。要么等它们跑完，要么先 abort 一张，'
+            + '要么把配置 maxConcurrentDoing 调大（0 = 不限）。',
+          runningCards: running.map((item) => item.id),
+          maxConcurrentDoing: maxDoing,
+        }
+      }
+    }
+
+    // 提议那栏的按钮发的也是 dispatch，但传过来的是 p1 这种提议 id。
+    // 认出来就地转成卡：卡记提议的标题，提议标 accepted，再照常派这张新卡。
+    if (!card) {
+      const proposal = (board.proposals ?? []).find(
+        (item) => item.id === cardId && item.status === 'pending',
+      )
+      if (!proposal) return { ok: false, error: '没有这张卡，也没有这个待办提议：' + cardId }
+      let max = 0
+      for (const item of cards) {
+        const match = /^c(\d+)$/.exec(String(item.id ?? ''))
+        if (match) max = Math.max(max, Number(match[1]))
+      }
+      card = { id: 'c' + (max + 1), title: proposal.title, status: 'todo', note: '来自提议 ' + proposal.id }
+      if (proposal.prompt) card.prompt = proposal.prompt
+      cards.push(card)
+      proposal.status = 'accepted'
+      proposal.acceptedAt = new Date().toISOString()
+      proposal.cardId = card.id
+      board.cards = cards
+      await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+    }
+
+    return { ok: true, board, cards, card }
+  }
+
+  /**
+   * dispatch 的权限档一段（c127 搬出，行为不变）。
+   * 同步的：没有要 await 的东西，别给它加 async——调用时序要和原来一样。
+   *
+   * 成功返回 { ok: true, effectivePermission, explicitPermission }；非法值返回 { ok: false, error }。
+   * explicitPermission = 这个档是有人明确指定的（--permission 或卡上 permission），
+   * 不是兜底档——建完会话后设权限失败时，靠它决定「拦不拦派卡」。
+   */
+  const resolveDispatchPermission = (card, permissionFromBody) => {
+    // 权限档：请求带的（CLI --permission）优先于卡上的，两者都没有就用
+    // dispatchDefaultPermission（默认 danger-full-access，理由见 config 处的注释）。
+    //
+    // 校验放在建会话之前是故意的：非法值在建会话之前报错，就不会留下一个
+    // 没人认领的野会话。值必须是三个合法 preset 之一，写错不静默忽略——
+    // 静默忽略等于让人以为权限设上了，实际是默认档。报错要说清是哪儿给的值：
+    // 「卡上的」和「--permission 传的」是两处不同来源，混在一句话里没法排查。
+    const bodyPermission = clean(permissionFromBody)
+    const cardPermission = clean(card.permission)
+    if (bodyPermission && !PERMISSION_PRESETS.includes(bodyPermission)) {
+      return {
+        ok: false,
+        error: '--permission 传的值不合法：' + bodyPermission
+          + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / '),
+      }
+    }
+    if (cardPermission && !PERMISSION_PRESETS.includes(cardPermission)) {
+      return {
+        ok: false,
+        error: '卡上的 permission 值不合法：' + cardPermission
+          + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / '),
+      }
+    }
+    // 兜底档同样要校验：配错了要么报出来，要么就当没配，不能带病下发。
+    const fallbackPermission = clean(config.dispatchDefaultPermission)
+    if (fallbackPermission && !PERMISSION_PRESETS.includes(fallbackPermission)) {
+      return {
+        ok: false,
+        error: 'dispatchDefaultPermission 配置不合法：' + fallbackPermission
+          + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / ') + '，或空串表示不设权限',
+      }
+    }
+    // 这一趟实际用哪个档：请求 > 卡 > 派卡默认档。三处都空才不动权限。
+    return {
+      ok: true,
+      effectivePermission: bodyPermission || cardPermission || fallbackPermission,
+      explicitPermission: Boolean(bodyPermission || cardPermission),
+    }
+  }
+
+  /**
+   * dispatch 的预设一段（c127 搬出，行为不变）。
+   * 成功返回 { ok: true, appliedPreset, presetNote }；非法值返回 { ok: false, error }。
+   */
+  const resolveDispatchPreset = async (card, presetFromBody) => {
+    // 预设：另一层，跟权限档互不相干（权限决定「能改什么」，预设决定
+    // 「这个会话装了哪些工具」）。同样「请求 > 卡」，请求的（CLI --preset）不写回卡。
+    //
+    // 校验必须在建会话之前，理由跟权限档一样：不合法的值在建会话那一步才被宿主
+    // 拒掉的话，会话可能已经建出来了，那就是一个没人认领的野会话。
+    //
+    // 但跟权限档有一处关键不同：合法值清单不是本插件写死的，是宿主给的
+    // （agentPresets.list()）。老宿主根本没这个服务，那种情况下**不能拦**——
+    // 拦下来等于「装了新版插件就派不出卡」，比「预设没生效」严重得多。
+    const bodyPreset = clean(presetFromBody)
+    const cardPreset = clean(card.agentPreset)
+    const effectivePreset = bodyPreset || cardPreset
+    // 真正要传给宿主的那个值：默认就是 effectivePreset，只在「校验不了」时清空。
+    // 清空的理由：老宿主的 create schema 未必认 agentPreset 这个键，硬塞进去
+    // 可能被 reject，那就成了「装了新版插件就派不出卡」，比预设没生效严重得多。
+    let appliedPreset = effectivePreset
+    // 服务不可用的原因（空 = 没出问题）。不挡派卡，但要进返回值让面板/人看得见
+    // 「这个宿主认不了预设，这次建会话没带它」。
+    let presetNote = ''
+    if (effectivePreset) {
+      const listed = await listAgentPresets()
+      if (!listed.ok) {
+        // 老宿主 / 服务没起来：放行，不带预设，只在报告里提一句。
+        presetNote = listed.error + '（这次没带预设，按宿主默认预设建会话）'
+        appliedPreset = ''
+      } else {
+        const known = listed.presets.map((item) => item.id)
+        const available = known.length ? known.join(' / ') : '（宿主没配任何预设）'
+        // 报错要分清是 --preset 传的还是卡上的：两个来源混在一句话里没法排查。
+        if (bodyPreset && !known.includes(bodyPreset)) {
+          return {
+            ok: false,
+            error: '--preset 传的值不合法：' + bodyPreset + '。可用预设：' + available,
+          }
+        }
+        if (cardPreset && !known.includes(cardPreset)) {
+          return {
+            ok: false,
+            error: '卡上的 agentPreset 值不合法：' + cardPreset + '。可用预设：' + available,
+          }
+        }
+      }
+    }
+    return { ok: true, appliedPreset, presetNote }
+  }
+
+  /**
+   * dispatch 的模型校验一段（c127 搬出，行为不变）。
+   * 成功返回 { ok: true, appliedModel, modelNote }；写法/清单不对返回 { ok: false, error }。
+   */
+  const resolveDispatchModel = async (modelFromBody) => {
+    // 模型（2026-12-12）：`--model provider/model` 只对这一次派卡生效。
+    //
+    // 两件不同的事，别混：
+    // 1. **可见**：工人到底用的哪个模型，从 projcache 的 lastUsed 读（state 里回），
+    //    不靠这里。这一段的职责只是「这次指定」。
+    // 2. **校验必须在建会话之前**：`create` 已经把会话造出来了，再拿一个不存在的
+    //    provider/model 去 `selectModel`，宿主会拒，而我们手上就留了一个建好却没派活、
+    //    卡上也没记 sessionId 的野会话——面板上看不见，它却占着工作区资源。
+    //    所以先查清单，值不对直接返回，一个字都没造。
+    //
+    // 老宿主 / llm 服务拿不到清单：**放行、不带模型、只在报告里说一句**，
+    // 跟 agentPreset 的三层降级一个套路（拦下来等于「装新版插件就派不出卡」）。
+    let appliedModel = null
+    let modelNote = ''
+    const bodyModel = clean(modelFromBody)
+    if (bodyModel) {
+      const parsedModel = parseModelSpec(bodyModel)
+      if (!parsedModel) {
+        return {
+          ok: false,
+          error: '--model 的写法不对：' + bodyModel + '。应该是 provider/model，例如 llamacpp/qwen3-8b。',
+        }
+      }
+      const catalog = await listModelCatalog()
+      if (!catalog.ok) {
+        modelNote = catalog.error + '（这次没指定模型，按宿主默认模型跑）'
+      } else {
+        const providerEntry = catalog.providers.find((item) => item.id === parsedModel.provider)
+        const availableProviders = catalog.providers.map((item) => item.id).join(' / ')
+        if (!providerEntry) {
+          return {
+            ok: false,
+            error: '--model 里的 provider 不在清单里：' + parsedModel.provider + '。可用 provider：' + availableProviders,
+          }
+        }
+        const knownModels = providerEntry.models.map((item) => item.id)
+        if (!knownModels.includes(parsedModel.model)) {
+          const availableModels = knownModels.length ? knownModels.join(' / ') : '（这个 provider 没报出任何模型）'
+          return {
+            ok: false,
+            error: '--model 里的模型不在清单里：' + parsedModel.model + '。'
+              + providerEntry.id + ' 可用的模型：' + availableModels,
+          }
+        }
+        appliedModel = parsedModel
+      }
+    }
+    return { ok: true, appliedModel, modelNote }
+  }
+
+  /**
+   * dispatch 建完会话后的「换模型 + 还原全局默认」一段（c127 搬出，行为不变）。
+   * 没指定模型就什么都不做，返回 { ok: true }；
+   * selectModel 抛错返回 { ok: false, error, sessionId }，由 dispatch 原样 return。
+   */
+  const selectDispatchModel = async (controller, sessionId, appliedModel) => {
+    // 真正换模型：`session/selectModel`（service sessionController）。
+    //
+    // 为什么不能用 `create({ model })`：SessionCreateRequest 的 schema 只有
+    // workspaceId / cwd / sessionId / agentPreset 四个键，strict codec 是
+    // additionalProperties: false，多塞一个 provider/model 会被宿主直接拒。
+    //
+    // 顺序是 create → selectModel → 还原全局默认 → prompt：
+    // selectModel 只对「下一个请求」生效（selectForNextRequest），所以必须在
+    // prompt 之前调；还原全局默认只是改设置，放 prompt 之前之后都行，
+    // 但早还原早安全——万一 prompt 抛了，设置也已经回原样了。
+    //
+    // **副作用要处理**：宿主那版 selectModel 末尾有一句
+    // `agentDefaultModel.saveSelection(selected)`，会把用户**全局默认模型**
+    // 也改成这次选的那个。用户在切模型时被插件悄悄改设置，比模型漂移更难受。
+    // 所以先读原值，调完立刻写回；写回失败要 console.warn 一行说清，别静默。
+    if (!appliedModel) return { ok: true }
+    const defaults = getAgentDefaultModel()
+    let previousSelection = null
+    try {
+      if (defaults && typeof defaults.currentSelection === 'function') {
+        previousSelection = defaults.currentSelection()
+      }
+    } catch (error) {
+      console.warn('[dsh-butler] 读全局默认模型失败，这次换模型后无法还原：', error?.message ?? error)
+      previousSelection = null
+    }
+    try {
+      await controller.selectModel({
+        sessionId,
+        provider: appliedModel.provider,
+        model: appliedModel.model,
+      })
+    } catch (error) {
+      // 会话已经建出来了，这时不该装没事继续跑：工人会用**不是我指定的**模型干活，
+      // 而卡上记的 sessionId 又确实是这个会话。照旧返回但把 sessionId 带上，
+      // 让调用方/人能去收尸。
+      return {
+        ok: false,
+        error: '会话建好了但换模型失败：' + (error?.message ?? error),
+        sessionId,
+      }
+    }
+    if (previousSelection && defaults && typeof defaults.saveSelection === 'function') {
+      try {
+        await defaults.saveSelection(previousSelection)
+      } catch (error) {
+        // 写回失败 = 用户的全局默认已经被这次派卡改掉了。这条必须能看见。
+        console.warn(
+          '[dsh-butler] 全局默认模型没能还原成 ' + previousSelection.provider + '/' + previousSelection.model
+          + '，请手动检查设置：', error?.message ?? error,
+        )
+      }
+    }
+    return { ok: true }
+  }
+
+  /**
+   * dispatch 收尾的「改卡字段 + 写盘」一段（c127 搬出，行为不变）。
+   * 改的是传进来那个 card 对象本身，然后整板写一次盘。
+   */
+  const markCardDispatched = async (boardPath, board, cards, card, sessionId, dispatchCwd, effectivePermission, fallbackPermissionSkipped) => {
+    card.status = 'doing'
+    card.sessionId = sessionId
+    card.dispatchedAt = new Date().toISOString()
+    // 执行历史：每次派卡追加一条。result/settledAt/settleReason 留空，等结算回填。
+    // 老卡没有 executions → 当空数组起步；但只在真要 append 时才建这个字段（上面那原则）。
+    {
+      const startedAt = card.dispatchedAt
+      const history = Array.isArray(card.executions) ? card.executions : []
+      history.push({ sessionId, startedAt, result: '', settledAt: '', settleReason: '', error: '' })
+      card.executions = history.length > EXECUTION_HISTORY_MAX ? history.slice(-EXECUTION_HISTORY_MAX) : history
+    }
+    // 派卡时的工作区绝对路径，写进卡里。
+    //
+    // 为什么卡要自己记这个：卡上的 scope 写的是相对路径（`src/dsh-butler/index.js`），
+    // 现在能这么写，全靠「板、工人会话、代码在同一个工作区」。板将来挪到
+    // ~/.dsh/butler/ 之后就没了这个基准，相对路径会变成无根之木。
+    // 记下来以后，resolveScopePaths(card.scope, card.workspaceCwd) 就能还原成绝对路径。
+    //
+    // 值就是 dispatchCwd（= ws || workspaceCwd），跟建会话、跟结算里算
+    // 会话日志目录用的是同一个来源——三处口径必须一致，不然检测会拿错目录。
+    // 空值不写：没有工作区的老派法写个空串只会让人以为「记过了」。
+    if (dispatchCwd) card.workspaceCwd = dispatchCwd
+    // 兜底档没设上时记一笔。不写成 permission 字段（那会让下一次派卡误以为
+    // 这是卡上指定的权限），单独一个字段，含义是「这次其实没换上目标权限」。
+    if (fallbackPermissionSkipped) {
+      card.permissionSkipped = { permission: effectivePermission, reason: fallbackPermissionSkipped, at: new Date().toISOString() }
+    } else {
+      delete card.permissionSkipped
+    }
+    // 重新派卡 = 这张卡又开始了。上一次结算留下的戳必须清掉，不然面板上会一直挂着
+    // 「会话跑完 · 自动结算」而卡其实正在做——那比不显示更误导人。
+    delete card.settledAt
+    delete card.settleReason
+    // 通知戳同理会过期：重派之后这张卡再结算就是一次新的「干完了」，
+    // 不清掉的话第二次结算会被当成「已经通知过」，管家永远收不到那条。
+    delete card.settledNotifiedAt
+    await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+  }
+
   // permissionFromBody：这一次派卡临时指定的权限档（CLI 的 --permission），
   // 不写回卡。它优先于 card.permission——「临时改一下这一次」比改卡更小，
   // 也不该因为派了一次就把卡上的值冲掉。
@@ -2968,197 +3306,21 @@ export function apply(ctx, rawConfig = {}) {
     // 代价是派卡期间别的写板要排队（最长一个建会话+发消息的时间），
     // 换来的是「同一张卡只会派出去一次」。
     return withFileLock(boardPath, {}, async () => {
-      // 无板 = 这个工作区一张卡都没有，没东西可派。不自动建板（派卡不是建板的理由），
-      // 直接把话说明白，让用户先在面板上建一张卡。
-      const { board, missing, corrupt } = await readBoardOrBlank(boardPath)
-      if (missing) return { ok: false, error: '这个工作区还没有板（没有 board.json），先在面板上建一张卡' }
-      // 板坏了：按空白板往下走会「没有这张卡」，然后提议转卡那段还可能写盘。
-      // 所以在这里就停，把真实原因说清楚。
-      if (corrupt) return { ok: false, error: corruptBoardError(boardPath) }
-      const cards = Array.isArray(board.cards) ? board.cards : []
-      let card = cards.find((item) => item.id === cardId)
+      const target = await loadDispatchTarget(boardPath, cardId)
+      if (!target.ok) return target
+      const { board, cards, card } = target
 
-      // 并发上限（2026-11-27）：数一遍现在有几张真在跑，超了就不派。
-      //
-      // 为什么放在这里、放在提议转卡之前：提议转卡会写一次盘（把提议标 accepted、
-      // 把卡推进 cards）。要是在那之后再拒绝，板上就留下一个「提议被接受了但
-      // 卡没派出去」的半截状态，下次看板的人不知道为什么。所以先判、后写。
-      //
-      // 为什么不把正在派的这张卡算进去：重新派一张 doing 卡（改了 prompt 再派）
-      // 是常规操作，它本来就在 doing 里，算进去等于自占一个名额，上限就变成
-      // 「最多 2 张」了。所以排除它自己。
-      //
-      // 0 = 不限：老行为，给「我知道自己在干什么」的人留个后门。
-      const maxDoing = Number(config.maxConcurrentDoing)
-      if (Number.isFinite(maxDoing) && maxDoing > 0) {
-        const running = cards.filter(
-          (item) => item.status === 'doing' && item.sessionId && item.id !== cardId,
-        )
-        if (running.length >= maxDoing) {
-          const list = running
-            .slice(0, 5)
-            .map((item) => item.id + '「' + String(item.title ?? '').slice(0, 20) + '」')
-            .join('、')
-          return {
-            ok: false,
-            error: '现在已经有 ' + running.length + ' 张卡在做（上限 ' + maxDoing + ' 张）：'
-              + list + (running.length > 5 ? ' 等' : '')
-              + '。要么等它们跑完，要么先 abort 一张，'
-              + '要么把配置 maxConcurrentDoing 调大（0 = 不限）。',
-            runningCards: running.map((item) => item.id),
-            maxConcurrentDoing: maxDoing,
-          }
-        }
-      }
+      const permissionCheck = resolveDispatchPermission(card, permissionFromBody)
+      if (!permissionCheck.ok) return permissionCheck
+      const { effectivePermission, explicitPermission } = permissionCheck
 
-      // 提议那栏的按钮发的也是 dispatch，但传过来的是 p1 这种提议 id。
-      // 认出来就地转成卡：卡记提议的标题，提议标 accepted，再照常派这张新卡。
-      if (!card) {
-        const proposal = (board.proposals ?? []).find(
-          (item) => item.id === cardId && item.status === 'pending',
-        )
-        if (!proposal) return { ok: false, error: '没有这张卡，也没有这个待办提议：' + cardId }
-        let max = 0
-        for (const item of cards) {
-          const match = /^c(\d+)$/.exec(String(item.id ?? ''))
-          if (match) max = Math.max(max, Number(match[1]))
-        }
-        card = { id: 'c' + (max + 1), title: proposal.title, status: 'todo', note: '来自提议 ' + proposal.id }
-        if (proposal.prompt) card.prompt = proposal.prompt
-        cards.push(card)
-        proposal.status = 'accepted'
-        proposal.acceptedAt = new Date().toISOString()
-        proposal.cardId = card.id
-        board.cards = cards
-        await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
-      }
+      const presetCheck = await resolveDispatchPreset(card, presetFromBody)
+      if (!presetCheck.ok) return presetCheck
+      const { appliedPreset, presetNote } = presetCheck
 
-      // 权限档：请求带的（CLI --permission）优先于卡上的，两者都没有就用
-      // dispatchDefaultPermission（默认 danger-full-access，理由见 config 处的注释）。
-      //
-      // 校验放在建会话之前是故意的：非法值在建会话之前报错，就不会留下一个
-      // 没人认领的野会话。值必须是三个合法 preset 之一，写错不静默忽略——
-      // 静默忽略等于让人以为权限设上了，实际是默认档。报错要说清是哪儿给的值：
-      // 「卡上的」和「--permission 传的」是两处不同来源，混在一句话里没法排查。
-      const bodyPermission = clean(permissionFromBody)
-      const cardPermission = clean(card.permission)
-      if (bodyPermission && !PERMISSION_PRESETS.includes(bodyPermission)) {
-        return {
-          ok: false,
-          error: '--permission 传的值不合法：' + bodyPermission
-            + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / '),
-        }
-      }
-      if (cardPermission && !PERMISSION_PRESETS.includes(cardPermission)) {
-        return {
-          ok: false,
-          error: '卡上的 permission 值不合法：' + cardPermission
-            + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / '),
-        }
-      }
-      // 兜底档同样要校验：配错了要么报出来，要么就当没配，不能带病下发。
-      const fallbackPermission = clean(config.dispatchDefaultPermission)
-      if (fallbackPermission && !PERMISSION_PRESETS.includes(fallbackPermission)) {
-        return {
-          ok: false,
-          error: 'dispatchDefaultPermission 配置不合法：' + fallbackPermission
-            + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / ') + '，或空串表示不设权限',
-        }
-      }
-      // 这一趟实际用哪个档：请求 > 卡 > 派卡默认档。三处都空才不动权限。
-      const effectivePermission = bodyPermission || cardPermission || fallbackPermission
-
-      // 预设：另一层，跟权限档互不相干（权限决定「能改什么」，预设决定
-      // 「这个会话装了哪些工具」）。同样「请求 > 卡」，请求的（CLI --preset）不写回卡。
-      //
-      // 校验必须在建会话之前，理由跟权限档一样：不合法的值在建会话那一步才被宿主
-      // 拒掉的话，会话可能已经建出来了，那就是一个没人认领的野会话。
-      //
-      // 但跟权限档有一处关键不同：合法值清单不是本插件写死的，是宿主给的
-      // （agentPresets.list()）。老宿主根本没这个服务，那种情况下**不能拦**——
-      // 拦下来等于「装了新版插件就派不出卡」，比「预设没生效」严重得多。
-      const bodyPreset = clean(presetFromBody)
-      const cardPreset = clean(card.agentPreset)
-      const effectivePreset = bodyPreset || cardPreset
-      // 真正要传给宿主的那个值：默认就是 effectivePreset，只在「校验不了」时清空。
-      // 清空的理由：老宿主的 create schema 未必认 agentPreset 这个键，硬塞进去
-      // 可能被 reject，那就成了「装了新版插件就派不出卡」，比预设没生效严重得多。
-      let appliedPreset = effectivePreset
-      // 服务不可用的原因（空 = 没出问题）。不挡派卡，但要进返回值让面板/人看得见
-      // 「这个宿主认不了预设，这次建会话没带它」。
-      let presetNote = ''
-      if (effectivePreset) {
-        const listed = await listAgentPresets()
-        if (!listed.ok) {
-          // 老宿主 / 服务没起来：放行，不带预设，只在报告里提一句。
-          presetNote = listed.error + '（这次没带预设，按宿主默认预设建会话）'
-          appliedPreset = ''
-        } else {
-          const known = listed.presets.map((item) => item.id)
-          const available = known.length ? known.join(' / ') : '（宿主没配任何预设）'
-          // 报错要分清是 --preset 传的还是卡上的：两个来源混在一句话里没法排查。
-          if (bodyPreset && !known.includes(bodyPreset)) {
-            return {
-              ok: false,
-              error: '--preset 传的值不合法：' + bodyPreset + '。可用预设：' + available,
-            }
-          }
-          if (cardPreset && !known.includes(cardPreset)) {
-            return {
-              ok: false,
-              error: '卡上的 agentPreset 值不合法：' + cardPreset + '。可用预设：' + available,
-            }
-          }
-        }
-      }
-
-      // 模型（2026-12-12）：`--model provider/model` 只对这一次派卡生效。
-      //
-      // 两件不同的事，别混：
-      // 1. **可见**：工人到底用的哪个模型，从 projcache 的 lastUsed 读（state 里回），
-      //    不靠这里。这一段的职责只是「这次指定」。
-      // 2. **校验必须在建会话之前**：`create` 已经把会话造出来了，再拿一个不存在的
-      //    provider/model 去 `selectModel`，宿主会拒，而我们手上就留了一个建好却没派活、
-      //    卡上也没记 sessionId 的野会话——面板上看不见，它却占着工作区资源。
-      //    所以先查清单，值不对直接返回，一个字都没造。
-      //
-      // 老宿主 / llm 服务拿不到清单：**放行、不带模型、只在报告里说一句**，
-      // 跟 agentPreset 的三层降级一个套路（拦下来等于「装新版插件就派不出卡」）。
-      let appliedModel = null
-      let modelNote = ''
-      const bodyModel = clean(modelFromBody)
-      if (bodyModel) {
-        const parsedModel = parseModelSpec(bodyModel)
-        if (!parsedModel) {
-          return {
-            ok: false,
-            error: '--model 的写法不对：' + bodyModel + '。应该是 provider/model，例如 llamacpp/qwen3-8b。',
-          }
-        }
-        const catalog = await listModelCatalog()
-        if (!catalog.ok) {
-          modelNote = catalog.error + '（这次没指定模型，按宿主默认模型跑）'
-        } else {
-          const providerEntry = catalog.providers.find((item) => item.id === parsedModel.provider)
-          const availableProviders = catalog.providers.map((item) => item.id).join(' / ')
-          if (!providerEntry) {
-            return {
-              ok: false,
-              error: '--model 里的 provider 不在清单里：' + parsedModel.provider + '。可用 provider：' + availableProviders,
-            }
-          }
-          const knownModels = providerEntry.models.map((item) => item.id)
-          if (!knownModels.includes(parsedModel.model)) {
-            const availableModels = knownModels.length ? knownModels.join(' / ') : '（这个 provider 没报出任何模型）'
-            return {
-              ok: false,
-              error: '--model 里的模型不在清单里：' + parsedModel.model + '。'
-                + providerEntry.id + ' 可用的模型：' + availableModels,
-            }
-          }
-          appliedModel = parsedModel
-        }
-      }
+      const modelCheck = await resolveDispatchModel(modelFromBody)
+      if (!modelCheck.ok) return modelCheck
+      const { appliedModel, modelNote } = modelCheck
 
       // 硬闸门（2026-12-12）：**卡正文为空就不许派。**
       //
@@ -3213,60 +3375,8 @@ export function apply(ctx, rawConfig = {}) {
       // 跟卡一起落盘，让面板/人看得见「这次其实没在目标权限下跑」。
       let fallbackPermissionSkipped = ''
 
-      // 真正换模型：`session/selectModel`（service sessionController）。
-      //
-      // 为什么不能用 `create({ model })`：SessionCreateRequest 的 schema 只有
-      // workspaceId / cwd / sessionId / agentPreset 四个键，strict codec 是
-      // additionalProperties: false，多塞一个 provider/model 会被宿主直接拒。
-      //
-      // 顺序是 create → selectModel → 还原全局默认 → prompt：
-      // selectModel 只对「下一个请求」生效（selectForNextRequest），所以必须在
-      // prompt 之前调；还原全局默认只是改设置，放 prompt 之前之后都行，
-      // 但早还原早安全——万一 prompt 抛了，设置也已经回原样了。
-      //
-      // **副作用要处理**：宿主那版 selectModel 末尾有一句
-      // `agentDefaultModel.saveSelection(selected)`，会把用户**全局默认模型**
-      // 也改成这次选的那个。用户在切模型时被插件悄悄改设置，比模型漂移更难受。
-      // 所以先读原值，调完立刻写回；写回失败要 console.warn 一行说清，别静默。
-      if (appliedModel) {
-        const defaults = getAgentDefaultModel()
-        let previousSelection = null
-        try {
-          if (defaults && typeof defaults.currentSelection === 'function') {
-            previousSelection = defaults.currentSelection()
-          }
-        } catch (error) {
-          console.warn('[dsh-butler] 读全局默认模型失败，这次换模型后无法还原：', error?.message ?? error)
-          previousSelection = null
-        }
-        try {
-          await controller.selectModel({
-            sessionId,
-            provider: appliedModel.provider,
-            model: appliedModel.model,
-          })
-        } catch (error) {
-          // 会话已经建出来了，这时不该装没事继续跑：工人会用**不是我指定的**模型干活，
-          // 而卡上记的 sessionId 又确实是这个会话。照旧返回但把 sessionId 带上，
-          // 让调用方/人能去收尸。
-          return {
-            ok: false,
-            error: '会话建好了但换模型失败：' + (error?.message ?? error),
-            sessionId,
-          }
-        }
-        if (previousSelection && defaults && typeof defaults.saveSelection === 'function') {
-          try {
-            await defaults.saveSelection(previousSelection)
-          } catch (error) {
-            // 写回失败 = 用户的全局默认已经被这次派卡改掉了。这条必须能看见。
-            console.warn(
-              '[dsh-butler] 全局默认模型没能还原成 ' + previousSelection.provider + '/' + previousSelection.model
-              + '，请手动检查设置：', error?.message ?? error,
-            )
-          }
-        }
-      }
+      const modelSwitch = await selectDispatchModel(controller, sessionId, appliedModel)
+      if (!modelSwitch.ok) return modelSwitch
 
       // 权限档在 prompt 之前设好：会话收到第一条消息时就已经在该有的权限里，
       // 不用「先被沙箱挡住 → 提审批 → 等自动批」这一圈（那圈里它可能已经走偏）。
@@ -3278,7 +3388,6 @@ export function apply(ctx, rawConfig = {}) {
       // 为了一个没人要过的默认值把整张卡派不出去，是本末倒置——
       // 这种情况下退回老行为（不设权限、照常派），并在卡上记一笔原因。
       // 显式给的（--permission / 卡上 permission）失败才是真错误，照旧拦。
-      const explicitPermission = Boolean(bodyPermission || cardPermission)
       if (effectivePermission) {
         const permission = await setSessionPermission(sessionId, effectivePermission, new AbortController().signal)
         if (!permission.ok) {
@@ -3315,43 +3424,7 @@ export function apply(ctx, rawConfig = {}) {
       // 用户会以为没派出去，又派一次，同一张卡挂两个会话。
       const renamed = await renameDispatchedSession(sessionId, card)
 
-      card.status = 'doing'
-      card.sessionId = sessionId
-      card.dispatchedAt = new Date().toISOString()
-      // 执行历史：每次派卡追加一条。result/settledAt/settleReason 留空，等结算回填。
-      // 老卡没有 executions → 当空数组起步；但只在真要 append 时才建这个字段（上面那原则）。
-      {
-        const startedAt = card.dispatchedAt
-        const history = Array.isArray(card.executions) ? card.executions : []
-        history.push({ sessionId, startedAt, result: '', settledAt: '', settleReason: '', error: '' })
-        card.executions = history.length > EXECUTION_HISTORY_MAX ? history.slice(-EXECUTION_HISTORY_MAX) : history
-      }
-      // 派卡时的工作区绝对路径，写进卡里。
-      //
-      // 为什么卡要自己记这个：卡上的 scope 写的是相对路径（`src/dsh-butler/index.js`），
-      // 现在能这么写，全靠「板、工人会话、代码在同一个工作区」。板将来挪到
-      // ~/.dsh/butler/ 之后就没了这个基准，相对路径会变成无根之木。
-      // 记下来以后，resolveScopePaths(card.scope, card.workspaceCwd) 就能还原成绝对路径。
-      //
-      // 值就是 dispatchCwd（= ws || workspaceCwd），跟建会话、跟结算里算
-      // 会话日志目录用的是同一个来源——三处口径必须一致，不然检测会拿错目录。
-      // 空值不写：没有工作区的老派法写个空串只会让人以为「记过了」。
-      if (dispatchCwd) card.workspaceCwd = dispatchCwd
-      // 兜底档没设上时记一笔。不写成 permission 字段（那会让下一次派卡误以为
-      // 这是卡上指定的权限），单独一个字段，含义是「这次其实没换上目标权限」。
-      if (fallbackPermissionSkipped) {
-        card.permissionSkipped = { permission: effectivePermission, reason: fallbackPermissionSkipped, at: new Date().toISOString() }
-      } else {
-        delete card.permissionSkipped
-      }
-      // 重新派卡 = 这张卡又开始了。上一次结算留下的戳必须清掉，不然面板上会一直挂着
-      // 「会话跑完 · 自动结算」而卡其实正在做——那比不显示更误导人。
-      delete card.settledAt
-      delete card.settleReason
-      // 通知戳同理会过期：重派之后这张卡再结算就是一次新的「干完了」，
-      // 不清掉的话第二次结算会被当成「已经通知过」，管家永远收不到那条。
-      delete card.settledNotifiedAt
-      await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+      await markCardDispatched(boardPath, board, cards, card, sessionId, dispatchCwd, effectivePermission, fallbackPermissionSkipped)
       return {
         ok: true,
         sessionId,
