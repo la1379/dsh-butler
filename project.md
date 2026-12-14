@@ -261,7 +261,7 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 
 | 验证项 | 结果 | 日期 |
 |---|---|---|
-| `node test/all.mjs` | **52 套全绿，3483 条断言**（跳过 1 条：`ci-workflow` 的「本地执行工作流命令」，外层就是它自己，会无限递归） | 2026-12-13 |
+| `node test/all.mjs` | **54 套全绿，3608 条断言**（跳过 1 条：`ci-workflow` 的「本地执行工作流命令」，外层就是它自己，会无限递归） | 2026-12-14 |
 | 干净 clone 后跑全量 | 45 套全绿 3111 条，跳过 6 条（都是本机才有的东西：真板、会话目录） | 2026-12-12 |
 | 真 Edge 主链路（`test/panel-e2e.mjs`） | 真浏览器里点完加卡 / 打回 / 通过，31 条断言，跑完 headless msedge 残留 0 | 2026-12-13 |
 | `npm pack` 后解包真跑 | 14 个文件、249975 字节，SHA256 `649B0E5F…979A8073`；解包后 `工人守则.md` / `管家开机词.md` 文件名正常（`tar -tzf` 在 PowerShell 控制台显示成乱码是控制台编码问题，不是包坏了） | 2026-12-12 |
@@ -495,7 +495,7 @@ v0.1.2 发出后收到一份十项评审。下面这张表是**核过之后**的
 | 1 | ~~测试没在真浏览器里跑过~~ | **已解决（c109/c111）**：`test/panel-e2e.mjs` 用真 Edge + CDP 跑加卡 / 打回 / 通过 主链路，31 条断言；`test/panel-html.mjs` 的 `prompt` / `confirm` 桩改成照真宿主抛错，谁再引进原生 `prompt` 当场红 | ~~大~~ 已收 |
 | 2 | 派卡默认最高权限，scope 只在事后抽查 | `src/dsh-butler/index.js` `dispatchDefaultPermission: 'danger-full-access'`；`watchPathInScopeWithDisk` 只在观察器里用，派卡路径零拦截。**2026-12-13 定论：全权限 + `approval=never` 时插件拿不到任何事前拦截时机**（见「③ 的落地口径」），所以这条改走「越界流水记全」（c112 已落） | 大（权限设计仍未动） |
 | 3 | ~~没有 CI~~、没有 lint、没有根 `package.json` | **CI 已解决（c110）**：`.github/workflows/test.yml` 28 行，`windows-latest` / Node 24 / `node test/all.mjs`，README 挂徽章，`test/ci-workflow.mjs` 153 行盯着工作流内容。仍缺：`.eslintrc*` / `eslint.config.js` / `.prettierrc*` / `.editorconfig` / 根 `package.json` / `CONTRIBUTING.md` | 中（CI 已补，lint 未补） |
-| 4 | 代码集中在超大函数里 | **`index.js` 已从 6108 行降到 5700 行（c118）**：apply 内的九组纯函数整块搬进 `card-shape.js` / `config-shape.js` / `card-ids-fresh.js` / `http-guards.js` / `worker-text.js` / `reminders-view.js` / `static-files.js` / `bootword-consts.js` / `approve-patterns.js`，`export function apply` 现在 `:2074` 起、还有 **3626 行（64%）**。`client.js` **3405 行**里大写组件函数只有 `Panel`（`:906`）一个，占了 2499 行（73%）；`butler-cli.mjs` 的 `main` 585 行、22 个 `case`。**拆 `apply` 之所以能零测试改动落地**：45 个测试文件从 `index.js` import 的 32 个名字全是模块级声明，`apply` 内部名字没有任何测试直接 import。**拆 `Panel` 的阻力仍在**（`panel-html.mjs` 把 `client.js` 整份塞进 `__ModuleLoader__` 跑；`__ModuleLoader__.require.async` 只认 `client.<字母数字>.js` 这种块名、同步 require 只认包名，相对路径必抛，还得同步改 `panel.html` 那个假 loader） | 中（`apply` 已拆，`Panel`/`main` 未拆） |
+| 4 | 代码集中在超大函数里 | **`index.js` 已从 6108 行降到 5700 行（c118）**：apply 内的九组纯函数整块搬进 `card-shape.js` / `config-shape.js` / `card-ids-fresh.js` / `http-guards.js` / `worker-text.js` / `reminders-view.js` / `static-files.js` / `bootword-consts.js` / `approve-patterns.js`，`export function apply` 现在 `:2074` 起、还有 **3626 行（64%）**。`client.js` **3879 行**里大写组件函数只有 `Panel`（`:2495`）一个，占了 1350 行（35%）；大块已提成 factory 作用域的 `cardNodeView(env, card)`（`:936` 起 821 行）与 `panelView(env)`（`:1759` 起 735 行），`Panel` 只剩 hooks + env 构造。`butler-cli.mjs` 的 `main` 从 612 行降到 **95 行**，22 个 case 提成 21 个 `cmdXxx` handler（最长 `cmdReminder` 93 行）。**拆 `apply` 能零测试改动落地**：45 个测试文件从 `index.js` import 的 32 个名字全是模块级声明。**拆 `Panel`/`main` 都只能同文件内提取**：`panel-html.mjs` 把 `client.js` 整份塞进 `__ModuleLoader__` 跑（`require.async` 只认块名），`butler-cli.mjs` 被 10 套测试单文件拷进临时目录；`doc-cli.mjs` 还用 `/case '([a-z][a-z-]*)':/g` 从源码文本抓命令名，`main` 的派发只能保留薄 `switch` | 中（`apply`/`Panel`/`main` 都已拆，还剩 `assignIdsToFresh`/`dispatch` 等 58 个硬骨头） |
 | 5 | 全靠轮询，没有事件推送 | 面板两处 `setInterval`（`tick` 10s、标题上报 8s），结算 `SETTLE_INTERVAL_MS = 60_000`；全插件只订阅了 `ctx.on(...)` **1 处**。**2026-12-12 纠正**：宿主确实有事件通道（asar 里捞到 `agent/error`、`agent/status`、`approval/asked`、`session/disposed`），早先说「宿主没有事件通道」要收回——是「有通道，我们只用了一个」 | 中 |
 | 6 | 不跟宿主主题、没有无障碍 | `client.js` 里 `aria-` / `role=` / `tabIndex` 各 **0** 处；94 次 hex、**87 个不同色值**、`THEMES` 手写五套；`var(--` 0 次、`getComputedStyle` 0 次、`prefers-color-scheme` 无。c116 只做了字号分层与栅格，**没碰无障碍也没碰主题变量** | 中 |
 | 7 | `board.json` 没有格式版本号 | 顶层只有 `project/mainline/butler/cards/proposals/updated`（2026-12-13 实测）；代码里 `"version"` 出现 0 次、`migrat` 0 次 | 中（越晚越贵） |
@@ -534,7 +534,7 @@ published a month ago by GitHub Actions
 | 2 | GitHub Actions：push 跑 `node test/all.mjs` | 成本极低，堵「忘了跑测试就发版」。**用户拍板：可以加** → **✅ c110 交付**（`.github/workflows/test.yml`，28 行） |
 | 3 | 越界写盘流水记全（文件名 / 时间 / 卡号进 `audit/`） | **用户拍板不动权限**，改用事后可回溯。见下面「③ 的落地口径」 → **✅ c112 交付**（`audit-out-of-scope.mjs`，348 行 60 条） |
 | 4 | `window.prompt` 的桩改成抛错 | 几分钟的活，跟着第 1 条一起做 → **✅ c109 交付**（桩改抛错 + confirm 抛错分支断言） |
-| 5 | 拆 `apply` / `Panel` / `main` | 纯重构，没有新行为，得挑一个没有卡在跑的窗口做。**`apply` 那半 ✅ c118 交付**（九组纯函数搬成九个模块，`index.js` 6108 → 5700 行，测试零改动）。剩 `Panel`（要连 `panel.html` 假 loader 一起改）与 `main`（`butler-cli.mjs` 两份必须逐字相同，`test/cli-portable.mjs` 盯着） |
+| 5 | 拆 `apply` / `Panel` / `main` | 纯重构，没有新行为，得挑一个没有卡在跑的窗口做。**`apply` ✅ c118 交付**（九组纯函数搬成九个模块，`index.js` 6108 → 5700 行，测试零改动）。**`Panel` ✅ c125 交付**（`cardNode` → `cardNodeView(env, card)` 821 行、`return` 大段 → `panelView(env)` 735 行，env 40/73 字段构造后写入 0、函数内 `react.use*` 0 次，测试零改动）。**`main` ✅ c126 交付**（612 行 → 95 行，21 个 `cmdXxx` handler，两份 CLI 逐字节相同，测试零改动）。三张卡全在 `client.js`/`butler.mjs` 同文件内提取，没拆新文件 |
 | 6 | 其余（事件推送、无障碍、主题变量、schema 版本、错误日志、截图、npm 改名、**自动打包**） | 有空再干，不该跟上面抢位置。**错误日志这条已部分落地**：c113 把结算失败计数与最近错误落进 `state().settleHealth`。**截图那条 ✅ c120 交付**（README 六段结构 + 目录导航 + 3 徽章 + 4 张真截图，`test/readme-nav.mjs` 12 条断言） |
 | 7 | 主线可改 + 短期目标便签（见下方「第 7 位的短期目标便签」） | 用户 2026-12-13 点名，**明确要求排在 6 之后**。真实痛点是「短期目标只能翻聊天记录」 → **✅ c119 交付**（主线非空时右侧多一颗「改」，编存仍走同一个 `saveMainline`；便签读 `board.notes`，勾选/删除/新增都发完整数组；后端零改动）。后续 c121 补「多行可编辑」 |
 
@@ -578,6 +578,15 @@ published a month ago by GitHub Actions
 
 ## 更新记录
 
+- 2026-12-14：**c119–c126 九张卡连着落地：便签、多行编辑、审阅区折叠、胶囊拖动，最后把 `Panel()` 与 `main()` 也拆了**。全量 **54 套 3608 条断言**（跳过 1 条 `ci-workflow` 自递归）。
+  - **c119 主线可改 + 短期目标便签（`26e98c5`）**：主线非空时右侧多一颗「改」，保存走原来的 `saveMainline`；便签读写 `board.notes`（数组 `[{text, at}]`），勾选/删除/新增发完整数组，后端零改动。板级字段跟卡生命周期无关，归档卡不影响便签。
+  - **c120 README 对外化（`e2c169b` / `8756399`）**：六段结构 + 可点击目录导航 + GitHub Actions / license / Node 徽章 + 4 张真截图（`docs/shots/`），新增 `test/readme-nav.mjs` 12 条断言。
+  - **c121 主线与短期目标改多行可编辑（`b41e136`）**：新增 `editTextareaStyle(theme)`（`client.js:559`）与 `textareaRows(text)`（`:572`，`Math.min(8, Math.max(3, Math.ceil(len/28)))`），主线、便签编辑、新增便签三处全换 `textarea`，Enter 换行 / Ctrl+Enter 保存 / Esc 取消。**`editInputStyle` 没动**。撞松四套测试定位器（`panel-review`/`say`/`butler-appoint`/`panel-e2e` 按「页面上有几个 textarea」认输入条），统一改成按 placeholder 或 `readOnly` 认。
+  - **c123 审阅区「预设」「模型」默认折叠（`cf47585` / `4f966f0`）**：`dispatchOptsOpen` 默认 false，收起时整块不渲染进树（不是 `display:none`）；删掉两句小字说明，只留三条警告；真浏览器实测收起 844px / 摊开 919px，**摊开多 75px**。四组反向验证均红。
+  - **c124 收起态胶囊能拖走、原位留虚线框（`7e9f2a9`）**：胶囊接 `placement`、可按住拖走并存回 `POS_KEY`，拖走后原位渲染 `1px dashed` 虚线锚点（`borderRadius:999`、`key:'homeAnchor'`），点锚点归位；`movedRef` 门闩区分「点击开合」与「拖过」。抽 `HOME_INSET = 16` 与 `resetToHome()` 单一出口。
+  - **c125 拆 `client.js` 的 `Panel()`**：`cardNode` 821 行 → factory 作用域 `cardNodeView(env, card)`（`:936`），`return` 大段 → `panelView(env)`（`:1759`），`Panel` 只剩 1350 行（`:2495`）管 hooks + `cardEnv`（40 字段）/ `panelEnv`（73 字段）。env 构造后零写入、`cardNodeView`/`panelView` 内零 `react.use*`、测试零改动。
+  - **c126 拆 `butler.mjs` 的 `main()`**：612 行 `switch` 拆成 21 个 `cmdXxx` handler，`main` 只剩 **95 行**（`:2252-2347`）；两份 CLI 逐字节相同（SHA256 `0B8DC601…CF4359`）。**`test/doc-cli.mjs:30` 用 `/case '([a-z][a-z-]*)':/g` 从源码文本抓命令名**，所以派发只能保留薄 `switch`，不能换 `Map`——已补进踩坑口径。顺手发现 `cmdAdd` 那句「加了 cN：标题」输出无断言守着（反向验证删掉它全量仍全绿），记进 c126 备注待补。
+  - **c122 已派出**（`session-d081cd52-6054-4469-86ad-ca91c8cefa42`）：面板顶部计数行的模型串下沉成第二行，完整显示不截断。
 - 2026-12-13：**外部评审优先级表 1–4 全部落地，另外顺手修了三个自己踩的坑；八条卡拆成八个提交**。全量从 45 套 3111 条涨到 **51 套 3449 条**（跳过 1 条，`ci-workflow` 那条「本地执行工作流命令」外层就是它自己，会无限递归）。八条提交：`67ad2a5` c109 → `ce4b669` c110/c111 → `dcfdcfa` c112 → `4c67e1e` c113 → `6c597c1` c114 → `c9bfb00` c115 → `16c5abf` c116 → `dc5b2bb` c117，用户要求「拆开，方便回滚」，所以按卡切而不是按文件切。
   - **c109 把 prompt 桩改成照真宿主抛错**。`test/panel-html.mjs` 原来自己实现了一个返回「原因写这里」的 `window.prompt`，把「Electron 里 prompt 必抛」这个真实差异填平了（就是上面「纠正一」说的那个坑）。现在桩直接抛，谁再引进原生 `prompt` 当场红。**反向验证发现一件意外的事**：把 `client.js` 里删卡与叫停两个 `catch` 体改成空块，真正会红的只有「toast 说『这儿弹不出确认框』」那一条，另两条「不发请求」的断言本来就不抛也不发——**能区分真假的只有 toast 那条**。改回全绿。
   - **c110 GitHub Actions**：`.github/workflows/test.yml` 28 行，`windows-latest` / Node 24 / `node test/all.mjs` / `timeout-minutes: 15` / 并发组按 ref 取消。`test/ci-workflow.mjs` 153 行把工作流当数据核（命令名逐字相同、`runs-on: windows-latest`、徽章链接指向真存在的工作流）。三条反向验证（改命令名 / 改徽章文件名 / 改成 ubuntu-latest）全部精确命中。
