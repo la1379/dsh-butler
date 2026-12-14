@@ -170,7 +170,20 @@ globalThis.document = {
   getElementById: () => null,
   createElement: () => noopEl,
   body: noopEl,
+  // c134：主题色 CSS 变量写到 documentElement.style，这里记下来好断言。
+  documentElement: {
+    style: (() => {
+      const vars = new Map()
+      return {
+        setProperty: (k, v) => { vars.set(k, String(v)) },
+        getPropertyValue: (k) => vars.get(k) ?? '',
+        removeProperty: (k) => { const old = vars.get(k) ?? ''; vars.delete(k); return old },
+        _vars: vars,
+      }
+    })(),
+  },
 }
+const rootVars = globalThis.document.documentElement.style
 const storage = new Map()
 globalThis.localStorage = {
   getItem: (key) => (storage.has(key) ? storage.get(key) : null),
@@ -513,12 +526,12 @@ check('排序：done 沉底', badgeText(rows.at(-1)) === '已收', badgeText(row
 check('排序结果跟 client.js 的 STATUS_ORDER 对得上',
   rows.map(badgeText).join('|') === renderedLive().map((card) => STATUS_LABEL[card.status]).join('|'))
 check('每行都有状态胶囊', rows.every((row) => statusBadge(row) !== undefined))
-check('doing 卡的左边框是 doing 色（#c4a671）', edgeColor(rows[0]) === '3px solid #c4a671', edgeColor(rows[0]))
-check('review 卡的左边框是 review 色（#7db1ca）', edgeColor(rows[1]) === '3px solid #7db1ca', edgeColor(rows[1]))
-check('blocked 卡的左边框是 blocked 色（#d59c95）', edgeColor(rows[2]) === '3px solid #d59c95', edgeColor(rows[2]))
-check('doing 卡的状态胶囊带 doing 色', badgeColor(rows[0]) === '#c4a671', badgeColor(rows[0]))
-check('review 卡的状态胶囊带 review 色', badgeColor(rows[1]) === '#7db1ca', badgeColor(rows[1]))
-check('blocked 卡的状态胶囊带 blocked 色', badgeColor(rows[2]) === '#d59c95', badgeColor(rows[2]))
+check('doing 卡的左边框是 doing 色（theme.doing → var(--butler-doing)）', edgeColor(rows[0]) === '3px solid var(--butler-doing)', edgeColor(rows[0]))
+check('review 卡的左边框是 review 色（theme.review → var(--butler-review)）', edgeColor(rows[1]) === '3px solid var(--butler-review)', edgeColor(rows[1]))
+check('blocked 卡的左边框是 blocked 色（theme.blocked → var(--butler-blocked)）', edgeColor(rows[2]) === '3px solid var(--butler-blocked)', edgeColor(rows[2]))
+check('doing 卡的状态胶囊带 doing 色', badgeColor(rows[0]) === 'var(--butler-doing)', badgeColor(rows[0]))
+check('review 卡的状态胶囊带 review 色', badgeColor(rows[1]) === 'var(--butler-review)', badgeColor(rows[1]))
+check('blocked 卡的状态胶囊带 blocked 色', badgeColor(rows[2]) === 'var(--butler-blocked)', badgeColor(rows[2]))
 
 // ————————————————————————————————————————————————
 // 八点五、「正文未填」标签：prompt 空着就得在卡面上写出这五个字（t117 / a6）
@@ -545,7 +558,7 @@ check('有 prompt 的卡不渲染这枚标签（p3 归档卡有 prompt，切过�
 check('「正文未填」标签用 theme.blocked 上色（11px 的小提醒，不抢状态色）', (() => {
   const tag = nopromptTagOf(rowOfTitle('没白话的老卡'))
   return Number(tag?.props?.style?.fontSize) === 11
-    && String(tag?.props?.style?.color ?? '').toLowerCase() === '#d59c95'
+    && String(tag?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-blocked)'
 })(), JSON.stringify({
   fontSize: nopromptTagOf(rowOfTitle('没白话的老卡'))?.props?.style?.fontSize,
   color: nopromptTagOf(rowOfTitle('没白话的老卡'))?.props?.style?.color,
@@ -818,7 +831,7 @@ check('正文是兜底时，首行那串字数用 theme.blocked 上色（不跟�
   const blocked = (clientSource.match(/id: 'onyx'[\s\S]*?blocked: '(#[0-9a-fA-F]{6})'/) ?? [])[1]
   const span = walk(c3PreviewRow).find((n) => n.type === 'span' && /工人会收到 \d+ 字/.test(text(n)))
   return String(blocked).toLowerCase() !== ''
-    && String(span?.props?.style?.color ?? '').toLowerCase() === String(blocked).toLowerCase()
+    && String(span?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-blocked)'
 })(), String(walk(c3PreviewRow).find((n) => n.type === 'span' && /工人会收到 \d+ 字/.test(text(n)))?.props?.style?.color))
 check('审阅区显示这次用的权限档', text(c3PreviewRow).includes('权限 danger-full-access'))
 check('审阅区里有「通过并派出去」和「取消」',
@@ -953,7 +966,7 @@ check('有「已归档」chip（张数挂在上面）', archChip !== undefined, 
 await act(() => archChip.props.onClick())
 check('点「已归档」chip：归档卡出现在列表里', archivedRows().length === 1, 'rows=' + archivedRows().length)
 check('归档卡用虚线左边框（3px dashed + muted）',
-  String(archivedRows()[0]?.props?.style?.borderLeft ?? '').toLowerCase() === '3px dashed #cddcea',
+  String(archivedRows()[0]?.props?.style?.borderLeft ?? '').toLowerCase() === '3px dashed var(--butler-muted)',
   String(archivedRows()[0]?.props?.style?.borderLeft))
 // c89：归档卡原来压 opacity 0.45 表示「收进档案了」，但压暗等于把 muted 从 4.75:1 拉回 3.6:1，
 // 坐远了根本看不清。现在靠「虚线 + 中性描边」区分层级，不再压暗。这条断言盯的就是别再压回去。
@@ -1220,8 +1233,8 @@ await act(() => themeBtn().props.onClick())
 check('点一次变「翠玉」', text(themeBtn()) === '翠玉', String(text(themeBtn())))
 check('配色存进 localStorage（dsh-butler:theme=jade）', storage.get('dsh-butler:theme') === 'jade',
   String(storage.get('dsh-butler:theme')))
-check('换配色后卡片边框跟着换（翠玉的 review = #98c2cc）',
-  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid #98c2cc',
+check('换配色后卡片边框跟着换（翠玉的 review 色走变量 --butler-review）',
+  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid var(--butler-review)',
   edgeColor(cardRows().find((row) => badgeText(row) === '待验收')))
 await act(() => themeBtn().props.onClick())
 check('再点变「墨蓝」', text(themeBtn()) === '墨蓝', String(text(themeBtn())))
@@ -1309,12 +1322,12 @@ check('非归档卡的 background 不是 transparent',
   JSON.stringify(currentRows.map((row) => row.props?.style?.background)))
 check('非归档卡（非已收）的 background 等于 theme.surface',
   currentRows.filter((row) => badgeText(row) !== '已收')
-    .every((row) => row.props?.style?.background === ONYX.surface),
+    .every((row) => row.props?.style?.background === 'var(--butler-surface)'),
   JSON.stringify(currentRows.filter((row) => badgeText(row) !== '已收').map((row) => row.props?.style?.background)))
 check('已收卡的 background 等于 theme.alt（比普通卡亮一档）',
   currentRows.filter((row) => badgeText(row) === '已收').length > 0
     && currentRows.filter((row) => badgeText(row) === '已收')
-      .every((row) => row.props?.style?.background === ONYX.alt),
+      .every((row) => row.props?.style?.background === 'var(--butler-alt)'),
   JSON.stringify(currentRows.filter((row) => badgeText(row) === '已收').map((row) => row.props?.style?.background)))
 // 源码级兜底：将来若有别的分支又写回 'transparent' 当卡片底，上面两条渲染断言可能恰好没覆盖到。
 check('源码：cardShellStyle 里没有把卡片底写成 transparent',
@@ -1329,6 +1342,86 @@ const shellBg = (panelHtml.match(/background: (#[0-9a-fA-F]{6}); color:/) ?? [])
 check('panel.html 启动壳底色 = THEMES[0].bg',
   String(shellBg).toLowerCase() === String(ONYX.bg).toLowerCase(),
   'shell=' + shellBg + ' theme=' + ONYX.bg)
+
+// c134：THEMES 六套全部映射成 CSS 变量 --butler-<field>，渲染时写到 documentElement，
+// 切换配色后根节点变量跟着换；样式对象里用 var(--butler-*) 引用。
+const THEME_FIELDS = [
+  'bg', 'surface', 'alt', 'border', 'text', 'muted', 'accent', 'btn',
+  'done', 'doing', 'todo', 'blocked', 'review',
+]
+const ALPHA_SUFFIXES = ['12', '14', '1a', '22', '2e', '33', '40', '66', '77', '88', '99']
+const fullThemes = themeEntries.map((block) => {
+  const pick = (key) => (block.match(new RegExp(key + ": '(#[0-9a-fA-F]{6})'")) ?? [])[1]
+  const row = { id: (block.match(/id: '(\w+)'/) ?? [])[1] }
+  for (const key of THEME_FIELDS) row[key] = pick(key)
+  return row
+})
+check('六套 THEMES 每套 13 个颜色字段都能解析出合法 hex',
+  fullThemes.length === 6 && fullThemes.every((t) => THEME_FIELDS.every((key) => /^#[0-9a-fA-F]{6}$/.test(String(t[key])))),
+  JSON.stringify(fullThemes.map((t) => t.id + ':' + THEME_FIELDS.filter((key) => !t[key]).join(','))))
+// 视觉颜色一个不变的硬表：六套 × 13 字段原样钉死。THEMES 删字段 / 改任何一位 hex 这里都红。
+const EXPECTED_THEME_HEX = [
+  { id: 'onyx', bg: '#1a1f23', surface: '#333d46', alt: '#4d5c6a', border: '#51657a', text: '#f6f9fd', muted: '#cddcea', accent: '#7abb09', btn: '#101509', done: '#a5e5ba', doing: '#c4a671', todo: '#97adbc', blocked: '#d59c95', review: '#7db1ca' },
+  { id: 'jade', bg: '#112220', surface: '#214440', alt: '#306661', border: '#2d736d', text: '#d8e3e2', muted: '#cfe3e1', accent: '#ff9670', btn: '#0c1917', done: '#91c99c', doing: '#cab893', todo: '#a6bed3', blocked: '#d7b2ae', review: '#98c2cc' },
+  { id: 'ink', bg: '#141a25', surface: '#2b3951', alt: '#41597f', border: '#42639a', text: '#d5d9de', muted: '#d1d7e0', accent: '#ff8880', btn: '#0e131a', done: '#82c18f', doing: '#c5b189', todo: '#9cb7ce', blocked: '#d2a9a4', review: '#8dbbc7' },
+  { id: 'pine', bg: '#0f201c', surface: '#1f413b', alt: '#2d6459', border: '#2a7364', text: '#d4dfdd', muted: '#cbdfdb', accent: '#bd9ff8', btn: '#0b1714', done: '#89c595', doing: '#c7b48e', todo: '#a0bad0', blocked: '#d4ada8', review: '#91bec9' },
+  { id: 'night', bg: '#172034', surface: '#2d3f65', alt: '#415d99', border: '#4268bb', text: '#e0e3e8', muted: '#dde1e9', accent: '#00d4ff', btn: '#121827', done: '#93ca9e', doing: '#ccbb98', todo: '#a8c0d4', blocked: '#d8b4b0', review: '#9dc5cf' },
+  { id: 'mist', bg: '#d7e2ea', surface: '#b1c5d5', alt: '#89a9c2', border: '#75a0c4', text: '#223646', muted: '#20384c', accent: '#674205', btn: '#eaecee', done: '#264d2e', doing: '#514328', todo: '#2e485e', blocked: '#663732', review: '#294a53' },
+]
+const hexMismatch = []
+for (let i = 0; i < EXPECTED_THEME_HEX.length; i += 1) {
+  const expected = EXPECTED_THEME_HEX[i]
+  const got = fullThemes[i] ?? {}
+  for (const key of ['id', ...THEME_FIELDS]) {
+    if (String(got[key] ?? '').toLowerCase() !== String(expected[key] ?? '').toLowerCase()) {
+      hexMismatch.push(expected.id + '.' + key + '=' + got[key])
+    }
+  }
+}
+check('六套视觉颜色一个不变：THEMES 6×13 字段严格等于原 hex 表',
+  fullThemes.length === 6 && hexMismatch.length === 0,
+  'bad=' + hexMismatch.join(' '))
+
+check('源码：styles 里引用 var(--butler-*)（CSS 变量层已接入）',
+  /var\(--butler-bg\)/.test(clientSource) && /var\(--butler-accent\)/.test(clientSource)
+  && /function themeFor\(/.test(clientSource) && /function applyThemeVars\(/.test(clientSource))
+check('渲染后 documentElement 上有 --butler-bg，且值 = 当前主题原 hex',
+  String(rootVars.getPropertyValue('--butler-bg')).toLowerCase() === String(fullThemes[0].bg).toLowerCase(),
+  'root=' + rootVars.getPropertyValue('--butler-bg') + ' theme=' + fullThemes[0].bg)
+check('关键元素样式含 var(--：卡片左边框 / 状态胶囊 / 卡片底色',
+  String(cardRows()[0]?.props?.style?.borderLeft ?? '').includes('var(--butler-')
+  && String(statusBadge(cardRows()[0])?.props?.style?.color ?? '').includes('var(--butler-')
+  && String(cardRows()[0]?.props?.style?.background ?? '').includes('var(--butler-'),
+  JSON.stringify({
+    edge: cardRows()[0]?.props?.style?.borderLeft,
+    badge: statusBadge(cardRows()[0])?.props?.style?.color,
+    bg: cardRows()[0]?.props?.style?.background,
+  }))
+// 逐套轮换：根节点 13 个字段都落成那一套的原 hex，alpha 变体 = hex + 后缀。
+for (let round = 0; round < 6; round += 1) {
+  if (round > 0) await act(() => themeBtn().props.onClick())
+  const expected = fullThemes[(round + 0) % 6] // 当前从 onyx（round 0）开始
+  const bad = THEME_FIELDS.filter((key) => {
+    const got = String(rootVars.getPropertyValue('--butler-' + key) ?? '').toLowerCase()
+    return got !== String(expected[key] ?? '').toLowerCase()
+  })
+  check('第 ' + (round + 1) + ' 套（' + expected.id + '）：根节点 --butler-<field> 全等于 THEMES 原 hex',
+    bad.length === 0, 'bad=' + bad.map((key) => key + '=' + rootVars.getPropertyValue('--butler-' + key)).join(' '))
+  const badAlpha = ALPHA_SUFFIXES.filter((suffix) => {
+    const got = String(rootVars.getPropertyValue('--butler-accent-' + suffix) ?? '').toLowerCase()
+    return got !== String(expected.accent + suffix).toLowerCase()
+  })
+  check('第 ' + (round + 1) + ' 套（' + expected.id + '）：--butler-accent-<后缀> = accent + 后缀（8 位 hex）',
+    badAlpha.length === 0, 'bad=' + badAlpha.map((s) => s + '=' + rootVars.getPropertyValue('--butler-accent-' + s)).join(' '))
+  check('第 ' + (round + 1) + ' 套（' + expected.id + '）：卡片边框与胶囊仍用 var(--butler-*)',
+    edgeColor(cardRows().find((row) => badgeText(row) === '待验收')).includes('var(--butler-review)')
+    && badgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === 'var(--butler-review)')
+}
+// 最后一轮后应回到 onyx（六次点击走完一圈）；恢复一次确保后面断言从 onyx 开始
+if (themeBtn() && text(themeBtn()) !== '曜石') await act(() => themeBtn().props.onClick())
+check('六套轮完根节点回曜石（--butler-bg = #1a1f23）',
+  String(rootVars.getPropertyValue('--butler-bg')).toLowerCase() === '#1a1f23',
+  String(rootVars.getPropertyValue('--butler-bg')))
 
 // ————————————————————————————————————————————————
 // 十七、独立窗口标记（panel.html 里那句 __BUTLER_STANDALONE__ 的作用）
@@ -1481,7 +1574,7 @@ check('透明度拉回 100：外壳恢复不透明', tree.props?.style?.opacity 
 // 配色：浮层里选墨蓝，卡片边框与顶栏按钮文字都得跟着走（两条路同一个状态）
 await act(() => themePick('墨蓝').props.onClick())
 check('浮层选墨蓝：卡片左边框变墨蓝 review 色',
-  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid #8dbbc7',
+  edgeColor(cardRows().find((row) => badgeText(row) === '待验收')) === '3px solid var(--butler-review)',
   edgeColor(cardRows().find((row) => badgeText(row) === '待验收')))
 check('浮层选墨蓝：顶栏那颗轮换按钮文字也变墨蓝',
   nodes().some((n) => n.type === 'button' && n.props?.title === '换配色' && text(n) === '墨蓝'))
@@ -1689,8 +1782,8 @@ check('「删除」紧挨在「派出去」右边（并排，不隔别的按钮�
 // 字号不低于 12px——卡面这一行本来就挤，再小就看不清了。
 check('「删除」样式跟编辑条那颗同一个口径（blocked 文字 / blocked 描边 / 透明底 / 12px）', (() => {
   const style = faceBtnOf(rowOfTitle('没白话的老卡'), FACE_DELETE)?.props?.style ?? {}
-  return style.color === ONYX_BLOCKED
-    && style.border === '1px solid ' + ONYX_BLOCKED + '66'
+  return style.color === 'var(--butler-blocked)'
+    && style.border === '1px solid var(--butler-blocked-66)'
     && style.background === 'transparent'
     && Number(style.fontSize) >= 12
 })(), JSON.stringify(faceBtnOf(rowOfTitle('没白话的老卡'), FACE_DELETE)?.props?.style))
@@ -1892,7 +1985,7 @@ check('越界角标的 title 列出文件名', String(watchTagOf(scopeRow)?.prop
 check('越界角标不把 level 字面量（out-of-scope）打上屏',
   !walk(scopeRow).some((n) => text(n).includes('out-of-scope')),
   JSON.stringify(walk(scopeRow).map(text).filter((t) => t.includes('scope'))))
-check('越界角标用 theme.blocked 色', String(watchTagOf(scopeRow)?.props?.style?.color ?? '').toLowerCase() === String(ONYX_BLOCKED).toLowerCase(),
+check('越界角标用 theme.blocked 色', String(watchTagOf(scopeRow)?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-blocked)',
   String(watchTagOf(scopeRow)?.props?.style?.color))
 
 // —— 可能已死：跟空转必须长得不一样（处置相反） ——
@@ -1906,7 +1999,7 @@ check('dead 角标的 title 说清会话可能已经退出',
   String(watchTagOf(deadRow)?.props?.title))
 check('dead 角标不把 level 字面量（dead）打上屏', !walk(deadRow).some((n) => text(n) === 'dead'),
   JSON.stringify(walk(deadRow).map(text).filter((t) => t === 'dead')))
-check('dead 角标用 theme.blocked 色', String(watchTagOf(deadRow)?.props?.style?.color ?? '').toLowerCase() === String(ONYX_BLOCKED).toLowerCase(),
+check('dead 角标用 theme.blocked 色', String(watchTagOf(deadRow)?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-blocked)',
   String(watchTagOf(deadRow)?.props?.style?.color))
 check('dead 与 stalled 文案不同（可能已死 ≠ 空转）', text(watchTagOf(deadRow)) !== text(watchTagOf(rowOfTitle(WATCH_TITLES.stalled))),
   text(watchTagOf(deadRow)) + ' vs ' + text(watchTagOf(rowOfTitle(WATCH_TITLES.stalled))))
@@ -1922,7 +2015,7 @@ check('stalled：doing 卡上出「空转」角标', text(watchTagOf(stalledRow)
 check('空转角标的 title 带最后一次写文件的分钟', String(watchTagOf(stalledRow)?.props?.title ?? '').includes('42'),
   String(watchTagOf(stalledRow)?.props?.title))
 check('空转角标用 theme.doing 色（跟 dead 的警告色分开）',
-  String(watchTagOf(stalledRow)?.props?.style?.color ?? '').toLowerCase() === String(ONYX_DOING).toLowerCase(),
+  String(watchTagOf(stalledRow)?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-doing)',
   String(watchTagOf(stalledRow)?.props?.style?.color))
 
 // —— 不该出现的三种：ok / 非 doing / 旧格式乱值 ——
@@ -1994,7 +2087,7 @@ check('空主线 + 无 error：不出现「读不到 board.json」', !text(tree)
   text(tree).slice(0, 160))
 check('空主线 + 无 error：这一行用 theme.muted（不当错误色）', (() => {
   const hint = nodes().find((n) => n.type === 'div' && text(n) === MAINLINE_SECTION)
-  return String(hint?.props?.style?.color ?? '').toLowerCase() === String(ONYX_MUTED).toLowerCase()
+  return String(hint?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-muted)'
 })(), String(nodes().find((n) => n.type === 'div' && text(n) === MAINLINE_SECTION)?.props?.style?.color))
 check('空主线 + 无 error：这一行是正文字号（12px，不压小）', (() => {
   const hint = nodes().find((n) => n.type === 'div' && text(n) === MAINLINE_SECTION)
@@ -2014,7 +2107,7 @@ check('空主线 + 有 error：用 theme.blocked 错误色', (() => {
   // 这一句，而卡片带 color: theme.text。取**最深**的那个（里层那句），别取到外框。
   const hits = nodes().filter((n) => n.type === 'div' && text(n) === REAL_ERROR)
   const row = hits.at(-1)
-  return hits.length > 0 && String(row?.props?.style?.color ?? '').toLowerCase() === String(ONYX_BLOCKED).toLowerCase()
+  return hits.length > 0 && String(row?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-blocked)'
 })(), JSON.stringify(nodes().filter((n) => n.type === 'div' && text(n) === REAL_ERROR)
   .map((n) => String(n.props?.style?.color))))
 check('空主线 + 有 error：不出现「填主线」入口（板都没读到，别给个写不进去的按钮）',
@@ -2058,7 +2151,7 @@ check('主线条的标签走 FS_LABEL 那一档（加粗 + 次要色，不跟正
   return fsLabel > 0
     && Number(label?.props?.style?.fontSize) === fsLabel
     && Number(label?.props?.style?.fontWeight ?? 0) >= 600
-    && String(label?.props?.style?.color ?? '').toLowerCase() === String(muted).toLowerCase()
+    && String(label?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-muted)'
 })(), JSON.stringify((() => {
   const card = mainlineCard()
   const holder = card ? parentOf(card) : undefined
@@ -2805,7 +2898,7 @@ await paint()
     return FS_LABEL_C > 0
       && Number(label?.props?.style?.fontSize) === FS_LABEL_C
       && Number(label?.props?.style?.fontWeight ?? 0) >= 600
-      && String(label?.props?.style?.color ?? '').toLowerCase() === String(ONYX_MUTED).toLowerCase()
+      && String(label?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-muted)'
   })(), JSON.stringify((() => {
     const card = noteCard()
     const holder = card ? parentOf(card) : undefined
@@ -2879,7 +2972,7 @@ await paint()
   check('做完的那条划掉并降到次要色（删除线 + theme.muted）', (() => {
     const span = noteTextSpan(noteRows()[1])
     return String(span?.props?.style?.textDecoration ?? '') === 'line-through'
-      && String(span?.props?.style?.color ?? '').toLowerCase() === String(ONYX_MUTED).toLowerCase()
+      && String(span?.props?.style?.color ?? '').toLowerCase() === 'var(--butler-muted)'
   })(), JSON.stringify({
     textDecoration: noteTextSpan(noteRows()[1])?.props?.style?.textDecoration,
     color: noteTextSpan(noteRows()[1])?.props?.style?.color,
@@ -2890,7 +2983,7 @@ await paint()
   check('没勾的那条不受影响（还是原色、没有删除线）', (() => {
     const span = noteTextSpan(noteRows()[0])
     return String(span?.props?.style?.textDecoration ?? '') === 'none'
-      && String(span?.props?.style?.color ?? '').toLowerCase() !== String(ONYX_MUTED).toLowerCase()
+      && String(span?.props?.style?.color ?? '').toLowerCase() !== 'var(--butler-muted)'
   })(), JSON.stringify({
     textDecoration: noteTextSpan(noteRows()[0])?.props?.style?.textDecoration,
     color: noteTextSpan(noteRows()[0])?.props?.style?.color,
@@ -3255,7 +3348,7 @@ check('c124：虚线框是固定定位、原位 right/bottom 16、可点、标�
   && String(anchor()?.props?.title ?? '') === HOME_ANCHOR_TITLE,
   JSON.stringify(anchor()?.props?.style))
 check('c124：虚线框平时用 border 色（没高亮）',
-  String(anchor()?.props?.style?.border ?? '').includes('#51657a'),
+  String(anchor()?.props?.style?.border ?? '').includes('var(--butler-border)'),
   String(anchor()?.props?.style?.border))
 
 // —— 4) 拖过一次之后的那一下 click 不算点击（门闩），再点一次才算 ——
@@ -3282,7 +3375,7 @@ drag2.move?.(ptrEvt(1120, 866))
 await settle()
 await paint()
 check('c124：拖着经过虚线框时边框换成强调色（高亮）',
-  String(anchor()?.props?.style?.border ?? '').includes('#7abb09'),
+  String(anchor()?.props?.style?.border ?? '').includes('var(--butler-accent)'),
   String(anchor()?.props?.style?.border))
 drag2.up?.(ptrEvt(1120, 866))
 await settle()

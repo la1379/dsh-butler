@@ -239,10 +239,10 @@ const metaSpansOf = (shell) => walk(shell).filter((n) => n.props?.style?.gap ===
 
 const shells = cardShells()
 check('每张在板上的卡一个外壳（' + LIVE + ' 条）', shells.length === LIVE, 'got=' + shells.length)
-check('卡外壳按状态给左边框色（doing = #c4a671）',
-  String(shells[0].props.style.borderLeft).toLowerCase() === '3px solid #c4a671', shells[0].props.style.borderLeft)
+check('卡外壳按状态给左边框色（doing → var(--butler-doing)）',
+  String(shells[0].props.style.borderLeft).toLowerCase() === '3px solid var(--butler-doing)', shells[0].props.style.borderLeft)
 check('状态胶囊存在且带状态色（doing）',
-  badgeTexts(shells[0]).includes('在做') && String(badgesOf(shells[0])[0].props.style.color).toLowerCase() === '#c4a671',
+  badgeTexts(shells[0]).includes('在做') && String(badgesOf(shells[0])[0].props.style.color).toLowerCase() === 'var(--butler-doing)',
   JSON.stringify(badgeTexts(shells[0])))
 check('卡片上不再有阶段胶囊（阶段已删）',
   !badgeTexts(shells[0]).some((t) => /^阶段 /.test(t) || t === '未归'), JSON.stringify(badgeTexts(shells[0])))

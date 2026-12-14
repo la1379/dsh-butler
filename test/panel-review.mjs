@@ -193,12 +193,12 @@ if (HAS_REAL_BOARD) {
   const edgeColors = cardRows().map((n) => String(n.props?.style?.borderLeft ?? '').toLowerCase())
   const reviewIndex = renderedCards.findIndex((card) => card.id === REVIEW_CARD)
   const shownCards = renderedCards
-  check('review 卡左边框用 review 色', edgeColors[reviewIndex] === '3px solid #7db1ca', 'idx=' + reviewIndex + ' color=' + edgeColors[reviewIndex])
+  check('review 卡左边框用 review 色', edgeColors[reviewIndex] === '3px solid var(--butler-review)', 'idx=' + reviewIndex + ' color=' + edgeColors[reviewIndex])
   const doingIndex = shownCards.findIndex((card) => card.status === 'doing')
-  check('doing 卡左边框仍用 doing 的黄', doingIndex < 0 || edgeColors[doingIndex] === '3px solid #c4a671', 'idx=' + doingIndex + ' color=' + edgeColors[doingIndex])
+  check('doing 卡左边框仍用 doing 的黄', doingIndex < 0 || edgeColors[doingIndex] === '3px solid var(--butler-doing)', 'idx=' + doingIndex + ' color=' + edgeColors[doingIndex])
   // 状态胶囊也带状态色：文字色 = theme[status]
   const reviewBadgeColor = String(statusBadges()[reviewIndex]?.props?.style?.color ?? '').toLowerCase()
-  check('review 卡状态胶囊带 review 色', reviewBadgeColor === '#7db1ca', 'color=' + reviewBadgeColor)
+  check('review 卡状态胶囊带 review 色', reviewBadgeColor === 'var(--butler-review)', 'color=' + reviewBadgeColor)
 
   // 状态文案
   check('卡片行显示「待验收」', text(tree).includes('待验收'), '')

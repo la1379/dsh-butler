@@ -137,6 +137,76 @@ window.__ModuleLoader__.load({
       },
     ]
 
+    // 主题色走 CSS 变量层（c134）：THEMES 仍是唯一色表（原 hex 一个不动），
+    // 渲染时把当前这套写到 document.documentElement 的 --butler-<字段> 上，
+    // 样式对象里引用 var(--butler-xxx)。带透明度的旧写法 color+'66' 对应
+    // --butler-<字段>-<后缀>（值为 #rrggbbaa，跟原来的 8 位 hex 同义）。
+    const THEME_COLOR_KEYS = [
+      'bg', 'surface', 'alt', 'border', 'text', 'muted', 'accent', 'btn',
+      'done', 'doing', 'todo', 'blocked', 'review',
+    ]
+    const ALPHA_SUFFIXES = ['12', '14', '1a', '22', '2e', '33', '40', '66', '77', '88', '99']
+
+    function themeVar(key, suffix) {
+      return 'var(--butler-' + key + (suffix ? '-' + suffix : '') + ')'
+    }
+
+    function themeVars(theme) {
+      const vars = {}
+      for (const key of THEME_COLOR_KEYS) {
+        const hex = String(theme?.[key] ?? '')
+        if (!hex) continue
+        vars['--butler-' + key] = hex
+        for (const suffix of ALPHA_SUFFIXES) vars['--butler-' + key + '-' + suffix] = hex + suffix
+      }
+      return vars
+    }
+
+    // 派生 theme：颜色字段全部是 var(--butler-xxx)，id/name 原样保留。
+    // 动态取色（theme[status] / theme[chip.key]）照样工作。
+    function themeFor(theme) {
+      return {
+        id: theme?.id,
+        name: theme?.name,
+        bg: 'var(--butler-bg)',
+        surface: 'var(--butler-surface)',
+        alt: 'var(--butler-alt)',
+        border: 'var(--butler-border)',
+        text: 'var(--butler-text)',
+        muted: 'var(--butler-muted)',
+        accent: 'var(--butler-accent)',
+        btn: 'var(--butler-btn)',
+        done: 'var(--butler-done)',
+        doing: 'var(--butler-doing)',
+        todo: 'var(--butler-todo)',
+        blocked: 'var(--butler-blocked)',
+        review: 'var(--butler-review)',
+      }
+    }
+
+    // 给 var token 补透明度后缀：var(--butler-accent) + '22' → var(--butler-accent-22)。
+    function alphaVar(color, suffix) {
+      const token = String(color ?? '')
+      const hit = token.match(/^var\(--butler-([a-z0-9]+)\)$/)
+      if (hit) return themeVar(hit[1], suffix)
+      return token + suffix
+    }
+
+    let appliedThemeVarKeys = []
+    function applyThemeVars(theme) {
+      try {
+        const el = typeof document !== 'undefined' ? document.documentElement : null
+        const style = el && el.style
+        if (!style || typeof style.setProperty !== 'function') return
+        if (typeof style.removeProperty === 'function') {
+          for (const key of appliedThemeVarKeys) style.removeProperty(key)
+        }
+        const vars = themeVars(theme)
+        appliedThemeVarKeys = Object.keys(vars)
+        for (const key of appliedThemeVarKeys) style.setProperty(key, vars[key])
+      } catch { /* ignore */ }
+    }
+
     const MONO = 'ui-monospace, "Cascadia Code", Consolas, monospace'
     // 拉丁字母走 Segoe，中文落到雅黑：比 system-ui 单排在 Windows 上稳。
     const SANS = 'system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei", sans-serif'
@@ -553,7 +623,7 @@ const settleText = (card) => {
       return {
         width: '100%', padding: '3px 6px', borderRadius: 4, fontSize: 12,
         fontFamily: SANS, background: theme.alt, color: theme.text,
-        border: '1px solid ' + theme.accent + '66', outline: 'none',
+        border: '1px solid ' + alphaVar(theme.accent, '66'), outline: 'none',
         WebkitAppRegion: 'no-drag',
       }
     }
@@ -566,7 +636,7 @@ const settleText = (card) => {
         width: '100%', padding: '4px 6px', borderRadius: 4, fontSize: 12,
         fontFamily: SANS, lineHeight: 1.5, resize: 'vertical', minHeight: 0,
         background: theme.alt, color: theme.text,
-        border: '1px solid ' + theme.accent + '66', outline: 'none',
+        border: '1px solid ' + alphaVar(theme.accent, '66'), outline: 'none',
         WebkitAppRegion: 'no-drag',
       }
     }
@@ -586,7 +656,8 @@ const settleText = (card) => {
     // 深色套 accent 是亮色、bg 是暗色，压上去就是「浅底深字」，bg 刚好；
     // 但浅色套（雾蓝）底板和 accent 都偏亮，bg 当字色会糊。所以这里按「谁跟 accent 对比度高用谁」算，
     // 加新配色时不用回来改这两个按钮。
-    function onAccent(theme) {
+    function onAccent(theme, rawTheme) {
+      const source = rawTheme || theme
       const relLum = (hex) => {
         const v = String(hex).replace('#', '')
         const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16) / 255)
@@ -597,7 +668,7 @@ const settleText = (card) => {
         const [hi, lo] = [relLum(a), relLum(b)].sort((x, y) => y - x)
         return (hi + 0.05) / (lo + 0.05)
       }
-      return ratio(theme.bg, theme.accent) >= ratio(theme.text, theme.accent) ? theme.bg : theme.text
+      return ratio(source.bg, source.accent) >= ratio(source.text, source.accent) ? theme.bg : theme.text
     }
 
     function editBtnStyle(theme, color, active) {
@@ -650,7 +721,7 @@ const settleText = (card) => {
         flex: '0 0 auto', padding: '0 7px', borderRadius: 5, cursor: 'pointer',
         fontSize: 12, lineHeight: '17px', fontFamily: SANS, WebkitAppRegion: 'no-drag',
         color: theme.blocked, background: 'transparent',
-        border: '1px solid ' + theme.blocked + '66',
+        border: '1px solid ' + alphaVar(theme.blocked, '66'),
       }
     }
 
@@ -662,7 +733,7 @@ const settleText = (card) => {
         flex: '0 0 auto', padding: '0 5px', borderRadius: 3, fontSize: 12,
         lineHeight: '17px', fontFamily: SANS, whiteSpace: 'nowrap',
         letterSpacing: 0.3,
-        color, background: color + '12', border: '1px solid ' + color + '33',
+        color, background: alphaVar(color, '12'), border: '1px solid ' + alphaVar(color, '33'),
         WebkitAppRegion: 'no-drag',
       }
     }
@@ -672,7 +743,7 @@ const settleText = (card) => {
       return {
         flex: '0 0 auto', padding: '0 5px', borderRadius: 999, fontSize: 12,
         lineHeight: '17px', color: theme.doing,
-        border: '1px solid ' + theme.doing + '88', background: 'transparent',
+        border: '1px solid ' + alphaVar(theme.doing, '88'), background: 'transparent',
       }
     }
 
@@ -699,7 +770,7 @@ const settleText = (card) => {
       }
       return {
         marginBottom: GAP_BLOCK, padding: '8px 8px', borderRadius: 4,
-        border: '1px solid ' + (tinted ? edge + '2e' : theme.border),
+        border: '1px solid ' + (tinted ? alphaVar(edge, '2e') : theme.border),
         borderLeft: '3px solid ' + edge,
         // 卡片比页面亮一层（surface），已收卡更亮一点（alt）表示「翻过去了」；
         // 悬停再加一丝 accent 描边，不用放大、不用投影。
@@ -725,7 +796,7 @@ const settleText = (card) => {
         display: 'inline-block', marginTop: 3,
         fontSize: FS_HINT, lineHeight: '15px', fontFamily: SANS,
         letterSpacing: 0.2, color: theme.blocked,
-        background: theme.blocked + '1a', border: '1px solid ' + theme.blocked + '40',
+        background: alphaVar(theme.blocked, '1a'), border: '1px solid ' + alphaVar(theme.blocked, '40'),
         borderRadius: 3, padding: '0 5px', whiteSpace: 'nowrap',
         cursor: 'help',
       }
@@ -942,7 +1013,7 @@ const settleText = (card) => {
         post, presetList, presetsError, preview, previewLoading,
         removeCard, saveTitle, sayToCard, setDispatchOptsOpen, setEditTitle,
         setHoverCard, setInlineInput, setPreview, setStatus, startEdit,
-        theme, toggleExpanded, translateCard, translating, unarchiveOne,
+        theme, themeRaw, toggleExpanded, translateCard, translating, unarchiveOne,
       } = env
         const status = card.status ?? 'todo'
         const archived = isArchived(card)
@@ -1292,7 +1363,7 @@ const settleText = (card) => {
                 marginLeft: 'auto', padding: '1px 8px', borderRadius: 5, fontSize: 12,
                 cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
                 color: theme.blocked, background: 'transparent',
-                border: '1px solid ' + theme.blocked + '66',
+                border: '1px solid ' + alphaVar(theme.blocked, '66'),
               },
             }, '删除'),
             h('button', {
@@ -1309,7 +1380,7 @@ const settleText = (card) => {
             h('button', {
               style: {
                 padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 12,
-                background: theme.accent, color: onAccent(theme), fontWeight: 700,
+                background: theme.accent, color: onAccent(theme, themeRaw), fontWeight: 700,
                 border: '1px solid ' + theme.accent, fontFamily: SANS,
               },
               title: '验收通过，卡落 done',
@@ -1376,7 +1447,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
     function cardInlineInputView(env, card) {
       const {
         busy, closeInline, confirmReject, inlineFor, sayToCard, setInlineInput,
-        theme,
+        theme, themeRaw,
       } = env
       const current = inlineFor(card)
       const rejecting = current.action === 'reject'
@@ -1408,7 +1479,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
               padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 12,
               fontFamily: SANS, fontWeight: 700,
               background: rejecting ? theme.blocked : theme.doing,
-              color: onAccent(theme),
+              color: onAccent(theme, themeRaw),
               border: '1px solid ' + (rejecting ? theme.blocked : theme.doing),
             },
           }, goLabel),
@@ -1429,7 +1500,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
       const {
         cancelPreview, confirmDispatch, dispatchOptsOpen, modelCatalog, modelCatalogError,
         presetList, presetsError, preview, previewLoading, setDispatchOptsOpen, setPreview,
-        theme,
+        theme, themeRaw,
       } = env
       const edited = preview.body !== preview.origBody
         || preview.scopeText !== preview.origScope
@@ -1500,7 +1571,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                 fontSize: FS_LABEL, fontFamily: SANS, fontWeight: 700,
                 letterSpacing: 0.2,
                 background: canGo ? theme.accent : theme.alt,
-                color: canGo ? onAccent(theme) : theme.muted,
+                color: canGo ? onAccent(theme, themeRaw) : theme.muted,
                 border: '1px solid ' + (canGo ? theme.accent : theme.border),
                 // 禁用态必须自己降透明度：浏览器默认的 disabled 在深色底上几乎看不出来，
                 // 点下去没反应又不像坏掉，就成了 a2 的「按了无反馈」。
@@ -1574,10 +1645,10 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
               onClick: () => setDispatchOptsOpen((prev) => !prev),
               style: {
                 padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
-                background: dispatchOptsOpen ? theme.accent + '22' : 'transparent',
+                background: dispatchOptsOpen ? alphaVar(theme.accent, '22') : 'transparent',
                 color: dispatchOptsOpen ? theme.accent : theme.muted,
                 fontSize: FS_HINT, fontFamily: SANS,
-                border: '1px solid ' + (dispatchOptsOpen ? theme.accent + '88' : theme.border),
+                border: '1px solid ' + (dispatchOptsOpen ? alphaVar(theme.accent, '88') : theme.border),
                 WebkitAppRegion: 'no-drag',
               },
             }, (dispatchOptsOpen ? '收起预设和模型' : '预设和模型') + (dispatchOptsOpen ? '' : ' · 跟宿主默认')),
@@ -1790,7 +1861,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         setAdding, setAppearanceOpen, setEditing, setMainlineDraft, setMainlineEdit,
         setNewTitle, setNoteDraft, setNoteEdit, setShowAllSessions, shell,
         shellOpacity, showAllSessions, shownArchived, shownLive, shownSessions,
-        standalone, statusFilter, theme, themeIndex, toast,
+        standalone, statusFilter, theme, themeIndex, themeRaw, toast,
         toggle, toggleNote, togglePlain, visibleCards,
       } = env
     return h('div', {
@@ -1830,7 +1901,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           h('span', {
             style: {
               width: 6, height: 6, borderRadius: 1, flex: '0 0 auto',
-              background: theme.accent, boxShadow: '0 0 8px ' + theme.accent + '99',
+              background: theme.accent, boxShadow: '0 0 8px ' + alphaVar(theme.accent, '99'),
             },
           }),
           h('span', {
@@ -1868,9 +1939,9 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           h('button', {
             style: {
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
-              background: appearanceOpen ? theme.accent + '22' : 'transparent',
+              background: appearanceOpen ? alphaVar(theme.accent, '22') : 'transparent',
               color: appearanceOpen ? theme.accent : theme.muted, fontSize: 12,
-              border: '1px solid ' + (appearanceOpen ? theme.accent + '88' : theme.border), fontFamily: SANS,
+              border: '1px solid ' + (appearanceOpen ? alphaVar(theme.accent, '88') : theme.border), fontFamily: SANS,
             },
             title: '外观：大小 / 透明度 / 配色',
             onPointerDown: (ev) => ev.stopPropagation(),
@@ -1880,9 +1951,9 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           h('button', {
             style: {
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
-              background: plainMode ? theme.accent + '22' : 'transparent',
+              background: plainMode ? alphaVar(theme.accent, '22') : 'transparent',
               color: plainMode ? theme.accent : theme.muted, fontSize: 12,
-              border: '1px solid ' + (plainMode ? theme.accent + '88' : theme.border), fontFamily: SANS,
+              border: '1px solid ' + (plainMode ? alphaVar(theme.accent, '88') : theme.border), fontFamily: SANS,
             },
             title: plainMode ? '现在显示的是大白话，点一下看原文' : '标题太技术了？点一下翻成大白话',
             onPointerDown: (ev) => ev.stopPropagation(),
@@ -2370,7 +2441,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
               style: {
                 padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
                 background: theme.btn, color: theme.text,
-                border: '1px solid ' + theme.accent + '77', fontFamily: SANS,
+                border: '1px solid ' + alphaVar(theme.accent, '77'), fontFamily: SANS,
               },
               onClick: () => post('dispatch', { cardId: proposal.id }),
             }, '派卡'),
@@ -2405,7 +2476,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             marginLeft: 'auto', padding: '1px 7px', borderRadius: 6, fontSize: 12,
             cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
             background: 'transparent', color: theme.accent,
-            border: '1px dashed ' + theme.accent + '88',
+            border: '1px dashed ' + alphaVar(theme.accent, '88'),
           },
         }, busy === 'bootword' ? '取着…' : '复制开机词'),
       ], [
@@ -2424,7 +2495,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
               style: {
                 marginBottom: 5, minWidth: 0, padding: '2px 5px', borderRadius: 5,
                 borderLeft: '2px solid ' + (isButler ? theme.accent : 'transparent'),
-                background: isButler ? theme.accent + '14' : 'transparent',
+                background: isButler ? alphaVar(theme.accent, '14') : 'transparent',
               },
             },
               h('div', {
@@ -2448,7 +2519,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                     flex: '0 0 auto', padding: '0 6px', borderRadius: 999, fontSize: 12,
                     lineHeight: '15px', color: theme.accent,
                     border: '1px solid ' + theme.accent,
-                    background: theme.accent + '1a',
+                    background: alphaVar(theme.accent, '1a'),
                   },
                 }, '管家'),
                 // 有卡认领的会话（派过活的）给个中性小标，跟「管家」区分开：
@@ -2474,7 +2545,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                     WebkitAppRegion: 'no-drag',
                     cursor: isButler ? 'default' : 'pointer',
                     color: isButler ? theme.accent : theme.muted,
-                    background: isButler ? theme.accent + '1a' : 'transparent',
+                    background: isButler ? alphaVar(theme.accent, '1a') : 'transparent',
                     border: '1px ' + (isButler ? 'solid ' + theme.accent : 'dashed ' + theme.border),
                   },
                 }, opening === session.id ? '开张中…' : (isButler ? '已开张' : '开张')),
@@ -2638,7 +2709,10 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
       // 虚线框尺寸跟胶囊对齐：胶囊宽高跟着文字走（「在跑 3」比「空闲」宽），
       // 量不到（首帧、DOM 桩没有 getBoundingClientRect）就退回这个保底尺寸。
       const [anchorSize, setAnchorSize] = react.useState({ w: 96, h: 30 })
-      const theme = THEMES[themeIndex]
+      const themeRaw = THEMES[themeIndex]
+      const theme = themeFor(themeRaw)
+      // 主题色变量：每次渲染同步写到 document.documentElement（initial + 每次切主题都落到根节点）。
+      applyThemeVars(themeRaw)
 
       react.useEffect(() => {
         let alive = true
@@ -2778,6 +2852,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
       // 两条路各写一份 setThemeIndex，早晚会出现「浮层选了靛蓝、顶栏还显示朱砂」。
       const applyTheme = (index) => {
         if (!Number.isInteger(index) || index < 0 || index >= THEMES.length) return
+        applyThemeVars(THEMES[index])
         setThemeIndex(index)
         try { localStorage.setItem(THEME_KEY, THEMES[index].id) } catch { /* ignore */ }
       }
@@ -3830,7 +3905,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         post, presetList, presetsError, preview,
         previewLoading, removeCard, saveTitle, sayToCard,
         setDispatchOptsOpen, setEditTitle, setHoverCard, setInlineInput,
-        setPreview, setStatus, startEdit, theme,
+        setPreview, setStatus, startEdit, theme, themeRaw,
         toggleExpanded, translateCard, translating, unarchiveOne,
       }
 
@@ -3910,7 +3985,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         setMainlineDraft, setMainlineEdit, setNewTitle, setNoteDraft,
         setNoteEdit, setShowAllSessions, shell, shellOpacity,
         showAllSessions, shownArchived, shownLive, shownSessions,
-        standalone, statusFilter, theme, themeIndex,
+        standalone, statusFilter, theme, themeIndex, themeRaw,
         toast, toggle, toggleNote, togglePlain,
         visibleCards,
         cardNode: (card) => cardNodeView(cardEnv, card),
