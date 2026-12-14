@@ -70,6 +70,45 @@ export async function appendOutOfScopeWrite(record = {}, options = {}) {
   return line
 }
 
+// —— 错误事件（c132）——
+// 自动批准和越界写盘只记「做了什么」，错误流水记「哪里坏了」：
+// 结算失败、派卡失败、写板失败、读板坏 JSON……都往同一份 audit/<YYYY-MM>.jsonl 里追加。
+// 字段沿用 ts/event 风格，其余字段固定下来方便查账：where 是失败分支的短名，
+// message 是错误原文（过长截断），cardId / sessionId 有就带上。
+export const ERROR_EVENT = 'butler_error'
+
+// 错误原文只留前 500 字：堆栈/日志可能很长，审计只需要能认出错的那一句。
+export const ERROR_MESSAGE_LIMIT = 500
+
+/**
+ * 追加一笔错误审计。返回写进去的那一行（不带换行）。
+ *
+ * record 推荐字段：{ ts, where, message, cardId?, sessionId? }；
+ * event 固定为 butler_error（传了也不改，查账时按它过滤）。
+ * options 的 dir / boardPath 跟 appendAutoApprove 同一个口径。
+ * 写盘失败会抛出——调用方要自己决定是吞掉还是报错。
+ */
+export async function appendError(record = {}, options = {}) {
+  const ts = typeof record.ts === 'string' && record.ts ? record.ts : new Date().toISOString()
+  const dir = options.dir || auditDirFor(options.boardPath)
+  const message = typeof record.message === 'string'
+    ? record.message.slice(0, ERROR_MESSAGE_LIMIT)
+    : record.message == null
+      ? null
+      : String(record.message).slice(0, ERROR_MESSAGE_LIMIT)
+  const line = JSON.stringify({
+    ts,
+    event: ERROR_EVENT,
+    where: record.where ?? null,
+    message,
+    cardId: record.cardId ?? null,
+    sessionId: record.sessionId ?? null,
+  })
+  await mkdir(dir, { recursive: true })
+  await appendFile(join(dir, ts.slice(0, 7) + '.jsonl'), line + '\n', 'utf8')
+  return line
+}
+
 // 去重缓存：目录 → { day, seen }。seen 是那天已记过的「卡号|文件」组合。
 // 必须按天失效（day 变了就整份丢掉重读），且进程重启后靠读盘补齐。
 const seenCache = new Map()

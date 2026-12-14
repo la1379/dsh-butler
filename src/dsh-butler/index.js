@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import zlib from 'node:zlib'
-import { appendAutoApprove, appendOutOfScopeWriteOnce } from './audit-log.js'
+import { appendAutoApprove, appendError, appendOutOfScopeWriteOnce } from './audit-log.js'
 import { withFileLock } from './board-lock.js'
 import { isGeneratedId, nextId, usedNumbers } from './card-ids.js'
 import { resolveDataDir } from './data-dir.js'
@@ -1825,6 +1825,50 @@ export function resolveBoardForReq(req, opts = {}) {
 }
 
 /**
+ * 错误留痕（c132）：最近 N 条错误放内存环形缓冲，同时 best-effort 写审计
+ * <audit>/<YYYY-MM>.jsonl（event=butler_error）。审计写失败只 warn，绝不反过来
+ * 让主流程失败——失败很可能正是写盘写不了，不能因为留痕再炸一次。
+ */
+export const ERROR_HEALTH_LIMIT = 20
+const errorHealth = { recent: [], count: 0 }
+
+/** 给 state() 用的快照：recent 最多 ERROR_HEALTH_LIMIT 条，count 是累计条数。 */
+export function errorsHealthView() {
+  return { recent: errorHealth.recent.slice(), count: errorHealth.count }
+}
+
+/** 测试用：清空内存里的错误缓冲，免得套件之间互相影响。 */
+export function resetErrorsHealthForTest() {
+  errorHealth.recent = []
+  errorHealth.count = 0
+}
+
+/**
+ * 记一条错误：先入内存（不管盘上写不写得进去），再写审计；审计写失败吞掉并 warn。
+ * 返回入缓冲的那条记录，调用方照旧走原来的返回值。
+ */
+async function recordError(record = {}, boardPath) {
+  const entry = {
+    ts: typeof record.ts === 'string' && record.ts ? record.ts : new Date().toISOString(),
+    where: record.where ?? null,
+    message: String(record.message ?? ''),
+    cardId: record.cardId ?? null,
+    sessionId: record.sessionId ?? null,
+  }
+  errorHealth.count += 1
+  errorHealth.recent.push(entry)
+  if (errorHealth.recent.length > ERROR_HEALTH_LIMIT) {
+    errorHealth.recent.splice(0, errorHealth.recent.length - ERROR_HEALTH_LIMIT)
+  }
+  try {
+    await appendError(entry, { boardPath })
+  } catch (auditError) {
+    console.warn('[butler] 错误审计写失败：' + String(auditError?.message ?? auditError))
+  }
+  return entry
+}
+
+/**
  * 读侧取板：没有 board.json 就返回空白板（missing=true），不抛、不建文件。
  *
  * 内容坏掉（不是合法 JSON / 顶层不是对象 / cards 不是数组）时不再往上抛，
@@ -1847,12 +1891,22 @@ export async function readBoardOrBlank(boardPath) {
         '[butler] ' + boardPath + ' 不是合法 JSON，按空板继续（原文件没动，改坏了先修好它）：'
           + String(error?.message ?? error),
       )
+      await recordError(
+        { where: 'read_board_bad_json', message: String(error?.message ?? error) },
+        boardPath,
+      )
       return { board: blankBoard(), missing: false, corrupt: true }
     }
     throw error
   }
   const { board, corrupt, reason, migrated } = normalizeBoard(raw)
-  if (corrupt) console.error('[butler] ' + boardPath + ' 结构不对：' + reason)
+  if (corrupt) {
+    console.error('[butler] ' + boardPath + ' 结构不对：' + reason)
+    await recordError(
+      { where: 'read_board_corrupt', message: String(reason ?? '') },
+      boardPath,
+    )
+  }
   return { board, missing: false, corrupt, migrated: migrated === true }
 }
 
@@ -2190,6 +2244,9 @@ export function apply(ctx, rawConfig = {}) {
     lastError: settleHealth.lastError,
     recent: settleHealth.recent.slice(),
   })
+
+  /** c132：记一条错误（内存环形缓冲 N=20 + 审计按月落盘，写失败吞掉只 warn）。 */
+  const auditError = (record, boardPath = config.boardPath) => recordError(record, boardPath)
 
   // 软注入的 sessionController。宿主提供服务时由 ctx.inject 回调填进来，
   // 服务卸载（重启宿主/热重载）时清空。拿不到也不影响插件本体启动。
@@ -2697,7 +2754,15 @@ export function apply(ctx, rawConfig = {}) {
       // 一次性：清掉临时字段原子写回（写入永远走 tmp+rename）。
       delete fresh.relayPending
       fresh.updated = new Date().toISOString()
-      await writeJsonAtomic(boardPath, fresh)
+      try {
+        await writeJsonAtomic(boardPath, fresh)
+      } catch (error) {
+        await auditError(
+          { where: 'write_board_relay', message: '接力自动标记写 board.json 失败：' + String(error?.message ?? error) },
+          boardPath,
+        )
+        throw error
+      }
       // 调用方手里那份快照同步成落盘的这份（面板这轮显示的板要跟盘上一致）。
       for (const key of Object.keys(board)) {
         if (!(key in fresh)) delete board[key]
@@ -2711,7 +2776,7 @@ export function apply(ctx, rawConfig = {}) {
     const { boardPath, workspaceCwd } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
     // config 摘要跟着每次 state 回：面板/CLI 据此显示「插件在读这份板」，
     // 推导来的（derived:true）尤其要说出来，别让用户猜。
-    const result = { ok: true, boardPath, workspaceCwd, config: configSummary(), settleHealth: settleHealthView() }
+    const result = { ok: true, boardPath, workspaceCwd, config: configSummary(), settleHealth: settleHealthView(), errorsHealth: errorsHealthView() }
     // 预设清单跟着 state 回（面板派卡下拉要用）。放这里而不是新开一条路由：
     // 面板每 10 秒已经在轮询 state，让它多打一次请求只为了一个下拉选项没必要，
     // 而且清单跟板一起到达，就不会出现「下拉有项但板已经换了工区」的错位。
@@ -2734,8 +2799,14 @@ export function apply(ctx, rawConfig = {}) {
     try {
       loaded = await readBoardOrBlank(boardPath)
     } catch (error) {
-      return { ...result, ok: false, error: '读不到 board.json：' + (error?.message ?? error), board: null, sessions: [] }
+      await auditError(
+        { where: 'state_read_board', message: '读不到 board.json：' + String(error?.message ?? error) },
+        boardPath,
+      )
+      return { ...result, errorsHealth: errorsHealthView(), ok: false, error: '读不到 board.json：' + (error?.message ?? error), board: null, sessions: [] }
     }
+    // 读板本身可能刚记了一条错误（坏 JSON / 结构不对），快照要在读完之后再取。
+    result.errorsHealth = errorsHealthView()
     const board = loaded.board
     const missing = loaded.missing
     // 没有 board.json = 这个工作区还没开张：回空白板（不落盘、不建文件），
@@ -3007,7 +3078,15 @@ export function apply(ctx, rawConfig = {}) {
         next[key] = patch[key]
       }
       next.updated = new Date().toISOString()
-      await writeJsonAtomic(boardPath, next)
+      try {
+        await writeJsonAtomic(boardPath, next)
+      } catch (error) {
+        await auditError(
+          { where: 'write_board_merge', message: '写 board.json 失败：' + String(error?.message ?? error) },
+          boardPath,
+        )
+        throw error
+      }
       return { board: next, rejected, renumbered }
     })
   }
@@ -3141,7 +3220,15 @@ export function apply(ctx, rawConfig = {}) {
       proposal.acceptedAt = new Date().toISOString()
       proposal.cardId = card.id
       board.cards = cards
-      await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+      try {
+        await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+      } catch (error) {
+        await auditError(
+          { where: 'write_board_proposal', message: '提议转卡后写 board.json 失败：' + String(error?.message ?? error), cardId: card.id },
+          boardPath,
+        )
+        throw error
+      }
     }
 
     return { ok: true, board, cards, card }
@@ -3405,7 +3492,15 @@ export function apply(ctx, rawConfig = {}) {
     // 通知戳同理会过期：重派之后这张卡再结算就是一次新的「干完了」，
     // 不清掉的话第二次结算会被当成「已经通知过」，管家永远收不到那条。
     delete card.settledNotifiedAt
-    await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+    try {
+      await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+    } catch (error) {
+      await auditError(
+        { where: 'write_board_dispatch', message: '派卡后写 board.json 失败：' + String(error?.message ?? error), cardId: card.id },
+        boardPath,
+      )
+      throw error
+    }
   }
 
   // permissionFromBody：这一次派卡临时指定的权限档（CLI 的 --permission），
@@ -3422,7 +3517,10 @@ export function apply(ctx, rawConfig = {}) {
   const dispatch = async (cardId, req, permissionFromBody, presetFromBody, modelFromBody) => {
     const { ws, boardPath, workspaceCwd } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
     const controller = getSessionController()
-    if (!controller) return { ok: false, error: 'sessionController 不可用' }
+    if (!controller) {
+      await auditError({ where: 'dispatch_no_controller', message: 'sessionController 不可用' }, boardPath)
+      return { ok: false, error: 'sessionController 不可用' }
+    }
 
     // t-lock：整段在锁里。这里锁的范围比别的写路径大（含建会话 + 发 prompt），
     // 是故意的：dispatch 有两处写板（提议转卡、派完改卡），中间夹着建会话。
@@ -3492,16 +3590,27 @@ export function apply(ctx, rawConfig = {}) {
           ? await controller.create({ workspaceId, ...presetField })
           : await controller.create({ cwd: dispatchCwd || undefined, ...presetField })
       } catch (error) {
-        return { ok: false, error: '建会话失败：' + (error?.message ?? error) }
+        const detail = String(error?.message ?? error)
+        await auditError({ where: 'dispatch_create', message: '建会话失败：' + detail, cardId: card.id }, boardPath)
+        return { ok: false, error: '建会话失败：' + detail }
       }
       const sessionId = created?.sessionId ?? created?.id
-      if (!sessionId) return { ok: false, error: '建会话没有返回 sessionId' }
+      if (!sessionId) {
+        await auditError({ where: 'dispatch_no_session', message: '建会话没有返回 sessionId', cardId: card.id }, boardPath)
+        return { ok: false, error: '建会话没有返回 sessionId' }
+      }
       // 兜底权限档没设上时的原因（空 = 没出问题）。写在下面 prompt 之后，
       // 跟卡一起落盘，让面板/人看得见「这次其实没在目标权限下跑」。
       let fallbackPermissionSkipped = ''
 
       const modelSwitch = await selectDispatchModel(controller, sessionId, appliedModel)
-      if (!modelSwitch.ok) return modelSwitch
+      if (!modelSwitch.ok) {
+        await auditError(
+          { where: 'dispatch_select_model', message: String(modelSwitch.error ?? ''), cardId: card.id, sessionId },
+          boardPath,
+        )
+        return modelSwitch
+      }
 
       // 权限档在 prompt 之前设好：会话收到第一条消息时就已经在该有的权限里，
       // 不用「先被沙箱挡住 → 提审批 → 等自动批」这一圈（那圈里它可能已经走偏）。
@@ -3517,6 +3626,10 @@ export function apply(ctx, rawConfig = {}) {
         const permission = await setSessionPermission(sessionId, effectivePermission, new AbortController().signal)
         if (!permission.ok) {
           if (explicitPermission) {
+            await auditError(
+              { where: 'dispatch_set_permission', message: '设置权限档失败：' + String(permission.error ?? ''), cardId: card.id, sessionId },
+              boardPath,
+            )
             return { ok: false, error: '设置权限档失败：' + permission.error, sessionId }
           }
           // 兜底档没设上：不拦，但要让派出去的那张卡和人都看得见。
@@ -3539,7 +3652,12 @@ export function apply(ctx, rawConfig = {}) {
           new AbortController().signal,
         )
       } catch (error) {
-        return { ok: false, error: '会话建好了但发消息失败：' + (error?.message ?? error), sessionId }
+        const detail = String(error?.message ?? error)
+        await auditError(
+          { where: 'dispatch_prompt', message: '会话建好了但发消息失败：' + detail, cardId: card.id, sessionId },
+          boardPath,
+        )
+        return { ok: false, error: '会话建好了但发消息失败：' + detail, sessionId }
       }
 
       // 会话已经建好、任务已经发出去，这里改标题只是「让列表好看点」。
@@ -3815,7 +3933,15 @@ export function apply(ctx, rawConfig = {}) {
         card.note = (note ? note + ' ' : '') + '打回：' + reason
       }
       card.updatedAt = now
-      await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+      try {
+        await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+      } catch (error) {
+        await auditError(
+          { where: 'write_board_review', message: '验收写 board.json 失败：' + String(error?.message ?? error), cardId: card.id },
+          boardPath,
+        )
+        throw error
+      }
       return { ok: true, card }
     })
   }
@@ -3869,7 +3995,15 @@ export function apply(ctx, rawConfig = {}) {
         }
         card.archivedAt = now
         card.updatedAt = now
-        await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+        try {
+          await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+        } catch (error) {
+          await auditError(
+            { where: 'write_board_archive', message: '归档写 board.json 失败：' + String(error?.message ?? error), cardId: card.id },
+            boardPath,
+          )
+          throw error
+        }
         return { ok: true, card, already: false }
       }
 
@@ -3877,7 +4011,15 @@ export function apply(ctx, rawConfig = {}) {
       if (card.archivedAt) {
         delete card.archivedAt
         card.updatedAt = now
-        await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+        try {
+          await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+        } catch (error) {
+          await auditError(
+            { where: 'write_board_unarchive', message: '恢复归档写 board.json 失败：' + String(error?.message ?? error), cardId: card.id },
+            boardPath,
+          )
+          throw error
+        }
         return { ok: true, card, already: false }
       }
       return { ok: true, card, already: true }
@@ -4145,8 +4287,12 @@ export function apply(ctx, rawConfig = {}) {
       let loaded
       try {
         loaded = await readBoardOrBlank(boardPath)
-      } catch {
+      } catch (error) {
         // 板读不出来（JSON 坏了 / 没权限）：结算不是救命功能，这轮就算了。
+        await auditError(
+          { where: 'settle_read_board', message: '板读不出来：' + String(error?.message ?? error) },
+          boardPath,
+        )
         return result
       }
       // 无板工作区不结算，也不建板：没板就是没卡。
@@ -4204,7 +4350,11 @@ export function apply(ctx, rawConfig = {}) {
             liveness: sessionLookup.livenessIndex(),
             sessionId,
           })
-        } catch {
+        } catch (error) {
+          await auditError(
+            { where: 'settle_read_log', message: '读日志出错：' + String(error?.message ?? error), cardId: card.id },
+            boardPath,
+          )
           result.failed.push({ id: card.id, why: '读日志出错' })
           continue
         }
@@ -4243,7 +4393,15 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       if (!result.changed) return result
-      await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+      try {
+        await writeJsonAtomic(boardPath, { ...board, cards, updated: now })
+      } catch (error) {
+        await auditError(
+          { where: 'write_board_settle', message: '结算写 board.json 失败：' + String(error?.message ?? error) },
+          boardPath,
+        )
+        throw error
+      }
       // 管家会话 id 带出去：提醒要在锁外发（见 settleRound 里的注释）。
       // 先把状态写进盘、再发消息：发失败不能让状态回滚（notices 也一样）。
       const hasNotices = result.notices.settled.length || result.notices.review.length
@@ -4778,8 +4936,12 @@ export function apply(ctx, rawConfig = {}) {
         } catch (error) {
           out.patrol.push({ boardPath, action: 'failed', why: '巡卡出错：' + (error?.message ?? error) })
         }
-      } catch {
+      } catch (error) {
         // 一块板出错不该拖垮整轮，下一块继续。
+        await auditError(
+          { where: 'settle_board', message: '结算这块板出错：' + String(error?.message ?? error) },
+          boardPath,
+        )
       }
     }
     return out
@@ -4867,6 +5029,10 @@ export function apply(ctx, rawConfig = {}) {
         console.warn(
           `[butler] 定时结算失败（连续 ${settleHealth.consecutiveFailures} 轮）：${settleHealth.lastError}`,
         )
+        await auditError(
+          { ts: new Date().toISOString(), where: 'settle_tick', message: String(settleHealth.lastError ?? '') },
+          config.boardPath,
+        )
       } finally {
         running = false
       }
@@ -4898,6 +5064,10 @@ export function apply(ctx, rawConfig = {}) {
       console.warn(
         `[butler] 手动结算失败（连续 ${settleHealth.consecutiveFailures} 轮）：${settleHealth.lastError}`,
       )
+      await auditError(
+        { ts: new Date().toISOString(), where: 'settle_candidate_boardpaths', message: String(settleHealth.lastError ?? '') },
+        config.boardPath,
+      )
       return { ok: false, error: settleHealth.lastError, boardPathsError: true, settleHealth: settleHealthView() }
     }
     let round
@@ -4911,6 +5081,10 @@ export function apply(ctx, rawConfig = {}) {
       })
       console.warn(
         `[butler] 手动结算失败（连续 ${settleHealth.consecutiveFailures} 轮）：${settleHealth.lastError}`,
+      )
+      await auditError(
+        { ts: new Date().toISOString(), where: 'settle_now', message: String(settleHealth.lastError ?? '') },
+        config.boardPath,
       )
       return { ok: false, error: settleHealth.lastError, settleHealth: settleHealthView() }
     }
@@ -5094,6 +5268,10 @@ export function apply(ctx, rawConfig = {}) {
       try {
         await writeJsonAtomic(boardPath, next)
       } catch (error) {
+        await auditError(
+          { where: 'write_board_appoint', message: '写 board.json 失败：' + String(error?.message ?? error) },
+          boardPath,
+        )
         return { ok: false, error: '写 board.json 失败：' + (error?.message ?? error) }
       }
       return { ok: true, already: false, butler, board: next, missing: loaded.missing }
@@ -5477,7 +5655,15 @@ export function apply(ctx, rawConfig = {}) {
       if (!card) return { ok: false, error: '翻译期间这张卡被删了：' + cardId }
       card.plain = result.plain
       card.plainAt = new Date().toISOString()
-      await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+      try {
+        await writeJsonAtomic(boardPath, { ...board, cards, updated: new Date().toISOString() })
+      } catch (error) {
+        await auditError(
+          { where: 'write_board_plain', message: '翻译写 board.json 失败：' + String(error?.message ?? error), cardId: card.id },
+          boardPath,
+        )
+        throw error
+      }
       return { ok: true, plain: result.plain, cached: false }
     })
   }
