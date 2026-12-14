@@ -2027,495 +2027,520 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         ) : null,
 
         h('div', { style: { overflow: 'auto', flex: '1 1 auto' } },
-          // 主线是一张「板级信息卡」，不是一个没有边界的文字段落（t117 / a7）。
-          // 以前它跟下面那串卡片只隔一条 1px 边框线，背景和字号都跟卡片摘要一模一样，
-          // 视觉上连成一片，用户原话是「视觉上不好看，这个横着的没有什么设计感」。
-          section('主线', h('div', {
-            key: 'mainlinecard',
-            style: mainlineCardStyle(theme),
-          }, (() => {
-            // 三档分开说：真读不到板（data.error 有值）/ 板读到了但主线是空 / 有主线。
-            // 老写法是 `board?.mainline || (data?.error ?? '读不到 board.json')`——空主线会掉进
-            // 兜底那句，可 state 正常返回时根本没有 error 字段，于是新板一打开就报「读不到
-            // board.json」。文件好好的，板也是空的，那是假报警。
-            const errText = String(data?.error ?? '')
-            if (errText) {
-              return h('div', { style: { lineHeight: 1.55, color: theme.blocked } }, errText)
-            }
-            const mainlineText = String(board?.mainline ?? '')
-            // 编辑态必须排在只读态**前面**（c119）。原来这里是「有主线就只读 return」，
-            // 而 setMainlineEdit(true) 只在「主线为空」那颗「填主线」上，结果主线一写上
-            // 就再也点不进去——用户原话「板子上的长期目标改不了，信息滞后」。
-            // 现在 READ_ONLY 只在 !mainlineEdit 时走到，右侧那颗「改」负责进编辑态。
-            if (mainlineEdit) {
-              // 多行框（c1xx）：单行框字一多就只剩一条缝，右边「保存」两个字还被挤成竖排。
-              // 按钮贴着框底边（flex-end），不再居中浮着。
-              return h('div', { style: { display: 'flex', gap: 5, alignItems: 'flex-end' } },
-                h('textarea', {
-                  value: mainlineDraft,
-                  rows: textareaRows(mainlineDraft),
-                  autoFocus: true,
-                  placeholder: '一句话说清这条线要往哪走',
-                  style: editTextareaStyle(theme),
-                  onChange: (event) => setMainlineDraft(event.target.value),
-                  onKeyDown: (event) => {
-                    // textarea 里回车是换行——只认 Ctrl+Enter（Mac 上 Cmd+Enter）。
-                    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-                      event.preventDefault()
-                      saveMainline()
-                    } else if (event.key === 'Escape') {
-                      // Esc 就回到只读态，一个字节都不发——跟加卡那行一个口径。
-                      event.preventDefault()
-                      setMainlineEdit(false)
-                      setMainlineDraft('')
-                    }
-                  },
-                }),
-                h('button', {
-                  title: '存下这句主线（Ctrl+Enter）',
-                  onClick: saveMainline,
-                  style: { ...editBtnStyle(theme, theme.accent, false), flex: '0 0 auto', whiteSpace: 'nowrap' },
-                }, '保存'),
-              )
-            }
-            // 有主线：正文原样摊开，右侧给一颗「改」（c119）。
-            // 这颗按钮只干一件事——摊开编辑态并把当前主线预填进草稿；存盘仍然只有
-            // saveMainline() 一个出口，不在这里另写一套。空主线不走这一档，走下面那个
-            // 「填主线」，两个入口不会同时出现。
-            if (mainlineText) {
-              return h('div', { style: { display: 'flex', gap: 6, alignItems: 'flex-start' } },
-                h('div', { style: { flex: '1 1 auto', lineHeight: 1.55 } }, mainlineText),
-                h('button', {
-                  title: '改这句主线',
-                  onClick: () => { setMainlineDraft(mainlineText); setMainlineEdit(true) },
-                  style: plainBtnStyle(theme, theme.muted),
-                }, '改'),
-              )
-            }
-            // 空主线：说清「是空，不是坏了」，右边给一颗入口，别让人猜去哪写。
-            return h('div', { style: { display: 'flex', gap: 6, alignItems: 'flex-start' } },
-              h('div', {
-                style: { flex: '1 1 auto', lineHeight: 1.55, color: theme.muted, fontSize: 12 },
-              }, '还没写主线。点下面的“改主线”或者用 butler mainline <一句话> 填一句'),
-              h('button', {
-                title: '在这填一句主线',
-                onClick: () => { setMainlineDraft(''); setMainlineEdit(true) },
-                style: plainBtnStyle(theme, theme.accent),
-              }, '填主线'),
-            )
-          })())),
+          panelMainlineView(env),
 
-          // 短期目标便签（c119）：夹在主线条和卡片列表中间——上面是「这条线往哪走」，
-          // 这里是「这两天先干哪几件」，下面才是具体卡片。三层的粒度是从粗到细。
-          // 外壳跟主线条同一张卡（mainlineCardStyle），不再造一套新样式。
-          section('短期目标', h('div', {
-            key: 'notecard',
-            style: mainlineCardStyle(theme),
-          }, (() => {
-            const notes = notesOf(board?.notes)
-            return [
-              notes.length === 0
-                ? h('div', {
-                    key: '__empty',
-                    style: { lineHeight: 1.55, color: theme.muted, fontSize: FS_HINT },
-                  }, '还没写短期目标。想到什么就记一条，做完勾掉。')
-                : h('div', {
-                    key: '__list',
-                    style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT, fontSize: FS_BODY },
-                  }, notes.map((note, index) => {
-                    // 编辑态（c1xx）：双击文字摊开多行框。失焦**不**自动存——点旁边那颗 ✕ 时
-                    // 不该先存一遍，跟卡片标题双击编辑一个口径。✕ 语义不变（还是删掉这条）。
-                    const editing = noteEdit && noteEdit.index === index
-                    const boxStyle = {
-                      flex: '1 1 auto', lineHeight: 1.55, wordBreak: 'break-word',
-                      textDecoration: note.done === true ? 'line-through' : 'none',
-                      color: note.done === true ? theme.muted : theme.text,
-                    }
-                    return h('div', {
-                      key: '__note' + index,
-                      style: { display: 'flex', gap: 6, alignItems: editing ? 'flex-end' : 'flex-start' },
-                    },
-                      h('input', {
-                        type: 'checkbox',
-                        checked: note.done === true,
-                        title: note.done === true ? '点一下恢复成没做完' : '做完就勾上',
-                        onChange: () => toggleNote(index),
-                        style: { marginTop: 2, cursor: 'pointer', WebkitAppRegion: 'no-drag' },
-                      }),
-                      editing
-                        ? h('textarea', {
-                            value: noteEdit.text,
-                            rows: textareaRows(noteEdit.text),
-                            autoFocus: true,
-                            placeholder: '改这条短期目标',
-                            style: editTextareaStyle(theme),
-                            onChange: (event) => setNoteEdit({ index, text: event.target.value }),
-                            onKeyDown: (event) => {
-                              // 回车是换行；只有 Ctrl+Enter（Mac 上 Cmd+Enter）才存。
-                              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-                                event.preventDefault()
-                                editNote(index, noteEdit.text)
-                              } else if (event.key === 'Escape') {
-                                event.preventDefault()
-                                setNoteEdit(null)
-                              }
-                            },
-                          })
-                        // 做完的划掉、降到次要色，但**留着**——短期目标是「做完一条划一条」，
-                        // 划掉的那条本身就是进度，自动消失等于把做过的活擦掉了。
-                        // 双击进编辑态（打错一个字不用删掉重打）。
-                        : h('span', {
-                            title: '双击改这条',
-                            onDoubleClick: () => setNoteEdit({ index, text: note.text }),
-                            style: { ...boxStyle, cursor: 'text' },
-                          }, note.text),
-                      editing
-                        ? h('button', {
-                            title: '存下这条（Ctrl+Enter）',
-                            onClick: () => editNote(index, noteEdit.text),
-                            style: { ...editBtnStyle(theme, theme.accent, false), flex: '0 0 auto', whiteSpace: 'nowrap' },
-                          }, '保存')
-                        : null,
-                      h('button', {
-                        title: '删掉这条',
-                        onClick: () => removeNote(index),
-                        style: { ...plainBtnStyle(theme, theme.muted), flex: '0 0 auto' },
-                      }, '✕'),
-                    )
-                  })),
-              // 底部加一条：多行框 + 「加一条」。回车换行、Ctrl+Enter 提交、Esc 清空
-              // （跟主线编辑那一行同一口径）。
-              h('div', {
-                key: '__addnote',
-                style: { display: 'flex', gap: 5, alignItems: 'flex-end', marginTop: GAP_BLOCK },
-              },
-                h('textarea', {
-                  value: noteDraft,
-                  rows: textareaRows(noteDraft),
-                  placeholder: '下一条短期目标',
-                  style: editTextareaStyle(theme),
-                  onChange: (event) => setNoteDraft(event.target.value),
-                  onKeyDown: (event) => {
-                    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-                      event.preventDefault()
-                      addNote()
-                    } else if (event.key === 'Escape') {
-                      event.preventDefault()
-                      setNoteDraft('')
-                    }
-                  },
-                }),
-                h('button', {
-                  title: '记下这条',
-                  onClick: addNote,
-                  // 不叫「加」：卡片列表底下那颗加卡的按钮就是「加」，两颗同名的话
-                  // 测试里 buttonOf('加') 会先撞到这一颗，把加卡那条老断言带歪。
-                  style: { ...plainBtnStyle(theme, theme.accent), flex: '0 0 auto', whiteSpace: 'nowrap' },
-                }, '加一条'),
-              ),
-            ]
-          })())),
+          panelNotesView(env),
 
-          // c122：标题拆成两行——第一行只放卡数 · 在跑数，模型串下沉成第二行。
-          // 以前三样挤一条 flex 行，模型串被 overflow/ellipsis 掐成「c120…」。
-          section([
-            [
-              h('span', { key: '__livecount' }, '卡片 ' + liveCards.length + ' 张'),
-              // 收起时胶囊上那个「在跑 N」，展开后在这里也能看见（2026-12-07 改）：
-              // 同一个口径、同一个数，用户能当场核对，不用猜胶囊上的数是怎么来的。
-              h('span', { key: '__sep', style: { color: theme.muted, fontWeight: 400, opacity: 0.5 } }, '·'),
-              h('span', {
-                key: '__runningcount',
-                title: '此刻真在跑的会话数（解会话日志判出来的，不是按卡的状态数的）',
-                style: {
-                  color: runningTotal > 0 ? theme.accent : theme.muted,
-                  fontWeight: 400, letterSpacing: 0.2,
-                },
-              }, runningTotal > 0 ? '在跑 ' + runningTotal + ' 个' : '空闲'),
-            ],
-            // 在跑的都是什么模型（c115）：新会话还没开过口时读不到，就整条不出现——
-            // 这里显示的是**上一次落盘**的模型，不是此刻正在跑的那一轮（注释见 modelLabelOf）。
-            // c122：整行不渲染（不是渲染一个空的行）；只有一个工人时照旧显示，不特判。
-            ...(runningModelText
-              ? [[
-                h('span', {
-                  key: '__runningmodels',
-                  title: '这些工人上一次落盘用的模型（各自会话的 lastUsed）。'
-                    + '刚派出去还没开过口的会话没有这条记录，等它跑第一轮就会出来。',
-                  style: {
-                    color: theme.muted, fontWeight: 400, fontFamily: MONO, fontSize: 11,
-                    letterSpacing: 0, whiteSpace: 'normal', wordBreak: 'break-word',
-                    lineHeight: 1.5,
-                  },
-                }, runningModelText),
-              ]]
-              : []),
-          ], [
-            // 状态筛选（t39）：一排 chip，每颗带张数。点一颗只看那类，再点同一颗回全部。
-            // 归档不再单独开一个「显示归档」开关：归档就是一种状态，跟别的状态并列。
-            h('div', {
-              key: '__chips',
-              style: { display: 'flex', flexWrap: 'wrap', gap: 3, marginBottom: 8 },
-            }, chips.map((chip) => {
-              const on = statusFilter === chip.key
-              const color = chip.key === 'all' ? theme.accent : (theme[chip.key] ?? theme.muted)
-              return h('button', {
-                key: chip.key,
-                title: on ? '再点一下取消筛选，回全部' : '只看「' + chip.label + '」的卡',
-                onClick: () => pickStatus(chip.key),
-                style: {
-                  padding: '1px 7px', borderRadius: 3, fontSize: 12, cursor: 'pointer',
-                  fontFamily: SANS, WebkitAppRegion: 'no-drag', letterSpacing: 0.2,
-                  // 选中态：用该类自己的颜色点亮，没选中就只有一丝描边。
-                  // 数字跟标签一样大——那一排主要是「点哪一档」，不是看统计。
-                  color: on ? theme.bg : color,
-                  background: on ? color : 'transparent',
-                  border: '1px solid ' + (on ? color : theme.border),
-                  fontWeight: on ? 700 : 400,
-                },
-              }, chip.label + ' (' + chip.count + ')')
-            })),
-            // 空态：筛出 0 张时按档位说人话，别让人以为板丢了。
-            visibleCards.length === 0
-              ? h('div', { key: '__empty', style: { color: theme.muted } }, emptyText(cards, statusFilter))
-              : shownLive.map(cardNode),
-            // 归档区：只有「已归档」档位才摆出来。样式靠 cardNode 里的 archived 分支区分。
-            shownArchived.length > 0 && h('div', {
-              key: '__archhead',
-              style: { color: theme.muted, fontSize: 12, margin: '6px 0 5px', letterSpacing: 0.4 },
-            }, '已归档 ' + shownArchived.length + ' 张'),
-            shownArchived.map(cardNode),
-            // 加卡：底部一行。默认 todo，不归任何阶段（阶段这个概念已经去掉）。
-            adding
-              ? h('div', { key: '__adding', style: { display: 'flex', gap: 5, marginTop: 2 } },
-                  h('input', {
-                    value: newTitle,
-                    autoFocus: true,
-                    placeholder: '新卡标题',
-                    style: editInputStyle(theme),
-                    onChange: (event) => setNewTitle(event.target.value),
-                    onKeyDown: (event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault()
-                        addCard()
-                      } else if (event.key === 'Escape') {
-                        event.preventDefault()
-                        setAdding(false)
-                        setNewTitle('')
-                      }
-                    },
-                  }),
-                  h('button', {
-                    title: '存下这张卡',
-                    onClick: addCard,
-                    style: editBtnStyle(theme, theme.accent, false),
-                  }, '加'),
-                  h('button', {
-                    title: '不加了',
-                    onClick: () => { setAdding(false); setNewTitle('') },
-                    style: plainBtnStyle(theme, theme.muted),
-                  }, '算了'),
-                )
-              : h('button', {
-                  key: '__add',
-                  title: '加一张卡（默认未开）',
-                  onClick: () => {
-                    setEditing(null)
-                    setNewTitle('')
-                    setAdding(true)
-                  },
-                  style: {
-                    marginTop: 4, padding: '2px 9px', borderRadius: 6, fontSize: 12,
-                    cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
-                    color: theme.muted, background: 'transparent',
-                    border: '1px dashed ' + theme.border,
-                  },
-                }, '+ 加卡'),
-          ]),
+          panelCardsView(env),
 
-          proposals.length > 0 && section('提议 ' + proposals.length + ' 张 · 要你点头',
-            proposals.map((proposal) => h('div', { key: proposal.id, style: { marginBottom: 9 } },
-              h('div', { style: { lineHeight: 1.45 } }, proposal.title),
-              proposal.why && h('div', {
-                style: { color: theme.muted, fontSize: 12, marginTop: 2, lineHeight: 1.4 },
-              }, proposal.why),
-              h('div', { style: { marginTop: 5, display: 'flex', gap: 6 } },
-                h('button', {
-                  style: {
-                    padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
-                    background: theme.btn, color: theme.text,
-                    border: '1px solid ' + theme.accent + '77', fontFamily: SANS,
-                  },
-                  onClick: () => post('dispatch', { cardId: proposal.id }),
-                }, '派卡'),
-                h('button', {
-                  style: {
-                    padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
-                    background: 'transparent', color: theme.muted,
-                    border: '1px solid ' + theme.border, fontFamily: SANS,
-                  },
-                  onClick: () => post('board', {
-                    proposals: (board.proposals ?? []).map((item) =>
-                      item.id === proposal.id ? { ...item, status: 'dropped' } : item),
-                  }),
-                }, '划掉'),
-              ),
-            )),
-          ),
+          panelProposalsView(env),
 
-          section([
-            h('span', { key: 'label' }, '会话 ' + sessions.length + ' 个 · 共 ' + fmtBytes(ownedBytes)),
-            // 一键复制开机词（t41）：开张会自动把开机词推进会话，
-            // 这个按钮留给「想把开机词给别人 / 想自己改两句再发」的场合。
-            h('button', {
-              key: 'bootword',
-              title: '把 管家开机词.md 的全文复制到剪贴板（开张时会自动推进会话，这个按钮是手动备份用）',
-              disabled: busy === 'bootword',
-              onClick: copyBootword,
-              style: {
-                marginLeft: 'auto', padding: '1px 7px', borderRadius: 6, fontSize: 12,
-                cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
-                background: 'transparent', color: theme.accent,
-                border: '1px dashed ' + theme.accent + '88',
-              },
-            }, busy === 'bootword' ? '取着…' : '复制开机词'),
-          ], [
-            sessions.length === 0
-              ? h('div', { key: 'empty', style: { color: theme.muted } },
-                  '这个工作区没扫到会话（新开的会话要等它落盘才有）')
-              : shownSessions.map((session) => {
-                const compactions = session.compactions || 0
-                const compactWarn = compactions >= COMPACTION_WARN
-                const isButler = Boolean(butlerId) && session.id === butlerId
-                const claimedByCard = ownedIds.has(session.id)
-                return h('div', {
-                  key: session.id,
-                  // 当前管家那一行整行高亮：左边一条 accent 竖线 + 淡底，一眼认出来。
-                  // 其余行保持原样，别把「管家」这件事变成满屏颜色。
-                  style: {
-                    marginBottom: 5, minWidth: 0, padding: '2px 5px', borderRadius: 5,
-                    borderLeft: '2px solid ' + (isButler ? theme.accent : 'transparent'),
-                    background: isButler ? theme.accent + '14' : 'transparent',
-                  },
-                },
-                  h('div', {
-                    style: {
-                      display: 'flex', gap: 6, alignItems: 'center', minWidth: 0,
-                    },
-                  },
-                    h('span', {
-                      style: {
-                        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                        color: session.title ? theme.text : theme.muted,
-                        fontWeight: isButler ? 600 : 400,
-                      },
-                      title: session.title || session.id,
-                    }, session.title || ('会话 ' + session.id.slice(0, 8))),
-                    // 「管家」胶囊：当前管家的字面标记，不只靠高亮认。
-                    isButler && h('span', {
-                      key: 'butlermark',
-                      title: '这个会话现在是管家（认领于 ' + String(butlerClaimedAt || '未知') + '）',
-                      style: {
-                        flex: '0 0 auto', padding: '0 6px', borderRadius: 999, fontSize: 12,
-                        lineHeight: '15px', color: theme.accent,
-                        border: '1px solid ' + theme.accent,
-                        background: theme.accent + '1a',
-                      },
-                    }, '管家'),
-                    // 有卡认领的会话（派过活的）给个中性小标，跟「管家」区分开：
-                    // 一个是身份，一个是「这个会话手上有活」。
-                    claimedByCard && h('span', {
-                      key: 'claimed',
-                      title: '有卡片认领着这个会话（派过活）',
-                      style: { flex: '0 0 auto', color: theme.muted, fontSize: 12 },
-                    }, '派过活'),
-                    // 开张按钮（key 沿用 appoint，类名找得到它）：已经是管家的那颗
-                    // 变成禁用态「已开张」，点了不会有反应（不设成「取消任命」——
-                    // 误点一下把管家清掉，代价比多看一眼大）。
-                    h('button', {
-                      key: 'appoint',
-                      title: isButler
-                        ? '这个会话已经是管家了'
-                        : '开张：让这个会话当管家（写进 board.json），并把开机词直接推进去',
-                      disabled: isButler || opening === session.id,
-                      onClick: () => openWorkspace(session.id),
-                      style: {
-                        marginLeft: 'auto', flex: '0 0 auto', padding: '0 6px', borderRadius: 5,
-                        fontSize: 12, lineHeight: '17px', fontFamily: SANS,
-                        WebkitAppRegion: 'no-drag',
-                        cursor: isButler ? 'default' : 'pointer',
-                        color: isButler ? theme.accent : theme.muted,
-                        background: isButler ? theme.accent + '1a' : 'transparent',
-                        border: '1px ' + (isButler ? 'solid ' + theme.accent : 'dashed ' + theme.border),
-                      },
-                    }, opening === session.id ? '开张中…' : (isButler ? '已开张' : '开张')),
-                  ),
-                  h('div', {
-                    style: {
-                      display: 'flex', gap: 8, color: theme.muted, fontSize: 12,
-                      fontFamily: MONO,
-                    },
-                  },
-                    h('span', null, session.id.slice(0, 8)),
-                    // 原来这里有两个手动打标按钮（【续】/【已交接】），已删。
-                    // 理由：作用只是给会话标题加前缀，看完就忘，不改变任何实际状态；
-                    // panel.html 当初写独立窗口时就没加这两个按钮；
-                    // 宿主已有自动打标——交接档写 board.relayPending，新会话认领时
-                    // processRelayAuto 会自动给源会话标【已交接】、接手会话标【续】。
-                    // markRelay 函数和 title 路由保留，自动打标链路还要用 buildRelayLabel。
-                    h('span', {
-                      style: {
-                        marginLeft: 'auto',
-                        color: theme.muted,
-                      },
-                    }, fmtBytes(session.bytes)),
-                    compactions > 0 && h('span', {
-                      style: { color: compactWarn ? theme.doing : theme.muted },
-                    }, '已压 ' + compactions + ' 次' + (compactWarn ? ' · 建议交接' : '')),
-                    h('span', { style: { width: 56, textAlign: 'right' } }, ago(session.mtime)),
-                  ),
-                )}),
-            // 折叠提示：还有几个会话没摆出来。点一下展开（按 mtime 倒序，新的在前）。
-            (hiddenSessions > 0 || showAllSessions && sessions.length > SESSION_LIMIT) && h('button', {
-              key: 'more',
-              onClick: () => setShowAllSessions((prev) => !prev),
-              style: {
-                marginTop: 2, padding: '1px 7px', borderRadius: 5, fontSize: 12,
-                cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
-                color: theme.muted, background: 'transparent',
-                border: '1px dashed ' + theme.border,
-              },
-            }, showAllSessions
-              ? '收起（只看最新的 ' + SESSION_LIMIT + ' 个）'
-              : '展开全部 ' + sessions.length + ' 个（还有 ' + hiddenSessions + ' 个没列）'),
-            // 剪贴板写不进去时（非 HTTPS / 权限被拒）把全文摊在这里让人自己选，
-            // 比只回一句「复制失败」有用得多。只在 manual 档出现，平时不占地方。
-            bootword && h('div', {
-              key: 'bootwordtext',
-              style: { marginTop: 6 },
-            },
-              h('div', {
-                style: { color: theme.muted, fontSize: 12, marginBottom: 3 },
-              }, '开机词全文（全选复制）：'),
-              h('textarea', {
-                readOnly: true,
-                value: bootword,
-                rows: 8,
-                onFocus: (event) => event.target.select(),
-                style: {
-                  width: '100%', padding: '4px 6px', borderRadius: 5, fontSize: 12,
-                  fontFamily: MONO, lineHeight: 1.5, resize: 'vertical',
-                  background: theme.alt, color: theme.text,
-                  border: '1px solid ' + theme.border, outline: 'none',
-                  WebkitAppRegion: 'no-drag',
-                },
-              }),
-            ),
-          ]),
+          panelSessionsView(env),
 
           toast && h('div', { style: { padding: '6px 13px', color: theme.doing } }, toast),
         ),
       )
+    }
+
+    // 主线是一张「板级信息卡」，不是一个没有边界的文字段落（t117 / a7）。
+    // 以前它跟下面那串卡片只隔一条 1px 边框线，背景和字号都跟卡片摘要一模一样，
+    // 视觉上连成一片，用户原话是「视觉上不好看，这个横着的没有什么设计感」。
+    function panelMainlineView(env) {
+      const { board, data, mainlineCardStyle, mainlineDraft, mainlineEdit, saveMainline, section, setMainlineDraft, setMainlineEdit, theme } = env
+      return section('主线', h('div', {
+        key: 'mainlinecard',
+        style: mainlineCardStyle(theme),
+      }, (() => {
+        // 三档分开说：真读不到板（data.error 有值）/ 板读到了但主线是空 / 有主线。
+        // 老写法是 `board?.mainline || (data?.error ?? '读不到 board.json')`——空主线会掉进
+        // 兜底那句，可 state 正常返回时根本没有 error 字段，于是新板一打开就报「读不到
+        // board.json」。文件好好的，板也是空的，那是假报警。
+        const errText = String(data?.error ?? '')
+        if (errText) {
+          return h('div', { style: { lineHeight: 1.55, color: theme.blocked } }, errText)
+        }
+        const mainlineText = String(board?.mainline ?? '')
+        // 编辑态必须排在只读态**前面**（c119）。原来这里是「有主线就只读 return」，
+        // 而 setMainlineEdit(true) 只在「主线为空」那颗「填主线」上，结果主线一写上
+        // 就再也点不进去——用户原话「板子上的长期目标改不了，信息滞后」。
+        // 现在 READ_ONLY 只在 !mainlineEdit 时走到，右侧那颗「改」负责进编辑态。
+        if (mainlineEdit) {
+          // 多行框（c1xx）：单行框字一多就只剩一条缝，右边「保存」两个字还被挤成竖排。
+          // 按钮贴着框底边（flex-end），不再居中浮着。
+          return h('div', { style: { display: 'flex', gap: 5, alignItems: 'flex-end' } },
+            h('textarea', {
+              value: mainlineDraft,
+              rows: textareaRows(mainlineDraft),
+              autoFocus: true,
+              placeholder: '一句话说清这条线要往哪走',
+              style: editTextareaStyle(theme),
+              onChange: (event) => setMainlineDraft(event.target.value),
+              onKeyDown: (event) => {
+                // textarea 里回车是换行——只认 Ctrl+Enter（Mac 上 Cmd+Enter）。
+                if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                  event.preventDefault()
+                  saveMainline()
+                } else if (event.key === 'Escape') {
+                  // Esc 就回到只读态，一个字节都不发——跟加卡那行一个口径。
+                  event.preventDefault()
+                  setMainlineEdit(false)
+                  setMainlineDraft('')
+                }
+              },
+            }),
+            h('button', {
+              title: '存下这句主线（Ctrl+Enter）',
+              onClick: saveMainline,
+              style: { ...editBtnStyle(theme, theme.accent, false), flex: '0 0 auto', whiteSpace: 'nowrap' },
+            }, '保存'),
+          )
+        }
+        // 有主线：正文原样摊开，右侧给一颗「改」（c119）。
+        // 这颗按钮只干一件事——摊开编辑态并把当前主线预填进草稿；存盘仍然只有
+        // saveMainline() 一个出口，不在这里另写一套。空主线不走这一档，走下面那个
+        // 「填主线」，两个入口不会同时出现。
+        if (mainlineText) {
+          return h('div', { style: { display: 'flex', gap: 6, alignItems: 'flex-start' } },
+            h('div', { style: { flex: '1 1 auto', lineHeight: 1.55 } }, mainlineText),
+            h('button', {
+              title: '改这句主线',
+              onClick: () => { setMainlineDraft(mainlineText); setMainlineEdit(true) },
+              style: plainBtnStyle(theme, theme.muted),
+            }, '改'),
+          )
+        }
+        // 空主线：说清「是空，不是坏了」，右边给一颗入口，别让人猜去哪写。
+        return h('div', { style: { display: 'flex', gap: 6, alignItems: 'flex-start' } },
+          h('div', {
+            style: { flex: '1 1 auto', lineHeight: 1.55, color: theme.muted, fontSize: 12 },
+          }, '还没写主线。点下面的“改主线”或者用 butler mainline <一句话> 填一句'),
+          h('button', {
+            title: '在这填一句主线',
+            onClick: () => { setMainlineDraft(''); setMainlineEdit(true) },
+            style: plainBtnStyle(theme, theme.accent),
+          }, '填主线'),
+        )
+      })()))
+    }
+
+    // 短期目标便签（c119）：夹在主线条和卡片列表中间——上面是「这条线往哪走」，
+    // 这里是「这两天先干哪几件」，下面才是具体卡片。三层的粒度是从粗到细。
+    // 外壳跟主线条同一张卡（mainlineCardStyle），不再造一套新样式。
+    function panelNotesView(env) {
+      const { addNote, board, editNote, mainlineCardStyle, noteDraft, noteEdit, notesOf, removeNote, section, setNoteDraft, setNoteEdit, theme, toggleNote } = env
+      return section('短期目标', h('div', {
+        key: 'notecard',
+        style: mainlineCardStyle(theme),
+      }, (() => {
+        const notes = notesOf(board?.notes)
+        return [
+          notes.length === 0
+            ? h('div', {
+                key: '__empty',
+                style: { lineHeight: 1.55, color: theme.muted, fontSize: FS_HINT },
+              }, '还没写短期目标。想到什么就记一条，做完勾掉。')
+            : h('div', {
+                key: '__list',
+                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT, fontSize: FS_BODY },
+              }, notes.map((note, index) => {
+                // 编辑态（c1xx）：双击文字摊开多行框。失焦**不**自动存——点旁边那颗 ✕ 时
+                // 不该先存一遍，跟卡片标题双击编辑一个口径。✕ 语义不变（还是删掉这条）。
+                const editing = noteEdit && noteEdit.index === index
+                const boxStyle = {
+                  flex: '1 1 auto', lineHeight: 1.55, wordBreak: 'break-word',
+                  textDecoration: note.done === true ? 'line-through' : 'none',
+                  color: note.done === true ? theme.muted : theme.text,
+                }
+                return h('div', {
+                  key: '__note' + index,
+                  style: { display: 'flex', gap: 6, alignItems: editing ? 'flex-end' : 'flex-start' },
+                },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: note.done === true,
+                    title: note.done === true ? '点一下恢复成没做完' : '做完就勾上',
+                    onChange: () => toggleNote(index),
+                    style: { marginTop: 2, cursor: 'pointer', WebkitAppRegion: 'no-drag' },
+                  }),
+                  editing
+                    ? h('textarea', {
+                        value: noteEdit.text,
+                        rows: textareaRows(noteEdit.text),
+                        autoFocus: true,
+                        placeholder: '改这条短期目标',
+                        style: editTextareaStyle(theme),
+                        onChange: (event) => setNoteEdit({ index, text: event.target.value }),
+                        onKeyDown: (event) => {
+                          // 回车是换行；只有 Ctrl+Enter（Mac 上 Cmd+Enter）才存。
+                          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                            event.preventDefault()
+                            editNote(index, noteEdit.text)
+                          } else if (event.key === 'Escape') {
+                            event.preventDefault()
+                            setNoteEdit(null)
+                          }
+                        },
+                      })
+                    // 做完的划掉、降到次要色，但**留着**——短期目标是「做完一条划一条」，
+                    // 划掉的那条本身就是进度，自动消失等于把做过的活擦掉了。
+                    // 双击进编辑态（打错一个字不用删掉重打）。
+                    : h('span', {
+                        title: '双击改这条',
+                        onDoubleClick: () => setNoteEdit({ index, text: note.text }),
+                        style: { ...boxStyle, cursor: 'text' },
+                      }, note.text),
+                  editing
+                    ? h('button', {
+                        title: '存下这条（Ctrl+Enter）',
+                        onClick: () => editNote(index, noteEdit.text),
+                        style: { ...editBtnStyle(theme, theme.accent, false), flex: '0 0 auto', whiteSpace: 'nowrap' },
+                      }, '保存')
+                    : null,
+                  h('button', {
+                    title: '删掉这条',
+                    onClick: () => removeNote(index),
+                    style: { ...plainBtnStyle(theme, theme.muted), flex: '0 0 auto' },
+                  }, '✕'),
+                )
+              })),
+          // 底部加一条：多行框 + 「加一条」。回车换行、Ctrl+Enter 提交、Esc 清空
+          // （跟主线编辑那一行同一口径）。
+          h('div', {
+            key: '__addnote',
+            style: { display: 'flex', gap: 5, alignItems: 'flex-end', marginTop: GAP_BLOCK },
+          },
+            h('textarea', {
+              value: noteDraft,
+              rows: textareaRows(noteDraft),
+              placeholder: '下一条短期目标',
+              style: editTextareaStyle(theme),
+              onChange: (event) => setNoteDraft(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                  event.preventDefault()
+                  addNote()
+                } else if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setNoteDraft('')
+                }
+              },
+            }),
+            h('button', {
+              title: '记下这条',
+              onClick: addNote,
+              // 不叫「加」：卡片列表底下那颗加卡的按钮就是「加」，两颗同名的话
+              // 测试里 buttonOf('加') 会先撞到这一颗，把加卡那条老断言带歪。
+              style: { ...plainBtnStyle(theme, theme.accent), flex: '0 0 auto', whiteSpace: 'nowrap' },
+            }, '加一条'),
+          ),
+        ]
+      })()))
+    }
+
+    // c122：标题拆成两行——第一行只放卡数 · 在跑数，模型串下沉成第二行。
+    // 以前三样挤一条 flex 行，模型串被 overflow/ellipsis 掐成「c120…」。
+    function panelCardsView(env) {
+      const { addCard, adding, cardNode, cards, chips, liveCards, newTitle, pickStatus, runningModelText, runningTotal, section, setAdding, setEditing, setNewTitle, shownArchived, shownLive, statusFilter, theme, visibleCards } = env
+      return section([
+        [
+          h('span', { key: '__livecount' }, '卡片 ' + liveCards.length + ' 张'),
+          // 收起时胶囊上那个「在跑 N」，展开后在这里也能看见（2026-12-07 改）：
+          // 同一个口径、同一个数，用户能当场核对，不用猜胶囊上的数是怎么来的。
+          h('span', { key: '__sep', style: { color: theme.muted, fontWeight: 400, opacity: 0.5 } }, '·'),
+          h('span', {
+            key: '__runningcount',
+            title: '此刻真在跑的会话数（解会话日志判出来的，不是按卡的状态数的）',
+            style: {
+              color: runningTotal > 0 ? theme.accent : theme.muted,
+              fontWeight: 400, letterSpacing: 0.2,
+            },
+          }, runningTotal > 0 ? '在跑 ' + runningTotal + ' 个' : '空闲'),
+        ],
+        // 在跑的都是什么模型（c115）：新会话还没开过口时读不到，就整条不出现——
+        // 这里显示的是**上一次落盘**的模型，不是此刻正在跑的那一轮（注释见 modelLabelOf）。
+        // c122：整行不渲染（不是渲染一个空的行）；只有一个工人时照旧显示，不特判。
+        ...(runningModelText
+          ? [[
+            h('span', {
+              key: '__runningmodels',
+              title: '这些工人上一次落盘用的模型（各自会话的 lastUsed）。'
+                + '刚派出去还没开过口的会话没有这条记录，等它跑第一轮就会出来。',
+              style: {
+                color: theme.muted, fontWeight: 400, fontFamily: MONO, fontSize: 11,
+                letterSpacing: 0, whiteSpace: 'normal', wordBreak: 'break-word',
+                lineHeight: 1.5,
+              },
+            }, runningModelText),
+          ]]
+          : []),
+      ], [
+        // 状态筛选（t39）：一排 chip，每颗带张数。点一颗只看那类，再点同一颗回全部。
+        // 归档不再单独开一个「显示归档」开关：归档就是一种状态，跟别的状态并列。
+        h('div', {
+          key: '__chips',
+          style: { display: 'flex', flexWrap: 'wrap', gap: 3, marginBottom: 8 },
+        }, chips.map((chip) => {
+          const on = statusFilter === chip.key
+          const color = chip.key === 'all' ? theme.accent : (theme[chip.key] ?? theme.muted)
+          return h('button', {
+            key: chip.key,
+            title: on ? '再点一下取消筛选，回全部' : '只看「' + chip.label + '」的卡',
+            onClick: () => pickStatus(chip.key),
+            style: {
+              padding: '1px 7px', borderRadius: 3, fontSize: 12, cursor: 'pointer',
+              fontFamily: SANS, WebkitAppRegion: 'no-drag', letterSpacing: 0.2,
+              // 选中态：用该类自己的颜色点亮，没选中就只有一丝描边。
+              // 数字跟标签一样大——那一排主要是「点哪一档」，不是看统计。
+              color: on ? theme.bg : color,
+              background: on ? color : 'transparent',
+              border: '1px solid ' + (on ? color : theme.border),
+              fontWeight: on ? 700 : 400,
+            },
+          }, chip.label + ' (' + chip.count + ')')
+        })),
+        // 空态：筛出 0 张时按档位说人话，别让人以为板丢了。
+        visibleCards.length === 0
+          ? h('div', { key: '__empty', style: { color: theme.muted } }, emptyText(cards, statusFilter))
+          : shownLive.map(cardNode),
+        // 归档区：只有「已归档」档位才摆出来。样式靠 cardNode 里的 archived 分支区分。
+        shownArchived.length > 0 && h('div', {
+          key: '__archhead',
+          style: { color: theme.muted, fontSize: 12, margin: '6px 0 5px', letterSpacing: 0.4 },
+        }, '已归档 ' + shownArchived.length + ' 张'),
+        shownArchived.map(cardNode),
+        // 加卡：底部一行。默认 todo，不归任何阶段（阶段这个概念已经去掉）。
+        adding
+          ? h('div', { key: '__adding', style: { display: 'flex', gap: 5, marginTop: 2 } },
+              h('input', {
+                value: newTitle,
+                autoFocus: true,
+                placeholder: '新卡标题',
+                style: editInputStyle(theme),
+                onChange: (event) => setNewTitle(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    addCard()
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    setAdding(false)
+                    setNewTitle('')
+                  }
+                },
+              }),
+              h('button', {
+                title: '存下这张卡',
+                onClick: addCard,
+                style: editBtnStyle(theme, theme.accent, false),
+              }, '加'),
+              h('button', {
+                title: '不加了',
+                onClick: () => { setAdding(false); setNewTitle('') },
+                style: plainBtnStyle(theme, theme.muted),
+              }, '算了'),
+            )
+          : h('button', {
+              key: '__add',
+              title: '加一张卡（默认未开）',
+              onClick: () => {
+                setEditing(null)
+                setNewTitle('')
+                setAdding(true)
+              },
+              style: {
+                marginTop: 4, padding: '2px 9px', borderRadius: 6, fontSize: 12,
+                cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+                color: theme.muted, background: 'transparent',
+                border: '1px dashed ' + theme.border,
+              },
+            }, '+ 加卡'),
+      ])
+    }
+
+    function panelProposalsView(env) {
+      const { board, post, proposals, section, theme } = env
+      return proposals.length > 0 && section('提议 ' + proposals.length + ' 张 · 要你点头',
+        proposals.map((proposal) => h('div', { key: proposal.id, style: { marginBottom: 9 } },
+          h('div', { style: { lineHeight: 1.45 } }, proposal.title),
+          proposal.why && h('div', {
+            style: { color: theme.muted, fontSize: 12, marginTop: 2, lineHeight: 1.4 },
+          }, proposal.why),
+          h('div', { style: { marginTop: 5, display: 'flex', gap: 6 } },
+            h('button', {
+              style: {
+                padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
+                background: theme.btn, color: theme.text,
+                border: '1px solid ' + theme.accent + '77', fontFamily: SANS,
+              },
+              onClick: () => post('dispatch', { cardId: proposal.id }),
+            }, '派卡'),
+            h('button', {
+              style: {
+                padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
+                background: 'transparent', color: theme.muted,
+                border: '1px solid ' + theme.border, fontFamily: SANS,
+              },
+              onClick: () => post('board', {
+                proposals: (board.proposals ?? []).map((item) =>
+                  item.id === proposal.id ? { ...item, status: 'dropped' } : item),
+              }),
+            }, '划掉'),
+          ),
+        )),
+      )
+    }
+
+    function panelSessionsView(env) {
+      const { bootword, busy, butlerClaimedAt, butlerId, copyBootword, hiddenSessions, openWorkspace, opening, ownedBytes, ownedIds, section, sessions, setShowAllSessions, showAllSessions, shownSessions, theme } = env
+      return section([
+        h('span', { key: 'label' }, '会话 ' + sessions.length + ' 个 · 共 ' + fmtBytes(ownedBytes)),
+        // 一键复制开机词（t41）：开张会自动把开机词推进会话，
+        // 这个按钮留给「想把开机词给别人 / 想自己改两句再发」的场合。
+        h('button', {
+          key: 'bootword',
+          title: '把 管家开机词.md 的全文复制到剪贴板（开张时会自动推进会话，这个按钮是手动备份用）',
+          disabled: busy === 'bootword',
+          onClick: copyBootword,
+          style: {
+            marginLeft: 'auto', padding: '1px 7px', borderRadius: 6, fontSize: 12,
+            cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+            background: 'transparent', color: theme.accent,
+            border: '1px dashed ' + theme.accent + '88',
+          },
+        }, busy === 'bootword' ? '取着…' : '复制开机词'),
+      ], [
+        sessions.length === 0
+          ? h('div', { key: 'empty', style: { color: theme.muted } },
+              '这个工作区没扫到会话（新开的会话要等它落盘才有）')
+          : shownSessions.map((session) => {
+            const compactions = session.compactions || 0
+            const compactWarn = compactions >= COMPACTION_WARN
+            const isButler = Boolean(butlerId) && session.id === butlerId
+            const claimedByCard = ownedIds.has(session.id)
+            return h('div', {
+              key: session.id,
+              // 当前管家那一行整行高亮：左边一条 accent 竖线 + 淡底，一眼认出来。
+              // 其余行保持原样，别把「管家」这件事变成满屏颜色。
+              style: {
+                marginBottom: 5, minWidth: 0, padding: '2px 5px', borderRadius: 5,
+                borderLeft: '2px solid ' + (isButler ? theme.accent : 'transparent'),
+                background: isButler ? theme.accent + '14' : 'transparent',
+              },
+            },
+              h('div', {
+                style: {
+                  display: 'flex', gap: 6, alignItems: 'center', minWidth: 0,
+                },
+              },
+                h('span', {
+                  style: {
+                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                    color: session.title ? theme.text : theme.muted,
+                    fontWeight: isButler ? 600 : 400,
+                  },
+                  title: session.title || session.id,
+                }, session.title || ('会话 ' + session.id.slice(0, 8))),
+                // 「管家」胶囊：当前管家的字面标记，不只靠高亮认。
+                isButler && h('span', {
+                  key: 'butlermark',
+                  title: '这个会话现在是管家（认领于 ' + String(butlerClaimedAt || '未知') + '）',
+                  style: {
+                    flex: '0 0 auto', padding: '0 6px', borderRadius: 999, fontSize: 12,
+                    lineHeight: '15px', color: theme.accent,
+                    border: '1px solid ' + theme.accent,
+                    background: theme.accent + '1a',
+                  },
+                }, '管家'),
+                // 有卡认领的会话（派过活的）给个中性小标，跟「管家」区分开：
+                // 一个是身份，一个是「这个会话手上有活」。
+                claimedByCard && h('span', {
+                  key: 'claimed',
+                  title: '有卡片认领着这个会话（派过活）',
+                  style: { flex: '0 0 auto', color: theme.muted, fontSize: 12 },
+                }, '派过活'),
+                // 开张按钮（key 沿用 appoint，类名找得到它）：已经是管家的那颗
+                // 变成禁用态「已开张」，点了不会有反应（不设成「取消任命」——
+                // 误点一下把管家清掉，代价比多看一眼大）。
+                h('button', {
+                  key: 'appoint',
+                  title: isButler
+                    ? '这个会话已经是管家了'
+                    : '开张：让这个会话当管家（写进 board.json），并把开机词直接推进去',
+                  disabled: isButler || opening === session.id,
+                  onClick: () => openWorkspace(session.id),
+                  style: {
+                    marginLeft: 'auto', flex: '0 0 auto', padding: '0 6px', borderRadius: 5,
+                    fontSize: 12, lineHeight: '17px', fontFamily: SANS,
+                    WebkitAppRegion: 'no-drag',
+                    cursor: isButler ? 'default' : 'pointer',
+                    color: isButler ? theme.accent : theme.muted,
+                    background: isButler ? theme.accent + '1a' : 'transparent',
+                    border: '1px ' + (isButler ? 'solid ' + theme.accent : 'dashed ' + theme.border),
+                  },
+                }, opening === session.id ? '开张中…' : (isButler ? '已开张' : '开张')),
+              ),
+              h('div', {
+                style: {
+                  display: 'flex', gap: 8, color: theme.muted, fontSize: 12,
+                  fontFamily: MONO,
+                },
+              },
+                h('span', null, session.id.slice(0, 8)),
+                // 原来这里有两个手动打标按钮（【续】/【已交接】），已删。
+                // 理由：作用只是给会话标题加前缀，看完就忘，不改变任何实际状态；
+                // panel.html 当初写独立窗口时就没加这两个按钮；
+                // 宿主已有自动打标——交接档写 board.relayPending，新会话认领时
+                // processRelayAuto 会自动给源会话标【已交接】、接手会话标【续】。
+                // markRelay 函数和 title 路由保留，自动打标链路还要用 buildRelayLabel。
+                h('span', {
+                  style: {
+                    marginLeft: 'auto',
+                    color: theme.muted,
+                  },
+                }, fmtBytes(session.bytes)),
+                compactions > 0 && h('span', {
+                  style: { color: compactWarn ? theme.doing : theme.muted },
+                }, '已压 ' + compactions + ' 次' + (compactWarn ? ' · 建议交接' : '')),
+                h('span', { style: { width: 56, textAlign: 'right' } }, ago(session.mtime)),
+              ),
+            )}),
+        // 折叠提示：还有几个会话没摆出来。点一下展开（按 mtime 倒序，新的在前）。
+        (hiddenSessions > 0 || showAllSessions && sessions.length > SESSION_LIMIT) && h('button', {
+          key: 'more',
+          onClick: () => setShowAllSessions((prev) => !prev),
+          style: {
+            marginTop: 2, padding: '1px 7px', borderRadius: 5, fontSize: 12,
+            cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+            color: theme.muted, background: 'transparent',
+            border: '1px dashed ' + theme.border,
+          },
+        }, showAllSessions
+          ? '收起（只看最新的 ' + SESSION_LIMIT + ' 个）'
+          : '展开全部 ' + sessions.length + ' 个（还有 ' + hiddenSessions + ' 个没列）'),
+        // 剪贴板写不进去时（非 HTTPS / 权限被拒）把全文摊在这里让人自己选，
+        // 比只回一句「复制失败」有用得多。只在 manual 档出现，平时不占地方。
+        bootword && h('div', {
+          key: 'bootwordtext',
+          style: { marginTop: 6 },
+        },
+          h('div', {
+            style: { color: theme.muted, fontSize: 12, marginBottom: 3 },
+          }, '开机词全文（全选复制）：'),
+          h('textarea', {
+            readOnly: true,
+            value: bootword,
+            rows: 8,
+            onFocus: (event) => event.target.select(),
+            style: {
+              width: '100%', padding: '4px 6px', borderRadius: 5, fontSize: 12,
+              fontFamily: MONO, lineHeight: 1.5, resize: 'vertical',
+              background: theme.alt, color: theme.text,
+              border: '1px solid ' + theme.border, outline: 'none',
+              WebkitAppRegion: 'no-drag',
+            },
+          }),
+        ),
+      ])
     }
 
     function Panel({ ctx }) {
