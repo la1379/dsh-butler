@@ -501,7 +501,7 @@ v0.1.2 发出后收到一份十项评审。下面这张表是**核过之后**的
 | 7 | `board.json` 没有格式版本号 | 顶层只有 `project/mainline/butler/cards/proposals/updated`（2026-12-13 实测）；代码里 `"version"` 出现 0 次、`migrat` 0 次 | 中（越晚越贵） |
 | 8 | 安装升级靠手工 | 只能 `file:` 装；升级要先 `Remove-Item node_modules/dsh-butler-board` | 小（已知） |
 | 9 | 出错不出声 | **部分已收（c113）**：结算失败不再纯静默，`state().settleHealth` 给出 `{consecutiveFailures, lastError, recent[]}`，重启后实测 `{"consecutiveFailures":0,"lastError":null,"recent":[]}`。仍缺：`console.error` 全文件 7 处、`audit/` 只记自动批准与越界写盘、没有免鉴权探针 | 中（已收一半） |
-| 10 | 文档缺对外的东西 | README 444 行，只有 1 处图片（c110 加的 GitHub Actions 徽章，不是截图）；没有 CONTRIBUTING、没有 issue 模板、没有英文 | 小 |
+| 10 | 文档缺对外的东西 | **部分已收（c120）**：README 六段结构 + 可点击目录导航 + 3 徽章 + **4 张真截图**（`docs/shots/`，`test/readme-nav.mjs` 12 条断言盯着链接与锚点）。仍缺：CONTRIBUTING、issue 模板、英文 | 小（截图/导航已补） |
 
 **评审说错的两条**（都要改口径）：
 
