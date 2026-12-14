@@ -1466,6 +1466,11 @@ export function lastRenameFailure() {
   return lastRenameFailureState
 }
 
+// c136：写板成功后的通知钩子。订阅者（SSE）在 apply 里按本次实例订阅，
+// 钩子放模块级是因为 writeJsonAtomic 是顶层函数，拿不到 apply 闭包。
+// 只传被写入的文件路径，由订阅方自己决定要不要广播（board.json 之外的缓存不推）。
+const jsonWriteListeners = new Set()
+
 // 导出只是为了测试能直接打它；签名仍是 (path, value)，12 处调用点不用改。
 export async function writeJsonAtomic(path, value) {
   await mkdir(dirname(path), { recursive: true })
@@ -1481,6 +1486,16 @@ export async function writeJsonAtomic(path, value) {
       lastRenameAttemptState = record
       // 成功就把上一次的失败现场清掉：accessor 报的是「当前是否有现场」。
       lastRenameFailureState = null
+      // c136：写盘成功之后通知订阅者（SSE 的 /butler/api/events）。
+      // 放在 rename 成功之后而不是函数入口：写失败时 tmp 还在、盘上没变，不能广播。
+      // 监听器抛错不能影响写盘结果——写回去的东西已经落盘了。
+      for (const listener of jsonWriteListeners) {
+        try {
+          listener(path)
+        } catch {
+          // 广播失败只影响刷新提醒，不影响这次写盘。
+        }
+      }
       return
     } catch (error) {
       const code = error?.code ?? ''
@@ -5668,6 +5683,32 @@ export function apply(ctx, rawConfig = {}) {
     })
   }
 
+  // c136：/butler/api/events 的订阅者（SSE 长连接）。面板靠它收到「板变了」后刷新，
+  // 不用继续盲轮询。只在写盘成功后推一条，推的是「变了」这个事实，不带板内容——
+  // 订阅方拿事件后自己走 /butler/api/state 取全量，避免把整块板塞进广播。
+  const eventClients = new Set()
+  const broadcastBoardWrite = (writtenPath) => {
+    for (const client of eventClients) {
+      // 每息条连接按自己请求里的 ws 解析出的板路径过滤：同一次写只推给看这块板的人。
+      if (client.boardPath && writtenPath !== client.boardPath) continue
+      try {
+        client.res.write('event: board\ndata: {}\n\n')
+      } catch {
+        // 对端已断开，close 事件里会把它从集合里摘掉。
+      }
+    }
+  }
+  ctx.effect(() => {
+    jsonWriteListeners.add(broadcastBoardWrite)
+    return () => {
+      jsonWriteListeners.delete(broadcastBoardWrite)
+      for (const client of eventClients) {
+        try { client.res.end() } catch { /* 已断 */ }
+      }
+      eventClients.clear()
+    }
+  })
+
   ctx.effect(() =>
     ctx.webServer.register({
       kind: 'prefix',
@@ -5683,6 +5724,23 @@ export function apply(ctx, rawConfig = {}) {
         try {
           if (action === 'state' && req.method === 'GET') {
             json(res, 200, await state(req))
+            return
+          }
+          if (action === 'events' && req.method === 'GET') {
+            // c136：SSE。先把响应头落下去（长连接不能走 json()，那个会 end()），
+            // 连接登记进 eventClients，写板成功时 broadcastBoardWrite 往这里 write。
+            res.statusCode = 200
+            res.setHeader('content-type', 'text/event-stream; charset=utf-8')
+            res.setHeader('cache-control', 'no-store')
+            res.setHeader('connection', 'keep-alive')
+            if (typeof res.flushHeaders === 'function') res.flushHeaders()
+            res.write(': connected\n\n')
+            const { boardPath } = resolveBoardForReq(req, { boardPath: config.boardPath, workspaceCwd: config.workspaceCwd })
+            const client = { res, boardPath }
+            eventClients.add(client)
+            const cleanup = () => { eventClients.delete(client) }
+            if (typeof req.on === 'function') req.on('close', cleanup)
+            if (typeof res.on === 'function') res.on('close', cleanup)
             return
           }
           if (action === 'board' && req.method === 'POST') {
