@@ -1577,8 +1577,67 @@ export function isAbsolutePath(p) {
  * 只在内存里当「这个工作区还没开张」用；真要写（建卡/改卡）才落盘成 board.json。
  * 读路径绝不因为它是空白板就往人家工作区里塞文件。
  */
+/**
+ * 当前 board.json 顶层 schema 版本。缺这个字段的旧板在 normalizeBoard/migrateBoard
+ * 里补成这个数并标 migrated（只读路径不改磁盘，下一次正常写板才落盘）。
+ */
+export const BOARD_SCHEMA_VERSION = 1
+
 export function blankBoard() {
-  return { project: '', mainline: '', cards: [], proposals: [] }
+  return { schemaVersion: BOARD_SCHEMA_VERSION, project: '', mainline: '', cards: [], proposals: [] }
+}
+
+/**
+ * 把旧版 board 迁到当前 schema 版本（纯函数，不碰磁盘）。
+ *
+ * 返回 { board, migrated, corrupt, reason }：
+ *   - schemaVersion 缺失：视为旧板，补当前版本，migrated: true
+ *   - 当前版本：直通，migrated: false
+ *   - 版本比当前高：corrupt: true，reason 说明不兼容，不静默降级
+ *   - 版本号不是正整数：corrupt: true（不是合法版本）
+ * 以后加版本就在 switch 里逐级迁移；当前只有 v1，直通。
+ */
+export function migrateBoard(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { board: raw, migrated: false, corrupt: false, reason: '' }
+  }
+  const version = raw.schemaVersion
+  if (version === undefined) {
+    return {
+      board: { ...raw, schemaVersion: BOARD_SCHEMA_VERSION },
+      migrated: true,
+      corrupt: false,
+      reason: '',
+    }
+  }
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+    return {
+      board: raw,
+      migrated: false,
+      corrupt: true,
+      reason: 'schemaVersion 不合法（' + JSON.stringify(version) + '），只认正整数',
+    }
+  }
+  if (version > BOARD_SCHEMA_VERSION) {
+    return {
+      board: raw,
+      migrated: false,
+      corrupt: true,
+      reason: 'schemaVersion ' + version + ' 比支持的当前版本 ' + BOARD_SCHEMA_VERSION
+        + ' 高，版本不兼容（不降级、不丢字段）',
+    }
+  }
+  let board = raw
+  let migrated = false
+  switch (version) {
+    case 1:
+      // 当前版本：直通 + 归一（归一在 normalizeBoard 里做）。
+      break
+    default:
+      // 预留：将来新增更老版本时在这里逐级往上迁，再把 migrated 置 true。
+      break
+  }
+  return { board, migrated, corrupt: false, reason: '' }
 }
 
 // 卡片状态的合法全集。别拿 SETTLE_KIND_STATUS 的值域当状态表——那张表是
@@ -1609,7 +1668,7 @@ const CARD_STATUS_SET = new Set(CARD_STATUSES)
 export function normalizeBoard(raw) {
   const blank = (why) => {
     console.error('[butler] board.json ' + why + '，按空板继续（原文件没动，改坏了先修好它）')
-    return { board: blankBoard(), corrupt: true, reason: why }
+    return { board: blankBoard(), corrupt: true, reason: why, migrated: false }
   }
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     const actual = Array.isArray(raw) ? '数组' : raw === null ? 'null' : typeof raw
@@ -1619,8 +1678,10 @@ export function normalizeBoard(raw) {
     const actual = raw.cards === undefined ? '没有这个键' : typeof raw.cards
     return blank('cards 不是数组（' + actual + '）')
   }
+  const migration = migrateBoard(raw)
+  if (migration.corrupt) return blank(migration.reason)
   const cards = []
-  raw.cards.forEach((card, index) => {
+  migration.board.cards.forEach((card, index) => {
     const at = '第 ' + (index + 1) + ' 张卡'
     if (card === null || typeof card !== 'object' || Array.isArray(card)) {
       console.error('[butler] board.json ' + at + '不是一个对象，已跳过（其余卡照常读出）')
@@ -1636,7 +1697,12 @@ export function normalizeBoard(raw) {
     // 只有补/改过状态时才拷贝一张，绝不原地改调用方手里那份。
     cards.push(status === card.status ? card : { ...card, status })
   })
-  return { board: { ...raw, cards }, corrupt: false, reason: '' }
+  return {
+    board: { ...migration.board, cards },
+    corrupt: false,
+    reason: '',
+    migrated: migration.migrated,
+  }
 }
 
 /**
@@ -1785,9 +1851,9 @@ export async function readBoardOrBlank(boardPath) {
     }
     throw error
   }
-  const { board, corrupt, reason } = normalizeBoard(raw)
+  const { board, corrupt, reason, migrated } = normalizeBoard(raw)
   if (corrupt) console.error('[butler] ' + boardPath + ' 结构不对：' + reason)
-  return { board, missing: false, corrupt }
+  return { board, missing: false, corrupt, migrated: migrated === true }
 }
 
 /**

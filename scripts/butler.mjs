@@ -496,8 +496,26 @@ export async function syncTitles() {
 }
 
 export async function loadBoard(boardPath = BOARD_PATH) {
-  return JSON.parse(await readFile(boardPath, 'utf8'))
+  const board = JSON.parse(await readFile(boardPath, 'utf8'))
+  // 跟宿主 normalizeBoard 同一条规矩：旧板（没有 schemaVersion）读出来按当前版本补上，
+  // 下一次正常写板自然落盘；版本比当前高就拒绝，不静默降级丢字段。
+  // 这里只做版本这一层，结构容错（坏卡跳过等）仍归宿主。
+  if (board !== null && typeof board === 'object' && !Array.isArray(board)) {
+    const version = board.schemaVersion
+    if (version === undefined) {
+      board.schemaVersion = CLI_BOARD_SCHEMA_VERSION
+    } else if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+      throw new Error('board.json 的 schemaVersion 不合法（' + JSON.stringify(version) + '），只认正整数')
+    } else if (version > CLI_BOARD_SCHEMA_VERSION) {
+      throw new Error('board.json 的 schemaVersion ' + version + ' 比当前支持的版本 '
+        + CLI_BOARD_SCHEMA_VERSION + ' 高，版本不兼容')
+    }
+  }
+  return board
 }
+
+/** 当前 board.json schema 版本（跟 src/dsh-butler/index.js 的 BOARD_SCHEMA_VERSION 一致）。 */
+export const CLI_BOARD_SCHEMA_VERSION = 1
 
 /**
  * 存板。默认存脚本自己那个工作区，`--ws` 时存目标工作区。
@@ -567,6 +585,9 @@ async function renameWithRetry(from, to) {
 export async function saveBoard(board, boardPath = BOARD_PATH) {
   if (!boardPath) throw new Error('saveBoard 缺 boardPath')
   return withFileLock(boardPath, {}, async () => {
+    if (board !== null && typeof board === 'object' && board.schemaVersion === undefined) {
+      board.schemaVersion = CLI_BOARD_SCHEMA_VERSION
+    }
     board.updated = new Date().toISOString()
     const tmp = boardPath + '.tmp-' + process.pid
     await writeFile(tmp, JSON.stringify(board, null, 2) + '\n', 'utf8')
@@ -593,6 +614,9 @@ export async function mutateBoard(boardPath, fn, options = {}) {
     const box = outcome && typeof outcome === 'object' ? outcome : {}
     if (box.write === false) return box.result
     const next = box.board ?? board
+    if (next !== null && typeof next === 'object' && next.schemaVersion === undefined) {
+      next.schemaVersion = CLI_BOARD_SCHEMA_VERSION
+    }
     next.updated = new Date().toISOString()
     const tmp = boardPath + '.tmp-' + process.pid
     await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')

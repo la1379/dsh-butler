@@ -136,7 +136,7 @@ function startHost(sandbox, extraConfig = {}) {
     check('state 不是 500', r.status !== 500, 'status=' + r.status)
     check('state 返回 ok=true', r.data?.ok === true, JSON.stringify(r.data?.error ?? r.data?.ok))
     check('board 是空白结构', JSON.stringify(Object.keys(r.data?.board ?? {}).sort()) ===
-      JSON.stringify(['cards', 'mainline', 'project', 'proposals']),
+      JSON.stringify(['cards', 'mainline', 'project', 'proposals', 'schemaVersion']),
       JSON.stringify(Object.keys(r.data?.board ?? {})))
     check('cards 是空数组', Array.isArray(r.data?.board?.cards) && r.data.board.cards.length === 0,
       JSON.stringify(r.data?.board?.cards))
@@ -274,8 +274,9 @@ function startHost(sandbox, extraConfig = {}) {
 {
   const b = blankBoard()
   check('blankBoard 字段齐全',
-    JSON.stringify(Object.keys(b).sort()) === JSON.stringify(['cards', 'mainline', 'project', 'proposals']),
+    JSON.stringify(Object.keys(b).sort()) === JSON.stringify(['cards', 'mainline', 'project', 'proposals', 'schemaVersion']),
     JSON.stringify(Object.keys(b)))
+  check('blankBoard 带 schemaVersion=1', b.schemaVersion === 1, String(b.schemaVersion))
   check('blankBoard 两个数组都是空', b.cards.length === 0 && b.proposals.length === 0)
   check('blankBoard 每次都新对象', blankBoard() !== b)
 }

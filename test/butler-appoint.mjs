@@ -369,9 +369,9 @@ check('每次开张用一个新的 requestId（不跟 say 撞）',
 const openedBoard = readTmp()
 check('开张没碰卡（还是一张 c1）',
   openedBoard.cards.length === 1 && openedBoard.cards[0].id === 'c1', JSON.stringify(openedBoard.cards))
-check('开张没往板上加别的字段（只有 project/mainline/butler/cards/proposals/updated）',
+check('开张没往板上加别的字段（只有 schemaVersion/project/mainline/butler/cards/proposals/updated）',
   JSON.stringify(Object.keys(openedBoard).sort())
-    === JSON.stringify(['butler', 'cards', 'mainline', 'project', 'proposals', 'updated']),
+    === JSON.stringify(['butler', 'cards', 'mainline', 'project', 'proposals', 'schemaVersion', 'updated']),
   JSON.stringify(Object.keys(openedBoard)))
 check('开张一次请求只留一个时间戳（updated 就是 butler.claimedAt）',
   openedBoard.updated === openedBoard.butler?.claimedAt,

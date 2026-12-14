@@ -55,6 +55,7 @@ const statuses = (cards) => cards.map((card) => card.status)
 // —— 1. 合法板：原样读出，一张卡不少、字段不变 ——
 {
   const raw = {
+    schemaVersion: 1,
     project: '容错测试',
     mainline: '主线一句',
     butler: { sessionId: 'session-x', claimedAt: '2026-01-01T00:00:00.000Z' },
