@@ -24,6 +24,7 @@
   "license": "MIT",
   "files": [
     "index.js",
+    "butler-workflow.md",
     "client.js",
     "panel.html",
     "board-lock.js",

@@ -2255,6 +2255,65 @@ export function apply(ctx, rawConfig = {}) {
     }
   } catch { /* 老版本没有 ctx.inject 就一直是 null */ }
 
+  // 软注入的 skills 服务：把「聊天入口工作流」注册成插件自带的 skill（c137）。
+  //
+  // 为什么不写进 inject：inject 是强依赖，宿主没有 skills 服务（老宿主/测试假 ctx）
+  // 时整个插件都会起不来；而看板/派卡/改名一条都不需要它。拿不到只是少一个 skill，
+  // 插件照常起——跟 sessionController / agentPresets 一个取舍。
+  //
+  // 非作用域上下文注册落 global 层，任何工作区的 skill 目录都会合并 global（宿主
+  // SkillRegistry.collectFresh），所以装一次所有工作区都能用，不用在每个工区放副本。
+  const skillBodyUrl = new URL('./butler-workflow.md', import.meta.url)
+  const skillCandidate = {
+    name: 'butler-workflow',
+    description: '聊天入口工作流（项目管家）。用户不点【开张】直接说要求时：先提问确认需求和素材，判断复杂/简单，复述要求给出计划并等确认，再派卡或自己动手；派完用 schedule_create 定时盯卡与验收。触发词：你来当管家、派卡、盯卡、开张。',
+    invocation: { modelInvocable: true, userInvocable: true },
+    provider: 'dsh-butler',
+    source: 'plugin',
+    resourceBase: { kind: 'directory', path: HERE },
+    rank: 600,
+    locator: skillBodyUrl,
+  }
+  const skillProvider = {
+    name: 'dsh-butler',
+    list: () => Promise.resolve([skillCandidate]),
+    async get(_candidate) {
+      return {
+        name: skillCandidate.name,
+        description: skillCandidate.description,
+        invocation: skillCandidate.invocation,
+        provider: skillCandidate.provider,
+        source: skillCandidate.source,
+        resourceBase: skillCandidate.resourceBase,
+        content: await readFile(skillBodyUrl, 'utf8'),
+      }
+    },
+  }
+  let skillsDispose = null
+  const registerButlerSkill = (skills) => {
+    if (!skills || typeof skills.registerProvider !== 'function') return
+    if (skillsDispose) return
+    try {
+      const dispose = skills.registerProvider(() => skillProvider)
+      skillsDispose = typeof dispose === 'function' ? dispose : null
+    } catch { /* 重复注册/宿主拒绝：不影响插件本体 */ }
+  }
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['skills'], (c) => {
+        try { registerButlerSkill(c.skills) } catch { /* 服务未就绪时 c.skills 可能抛，忽略 */ }
+        return () => {
+          try { skillsDispose?.() } catch { /* 卸载失败不拦插件退出 */ }
+          skillsDispose = null
+        }
+      })
+    }
+  } catch { /* 老版本没有 ctx.inject 就退化成下面按需 ctx.skills */ }
+  // 宿主有 skills 但没 ctx.inject（测试假 ctx 等）：直接试一次；已有或拿不到就跳过。
+  try {
+    if (!skillsDispose) registerButlerSkill(ctx.skills)
+  } catch { /* ctx.skills 在服务未就绪时会抛，不能让插件起不来 */ }
+
   /**
    * 取 agentPresets 服务。三条路依次试，全部包 try/catch——
    * ctx.agentPresets 在服务未就绪时会直接抛，不能让路由 500。
