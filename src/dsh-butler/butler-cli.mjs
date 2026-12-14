@@ -1645,6 +1645,610 @@ const USAGE = [
   'status: todo | doing | review | done | blocked',
 ].join('\n').replaceAll('{{CLI}}', CLI_PATH)
 
+// 一命令一 handler：main() 只做参数解析 + 查表派发。
+// ctx 里是 main 头部算出来的那些局部量，handler 只解构自己用到的那几个；
+// 每个 handler 的函数体就是原来 switch 里那段 case 体，一字未改（只去了一层缩进）。
+async function cmdSyncTitles() {
+  const { count, dir, error } = await syncTitles()
+  console.log(error ? error : '标题已写 titles.json：' + count + ' 个会话（' + dir + '）')
+  return
+}
+
+async function cmdBoard({ flags, board }) {
+  // 归档卡默认不列（跟面板一致），--archived 只看归档，--all 一起看。
+  // 两个都传时 --all 赢：那是最宽的视角，不该被更窄的盖住。
+  const mode = flags.all ? 'all' : flags.archived ? 'only' : 'hide'
+  console.log(boardSummary(board, { archived: mode }))
+  return
+}
+
+async function cmdArchive({ rest, command, boardPath }) {
+  // 直接改 board.json，不走 HTTP：面板那条 POST /butler/api/archive 是给浏览器用的（有 fence），
+  // 归档只是改一个字段，CLI 自己读写文件更简单，也跟 add/move 一个风格。
+  // 校验口径跟面板完全一致（见 setCardArchived）。
+  // t-lock：走 mutateBoard，读板在锁内——锁外读的那份拿回来写，等于把期间别人改的卡冲掉。
+  const [id] = rest
+  if (!id) throw new Error('用法：' + command + ' <卡id>')
+  const archived = command === 'archive'
+  const { card, already } = await mutateBoard(boardPath, (fresh) => {
+    const { card: got, already: dup } = setCardArchived(fresh, id, archived)
+    // 幂等分支：一个字都不写盘（重写会刷新 archivedAt，把当初归档的时间点弄丢）。
+    return { result: { card: got, already: dup }, write: !dup }
+  })
+  if (already) {
+    console.log(archived
+      ? card.id + ' 早就归档了（' + String(card.archivedAt).slice(0, 10) + '），没动它'
+      : card.id + ' 本来就在板上，不用恢复')
+    return
+  }
+  console.log(archived
+    ? card.id + ' 已归档（' + String(card.archivedAt).slice(0, 10) + '，卡还在 board.json 里，随时能 unarchive）'
+    : card.id + ' 已恢复，回到板上')
+  return
+}
+
+async function cmdMainline({ rest, boardPath }) {
+  // t-lock：改板一律走 mutateBoard（锁内读），下同。
+  const next = await mutateBoard(boardPath, (fresh) => {
+    fresh.mainline = rest.join(' ')
+    return { result: fresh.mainline }
+  })
+  console.log('主线 → ' + next)
+  return
+}
+
+async function cmdButler({ rest, flags, board, boardPath }) {
+  // node {{CLI}} butler <会话id> --caller root  → 认领/更换管家
+  // node {{CLI}} butler                        → 打印当前管家
+  if (!rest[0]) {
+    const current = boardButler(board)
+    console.log(current.sessionId
+      ? '管家会话 → ' + shortSessionId(current.sessionId) + '（认领于 ' + current.claimedAt + '）'
+      : '还没指定管家')
+    return
+  }
+  // 认领闸：只有人能认领，照 handoff 的 --caller root 套路。
+  // 起因 2026-11-10：本工区一个工人会话（session-74a30dcc，只活 10 分钟）把 board.butler
+  // 无条件盖成了自己，之后所有 requireButler 校验全落到它头上，真管家反而「非管家会话」。
+  // 闸只拦写入；「打印当前管家」那条只读不写，谁都能看，所以放在闸前面。
+  if (flags.caller !== 'root') {
+    await appendAudit({
+      event: 'butler_claim_gate_block',
+      relayId: null,
+      mainline: normalizeMainline(board.mainline ?? '') || null,
+      sourceSession: boardSourceSession(board),
+      ok: false,
+      reason: 'caller_not_root',
+    })
+    console.log('管家认领只能由人发起：请带 --caller root')
+    process.exitCode = 1
+    return
+  }
+  await mutateBoard(boardPath, (fresh) => {
+    fresh.butler = { sessionId: rest[0], claimedAt: new Date().toISOString() }
+    // 新会话启动认领管家：若 board 上还挂着本次交班的 relayPending（源会话已记），
+    // 就把自己记为接手会话，让宿主自动补标【续】；没挂 pend事就不写，符合「人开新会话认领」流程。
+    if (fresh.relayPending && typeof fresh.relayPending === 'object' && fresh.relayPending.sourceSession) {
+      fresh.relayPending.nextSession = rest[0]
+    }
+    return {}
+  })
+  console.log('管家会话 → ' + shortSessionId(rest[0]))
+  return
+}
+
+async function cmdAdd({ flags, rest, boardPath }) {
+  // --preset 只做「有没有给值」的检查，不查合法清单：清单在宿主那边，
+  // 由派卡时那一步核。这里核不了反而会把一个合法预设拦在门外。
+  const addPreset = flags.preset === undefined
+    ? ''
+    : (typeof flags.preset === 'string' ? flags.preset.trim() : '')
+  if (flags.preset !== undefined && !addPreset) {
+    console.error('--preset 要给值（某个预设 id，比如 standard / ptc / minimal）')
+    process.exitCode = 1
+    return
+  }
+  const card = await mutateBoard(boardPath, (fresh) => ({
+    result: addCard(fresh, {
+      title: rest.join(' '),
+      prompt: flags.prompt ?? '',
+      note: flags.note ?? '',
+      status: flags.status ?? 'todo',
+      agentPreset: addPreset,
+      readScope: readScopeFromFlags(flags['read-scope']),
+      skills: skillsFromFlags(flags.skill),
+    }),
+  }))
+  console.log('加了 ' + card.id + '：' + card.title)
+  return
+}
+
+async function cmdMove({ rest, boardPath }) {
+  const [id, status] = rest
+  const card = await mutateBoard(boardPath, (fresh) => ({ result: setCardStatus(fresh, id, status) }))
+  console.log(card.id + ' → ' + status)
+  // 归档卡也能改状态（archivedAt 跟 status 是两根轴，面板同样允许）。
+  // 但改完它照样是归档的、照样不在 board 默认输出里——不提醒的话很容易
+  // 以为「改个状态就回到板上了」，然后对着看板找不着这张卡。
+  if (isCardArchived(card)) {
+    console.log('（这张卡还归档着，不在默认看板上；要摆回板面跑 unarchive ' + card.id + '）')
+  }
+  return
+}
+
+async function cmdReview({ rest, flags }) {
+  // 验收一张待验收的卡（c90）：approve → done，reject → 退回 todo + 记打回原因。
+  // 走 /butler/local/review，不是 /butler/api/review——后者有 connection fence，
+  // CLI 手里没有浏览器登录态，裸打只会 403（跟 dispatch/say/abort 同一个理由）。
+  //
+  // 校验放在发请求之前：verdict 写错了直接退 1，别让宿主原话替我们做输入校验。
+  // 原因字段名是 reason（reviewCard 读的就是它），不是 note——写 note 会被静默忽略，
+  // 打回变成「原因空的打回」，卡退回去了却没有理由。
+  const id = rest[0] ?? ''
+  const verdict = rest[1] ?? ''
+  if (!id || !verdict) {
+    console.error('用法: butler-cli.mjs review <卡id> approve|reject [原因] [--note X] [--file <文件>]')
+    console.error('  approve：卡落「已收」；reject：卡退回「未开」+ 原因写进备注（必填）')
+    process.exitCode = 2
+    return
+  }
+  if (verdict !== 'approve' && verdict !== 'reject') {
+    console.error('verdict 只能是 approve 或 reject，收到：' + verdict)
+    process.exitCode = 1
+    return
+  }
+  // 原因来源：--note 优先，其次位置参数（rest[2..]），--file 走文件（长中文别内联）。
+  const noteFlag = flags.note && flags.note !== true ? String(flags.note).trim() : ''
+  const picked = noteFlag ? { ok: true, text: noteFlag } : resolveSayText(rest.slice(2), flags)
+  if (!picked.ok) {
+    console.error(picked.error)
+    process.exitCode = 2
+    return
+  }
+  const reason = String(picked.text ?? '').trim()
+  if (verdict === 'reject' && !reason) {
+    // 宿主也会拒（「打回要写一句原因」），但提前拦一句能省一次往返，也说清怎么给。
+    console.error('打回要写一句原因：review ' + id + ' reject <原因>（或用 --note / --file）')
+    process.exitCode = 2
+    return
+  }
+  const body = { cardId: id, verdict }
+  if (reason) body.reason = reason
+  const r = await postLocal('review', body, flags)
+  if (r.ok) {
+    console.log(verdict === 'approve' ? `${id} → done` : `${id} → 打回：${reason}`)
+  } else {
+    console.error('验收失败：' + (r.error || r.data?.error || r.status))
+    process.exitCode = 1
+  }
+  return
+}
+
+async function cmdClaim({ rest, boardPath }) {
+  const [id, sessionId] = rest
+  const card = await mutateBoard(boardPath, (fresh) => {
+    const got = (fresh.cards ?? []).find((item) => item.id === id)
+    if (!got) throw new Error('没有这张卡：' + id)
+    if (!sessionId) throw new Error('还要给会话 id：claim <卡id> <会话id>')
+    got.sessionId = sessionId
+    got.status = 'doing'
+    got.claimedAt = new Date().toISOString()
+    return { result: got }
+  })
+  console.log(card.id + ' ← 会话 ' + shortSessionId(sessionId))
+  return
+}
+
+async function cmdUnclaim({ rest, boardPath }) {
+  const card = await mutateBoard(boardPath, (fresh) => {
+    const got = (fresh.cards ?? []).find((item) => item.id === rest[0])
+    if (!got) throw new Error('没有这张卡：' + rest[0])
+    delete got.sessionId
+    return { result: got }
+  })
+  console.log(card.id + ' 已解绑会话')
+  return
+}
+
+async function cmdNote({ rest, flags, boardPath, wsRoot }) {
+  const [id, ...text] = rest
+  // --file：长中文塞不进命令行（GBK 会掐断），所以允许写文件再指过去。
+  // 复用 resolveSayText——它已经把「读不到文件就明确报错」这件事处理对了。
+  //
+  // 2026-11-10 修：以前这里只有 text.join(' ')，**完全不看 flags.file**。
+  // 于是 `note c56 --file x.txt` 会把备注写成空串，命令还报「备注已替换」——
+  // 静默把原有备注清掉。文件读不到时更糟：一样写空，看不出是失败。
+  const resolved = resolveSayText(text, flags)
+  if (!resolved.ok) {
+    console.error(resolved.error)
+    process.exitCode = 1
+    return
+  }
+  const card = await mutateBoard(boardPath, async (fresh) => {
+    // 先认卡，再判身份：卡主是靠 card.sessionId 认的，没卡就无从谈起。
+    const got = (fresh.cards ?? []).find((item) => item.id === id)
+    if (!got) throw new Error('没有这张卡：' + id)
+    const access = await requireNoteAccess(fresh, flags, got, wsRoot)
+    if (!access.ok) return { result: null, write: false }
+    const line = resolved.text
+    // 默认**整段替换**（源仓库口径：人工编辑 description 就是 update，传什么是什么）。
+    // 追加要用 --append，而且带时间戳和标记——因为「追加」的语义是留痕：
+    // 打回原因、验收记录这类东西不能被后续编辑悄悄冲掉。
+    //
+    // 2026-11-08 我一度把默认改成追加，理由是「覆盖会丢东西」。查了源仓库
+    // （host-ledger.ts:509-552）才看清：它把两种场景分开了——
+    //   人工写备注 = 整段替换（人想重写就重写）
+    //   系统打回   = 追加 `${旧}\n\n[打回 ${时间}] ${原因}`（留痕，冲不掉）
+    // 一刀切追加是错的：人改三次备注就会堆出三份互相矛盾的说明。
+    const old = String(got.note ?? '').trim()
+    if (flags.append === true) {
+      const stamp = new Date().toLocaleString('zh-CN')
+      got.note = old ? old + '\n\n[' + stamp + '] ' + line : line
+    } else {
+      got.note = line
+    }
+    return { result: got, replaced: old }
+  })
+  if (!card) {
+    // 被闸挡住：不落盘，但调用方要拿到信号（以前这里静默 exit 0，拒了也报成功）。
+    process.exitCode = 1
+    return
+  }
+  console.log(card.id + ' 备注已' + (flags.append === true ? '追加' : '替换'))
+  // 替换时把旧内容打出来：万一丢了什么，用户当场看得见。
+  if (flags.append !== true && card.replaced) {
+    const oldText = String(card.replaced).replace(/\s+/g, ' ')
+    console.log('（原来的备注已被替换，旧内容：' + (oldText.length > 120 ? oldText.slice(0, 120) + '…' : oldText) + '）')
+  }
+  return
+}
+
+async function cmdPropose({ rest, flags, boardPath }) {
+  const proposal = await mutateBoard(boardPath, async (fresh) => {
+    if (!(await requireButler(fresh, flags))) return { result: null, write: false }
+    return { result: addProposal(fresh, { title: rest.join(' '), why: flags.why ?? '' }) }
+  })
+  if (!proposal) return
+  console.log('提议 ' + proposal.id + '：' + proposal.title)
+  return
+}
+
+async function cmdAccept({ rest, flags, boardPath }) {
+  const got = await mutateBoard(boardPath, async (fresh) => {
+    if (!(await requireButler(fresh, flags))) return { result: null, write: false }
+    return { result: acceptProposal(fresh, rest[0]) }
+  })
+  if (!got) return
+  console.log('提议 ' + got.proposal.id + ' → 卡 ' + got.card.id)
+  return
+}
+
+async function cmdDrop({ rest, flags, boardPath }) {
+  const proposal = await mutateBoard(boardPath, async (fresh) => {
+    if (!(await requireButler(fresh, flags))) return { result: null, write: false }
+    return { result: dropProposal(fresh, rest[0]) }
+  })
+  if (!proposal) return
+  console.log('提议 ' + proposal.id + ' 划掉')
+  return
+}
+
+async function cmdHandoff({ flags, board, boardPath, wsRoot }) {
+  // §6.3 子代理禁发起：默认拒绝，只有显式 --caller root 才放行。
+  // 专职管家：还得多一层 --as 校验——必须是当前管家会话亲自发起（handoff 归入统筹动作）。
+  // 三条拒绝路径都要给非 0 退出码：c31 只修了最后那条（!result.ok），
+  // 前面两条提前 return 的还在把「拒绝」报成成功，调用方/子代理拿不到信号。
+  // 统一用 process.exitCode，不用 process.exit：Windows 上 exit 撞 libuv 会崩。
+  if (flags.caller !== 'root') {
+    const mainline = normalizeMainline(board.mainline ?? '')
+    await appendAudit({ event: 'handoff_gate_block', relayId: null, mainline: mainline || null, sourceSession: boardSourceSession(board), ok: false, reason: 'caller_not_root' })
+    console.log('子代理/非主会话禁止发起交接')
+    process.exitCode = 1
+    return
+  }
+  if (!(await requireButler(board, flags))) {
+    // requireButler 已经打了「非管家会话，禁止统筹」并记了审计，这里只补退出码。
+    process.exitCode = 1
+    return
+  }
+  const result = await writeHandoff(board, { title: flags.title ?? '', note: flags.note ?? '', relayId: flags.relay, root: wsRoot })
+  // 交接档已生成才记 relayPending：把「本次源会话」落到 board 顶层，供宿主自动打标读。
+  // t-lock：走 mutateBoard，锁内重读——交接档生成期间面板可能刚改过板。
+  if (result.path && flags.as) {
+    await mutateBoard(boardPath, (fresh) => {
+      fresh.relayPending = { seenAt: new Date().toISOString(), sourceSession: flags.as }
+      return {}
+    })
+  }
+  if (!result.ok && result.path) {
+    const [m, r] = [result.reason, result.relayId]
+    console.log('交接档 → ' + result.path + '（已写档，但缺下一步，未触发开新会话；relay ' + r + '；reason ' + m + '）')
+  } else if (result.ok && result.path) {
+    console.log('交接档 → ' + result.path + '（relay ' + result.relayId + '）')
+  } else {
+    console.log('交接被拒：' + result.reason)
+  }
+  // 被拒就得让调用方拿到非 0 退出码，别把失败报成成功。
+  // 用 process.exitCode 而不是 process.exit：Windows 上 exit 撞 libuv 会崩（同 dispatch 那段）。
+  if (!result.ok) process.exitCode = 1
+  return
+}
+
+async function cmdLog({ rest, projectPath }) {
+  console.log(await appendLog(rest.join(' '), projectPath))
+  return
+}
+
+async function cmdToken({ wsRoot }) {
+  // 生成本地 dispatch 用的 token（没有就生成，有就只打印）。
+  // 服务端 /butler/local/dispatch 拿它当唯一凭据，别提交进 git。
+  // token 按目标工作区存：--ws 时写到那个工区，否则写本工区。
+  const tokenFile = tokenPathIn(wsRoot)
+  let token = readToken(wsRoot)
+  if (!token) {
+    token = randomBytes(24).toString('hex')
+    writeFileSync(tokenFile, token, { mode: 0o600 })
+    console.log('已生成 token 并写入 ' + tokenFile)
+  } else {
+    console.log('token 已存在：' + tokenFile)
+  }
+  console.log(token)
+  return
+}
+
+async function cmdDispatch({ rest, flags, wsRoot }) {
+  // 派卡：让宿主建一个真实会话并把这卡的任务发过去（不是子代理）。
+  // 走 /butler/local/dispatch，不是 /butler/api/dispatch——后者有 fence，CLI 过不去。
+  const cardId = rest[0]
+  if (!cardId) {
+    console.error('用法: butler-cli.mjs dispatch <cardId> [--port <端口>] [--ws <工作区路径>] [--permission <权限档>] [--preset <预设id>] [--model <provider/model>]')
+    // 只设 exitCode 不调 process.exit：Windows 上 exit 撞 libuv 会崩（-1073740791）。
+    process.exitCode = 2
+    return
+  }
+  // 临时的权限档（这张卡派这一次用，不写回 board.json）。
+  // 校验在发请求之前：非法值直接退 1 并点名三个合法值——静默发出去等于
+  // 让人以为权限设上了，实际走的是宿主默认档。不给 --permission 就一个字段都不带，
+  // 行为跟以前完全一样（宿主退回卡上的 permission 或默认档）。
+  const body = { cardId }
+  if (flags.permission !== undefined) {
+    const raw = typeof flags.permission === 'string' ? flags.permission.trim() : ''
+    if (!raw) {
+      console.error('--permission 要给值。合法值只有三个：' + PERMISSION_PRESETS.join(' / '))
+      process.exitCode = 1
+      return
+    }
+    if (!PERMISSION_PRESETS.includes(raw)) {
+      console.error('--permission 的值不合法：' + raw + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / '))
+      process.exitCode = 1
+      return
+    }
+    body.permission = raw
+  }
+  // 临时的 agent 预设（CLI --preset）：跟 --permission 一个规矩，优先于卡上的、
+  // 不写回卡。合法清单在宿主手里，这里**只查有没有给值**——把清单一字不差抄进
+  // CLI 就等于「宿主加了预设，CLI 得跟着改一版」，而 CLI 那份还是逐字同步的副本。
+  // 值写错了由宿主在建会话之前拦下，报错里带可用清单。
+  if (flags.preset !== undefined) {
+    const rawPreset = typeof flags.preset === 'string' ? flags.preset.trim() : ''
+    if (!rawPreset) {
+      console.error('--preset 要给值（某个预设 id，比如 standard / ptc / minimal）')
+      process.exitCode = 1
+      return
+    }
+    body.agentPreset = rawPreset
+  }
+  // 临时的模型（CLI --model provider/model）：只对这一次派卡生效，**不写回卡**。
+  //
+  // 为什么只查「有个斜杠、两头都不空」而**不查清单**：可用模型清单在宿主手里
+  // （ctx.llm.listProviders / listModels），把清单一字不差抄进 CLI 就等于
+  // 「宿主装个 provider，CLI 得跟着改一版」，而 CLI 那份还是逐字同步的副本。
+  // 真正在不在清单里由插件在**建会话之前**拦（那边拿得到清单），报错里带可用清单。
+  // 这里只挡明显写错的形状，省一趟网络请求。
+  if (flags.model !== undefined) {
+    const rawModel = typeof flags.model === 'string' ? flags.model.trim() : ''
+    if (!rawModel) {
+      console.error('--model 要给值，写法是 provider/model，例如 buddy/glm-5.4')
+      process.exitCode = 1
+      return
+    }
+    const cut = rawModel.indexOf('/')
+    if (cut <= 0 || cut === rawModel.length - 1) {
+      console.error('--model 的写法不对：' + rawModel + '。应该是 provider/model，例如 buddy/glm-5.4')
+      process.exitCode = 1
+      return
+    }
+    body.model = rawModel
+  }
+  const r = await postLocal('dispatch', body, flags)
+  if (r.ok) {
+    // 把目标工作区一起打出来（2026-11 加）。理由：这张卡派到哪个工作区去干活，
+    // 决定它拿到的是哪块板、哪份代码——用 --ws 时读者很容易以为还是本工区。
+    // 优先用宿主写进卡上的 card.workspaceCwd（那是真正建会话用的 cwd），
+    // 拿不到就退回 CLI 自己算出来的目标工作区——两者本来就该是同一个值。
+    const target = r.data?.workspaceCwd || wsRoot
+    console.log(`已派卡 ${cardId} → 会话 ${r.data.sessionId}`)
+    console.log(`  工作区：${target}`)
+    // 预设回执：这次真用了哪个预设（空 = 没指定，宿主用它配置的默认预设）。
+    // 打出来是为了「派完当场能核对」——不显示的话，预设没生效只能靠翻会话才知道。
+    const presetBack = r.data?.agentPreset
+    if (presetBack) console.log(`  预设：${presetBack}`)
+    // 宿主没有 agentPresets 服务时插件不拦派卡，但要说一句，免得以为预设生效了。
+    if (r.data?.agentPresetNote) console.log(`  预设没生效：${r.data.agentPresetNote}`)
+    // 模型回执：这次真换成了哪个模型（空 = 没指定，工人跑的是宿主默认模型）。
+    // 跟预设回执一个道理——不显示的话，「--model 生没生效」只能靠翻会话才知道。
+    const modelBack = r.data?.model
+    if (modelBack) console.log(`  模型：${modelBack}（派完已把全局默认模型还原）`)
+    if (r.data?.modelNote) console.log(`  模型没指定上：${r.data.modelNote}`)
+  } else {
+    console.error('派卡失败：' + (r.error || r.data?.error || r.status))
+    process.exitCode = 1
+  }
+  return
+}
+
+async function cmdSay({ rest, flags }) {
+  // 给已经派出去的会话补一句话（t42）。派出去的是**真实会话**，不是子代理——
+  // send_message 到不了它；改卡的 note 又要等它下次读卡。这条命令直接把话递进去。
+  //
+  // 用法一：say <卡id> <文本>        → 通过卡反查 sessionId
+  // 用法二：say --session <会话id> <文本> → 直接指定会话（卡可能已经不在了）
+  // 用法三：say <卡id> --file 路径     → 文本从文件读（长中文别走命令行，会 GBK 炸）
+  //
+  // 默认 mode=steer（插到下一步边界，当前这一步跑完就带上），要排队加 --queue。
+  const sessionFlag = flags.session && flags.session !== true ? String(flags.session) : ''
+  const target = rest[0] ?? ''
+  const cardId = sessionFlag ? '' : target
+  if (!sessionFlag && !cardId) {
+    console.error('用法: butler-cli.mjs say <卡id> <文本> [--queue] [--port N] [--ws 路径]')
+    console.error('  或: butler-cli.mjs say --session <会话id> <文本>')
+    console.error('  长文本用 --file <文件路径>（Windows 命令行长中文会 GBK 炸）')
+    process.exitCode = 2
+    return
+  }
+  const textRest = sessionFlag ? rest : rest.slice(1)
+  const picked = resolveSayText(textRest, flags)
+  if (!picked.ok) {
+    console.error(picked.error)
+    process.exitCode = 2
+    return
+  }
+  if (!picked.text) {
+    console.error('文本不能空：说清楚要它干什么')
+    process.exitCode = 2
+    return
+  }
+  const body = { text: picked.text }
+  if (sessionFlag) body.sessionId = sessionFlag
+  else body.cardId = cardId
+  if (flags.queue) body.mode = 'queue'
+  const r = await postLocal('say', body, flags)
+  if (r.ok) {
+    const to = sessionFlag ? shortSessionId(sessionFlag) : cardId
+    console.log(`已发给会话 ${to}（${r.data.mode === 'queue' ? '排队，这轮跑完才看' : '插话，下一步就看'}）`)
+  } else {
+    console.error('发消息失败：' + (r.error || r.data?.error || r.status))
+    process.exitCode = 1
+  }
+  return
+}
+
+async function cmdReminder({ rest, flags }) {
+  // 管家会话名下的提醒（c104）：list / set / rm。
+  //
+  // 为什么 CLI 也得有：提醒是结算轮自动建的，出事时（间隔太密、想临时关掉）
+  // 只让人开浏览器点面板，等于「这条功能只对开着页面的人可用」。
+  //
+  // 走 /butler/local/reminders（localGate），不是 /butler/api/reminders——
+  // 后者过 connection fence，CLI 手里没有浏览器登录态，裸打只会 403。
+  // 服务端把 list 也做成 POST + { action:'list' }，这里就统一一个 postLocal。
+  const sub = String(rest[0] ?? '').trim()
+  if (!sub || sub === 'list') {
+    const r = await postLocal('reminders', { action: 'list' }, flags)
+    if (!r.ok) {
+      console.error('列提醒失败：' + (r.error || r.data?.error || r.status))
+      process.exitCode = 1
+      return
+    }
+    if (r.data?.available === false) {
+      console.log('这台宿主没有提醒服务，所以没有提醒可列（插件照常能用）。')
+      return
+    }
+    const list = Array.isArray(r.data?.reminders) ? r.data.reminders : []
+    if (r.data?.why) console.log(r.data.why)
+    if (!list.length) {
+      console.log('管家会话名下没有提醒。（有卡在做时，结算轮会自己建一条巡卡提醒）')
+      return
+    }
+    console.log('管家会话名下的提醒（' + list.length + ' 条）：')
+    for (const item of list) {
+      const every = item.everySeconds ? formatEvery(item.everySeconds) : '一次性'
+      const next = item.nextAt ? String(item.nextAt).replace('T', ' ').slice(0, 16) : '未定'
+      const owner = item.cardId
+        ? ' → ' + item.cardId + (item.cardTitle ? ' ' + item.cardTitle : '')
+        : item.patrol ? '（巡卡，但认不出是哪张卡）' : ''
+      console.log('  ' + item.id + '  ' + item.title + owner)
+      console.log('    间隔 ' + every + '，下次 ' + next)
+    }
+    console.log('')
+    console.log('改间隔：node ' + CLI_PATH + ' reminder set <提醒id> <间隔，如 30m / 900s>')
+    console.log('删掉：  node ' + CLI_PATH + ' reminder rm <提醒id>')
+    return
+  }
+  if (sub === 'set' || sub === 'update') {
+    const id = String(rest[1] ?? '').trim()
+    const raw = String(rest[2] ?? '').trim()
+    if (!id || !raw) {
+      console.error('用法: butler-cli.mjs reminder set <提醒id> <间隔，如 30m / 900s>')
+      process.exitCode = 2
+      return
+    }
+    const seconds = parseEvery(raw)
+    if (!seconds) {
+      console.error('间隔看不懂：' + raw + '。给整数秒（900s）或分钟/小时（30m / 2h），下限 60 秒。')
+      process.exitCode = 1
+      return
+    }
+    // 宿主 every 的下限是 60 秒，服务端也会拦一道。这里先说清楚，
+    // 省得发一趟请求拿一句机器码回来。
+    if (seconds < 60) {
+      console.error('间隔不能小于 60 秒（宿主的 every 下限，再短会被拒）。')
+      process.exitCode = 1
+      return
+    }
+    const r = await postLocal('reminders', { action: 'update', id, everySeconds: seconds }, flags)
+    if (r.ok) {
+      const back = r.data?.reminder
+      console.log(id + ' 间隔已改成 ' + formatEvery(seconds) + (back?.title ? '（' + back.title + '）' : ''))
+    } else {
+      console.error('改提醒失败：' + (r.error || r.data?.error || r.status))
+      process.exitCode = 1
+    }
+    return
+  }
+  if (sub === 'rm' || sub === 'delete' || sub === 'del') {
+    const id = String(rest[1] ?? '').trim()
+    if (!id) {
+      console.error('用法: butler-cli.mjs reminder rm <提醒id>')
+      process.exitCode = 2
+      return
+    }
+    const r = await postLocal('reminders', { action: 'delete', id }, flags)
+    if (r.ok) {
+      console.log(id + ' 已删掉。（有卡还在做的话，下一轮结算会再建一条）')
+    } else {
+      console.error('删提醒失败：' + (r.error || r.data?.error || r.status))
+      process.exitCode = 1
+    }
+    return
+  }
+  console.error('不认识的动作：' + sub + '。只有 list / set / rm。')
+  process.exitCode = 2
+  return
+}
+
+async function cmdAbort({ rest, flags }) {
+  // 叫停一张卡认领的会话（t42）。走 sessionController.cancel，不是 abort。
+  // 叫停后会话会写 turn/end（reason.kind=aborted），下一轮结算把卡退回「未开」。
+  const sessionFlag = flags.session && flags.session !== true ? String(flags.session) : ''
+  const cardId = sessionFlag ? '' : (rest[0] ?? '')
+  if (!sessionFlag && !cardId) {
+    console.error('用法: butler-cli.mjs abort <卡id> [--port N] [--ws 路径]')
+    console.error('  或: butler-cli.mjs abort --session <会话id>')
+    process.exitCode = 2
+    return
+  }
+  const body = sessionFlag ? { sessionId: sessionFlag } : { cardId }
+  const r = await postLocal('abort', body, flags)
+  if (r.ok) {
+    console.log(`已叫停会话 ${shortSessionId(r.data.sessionId ?? sessionFlag)}（卡的状态等下一轮结算退回「未开」）`)
+  } else {
+    console.error('叫停失败：' + (r.error || r.data?.error || r.status))
+    process.exitCode = 1
+  }
+  return
+}
+
 async function main() {
   const { positional, flags } = parseArgs(process.argv.slice(2))
   const [command, ...rest] = positional
@@ -1672,587 +2276,70 @@ async function main() {
   const board = await loadBoard(boardPath)
 
   switch (command) {
-    case 'sync-titles': {
-      const { count, dir, error } = await syncTitles()
-      console.log(error ? error : '标题已写 titles.json：' + count + ' 个会话（' + dir + '）')
+    case 'sync-titles':
+      await cmdSyncTitles({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'board': {
-      // 归档卡默认不列（跟面板一致），--archived 只看归档，--all 一起看。
-      // 两个都传时 --all 赢：那是最宽的视角，不该被更窄的盖住。
-      const mode = flags.all ? 'all' : flags.archived ? 'only' : 'hide'
-      console.log(boardSummary(board, { archived: mode }))
+    case 'board':
+      await cmdBoard({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
     case 'archive':
-    case 'unarchive': {
-      // 直接改 board.json，不走 HTTP：面板那条 POST /butler/api/archive 是给浏览器用的（有 fence），
-      // 归档只是改一个字段，CLI 自己读写文件更简单，也跟 add/move 一个风格。
-      // 校验口径跟面板完全一致（见 setCardArchived）。
-      // t-lock：走 mutateBoard，读板在锁内——锁外读的那份拿回来写，等于把期间别人改的卡冲掉。
-      const [id] = rest
-      if (!id) throw new Error('用法：' + command + ' <卡id>')
-      const archived = command === 'archive'
-      const { card, already } = await mutateBoard(boardPath, (fresh) => {
-        const { card: got, already: dup } = setCardArchived(fresh, id, archived)
-        // 幂等分支：一个字都不写盘（重写会刷新 archivedAt，把当初归档的时间点弄丢）。
-        return { result: { card: got, already: dup }, write: !dup }
-      })
-      if (already) {
-        console.log(archived
-          ? card.id + ' 早就归档了（' + String(card.archivedAt).slice(0, 10) + '），没动它'
-          : card.id + ' 本来就在板上，不用恢复')
-        return
-      }
-      console.log(archived
-        ? card.id + ' 已归档（' + String(card.archivedAt).slice(0, 10) + '，卡还在 board.json 里，随时能 unarchive）'
-        : card.id + ' 已恢复，回到板上')
+    case 'unarchive':
+      await cmdArchive({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'mainline': {
-      // t-lock：改板一律走 mutateBoard（锁内读），下同。
-      const next = await mutateBoard(boardPath, (fresh) => {
-        fresh.mainline = rest.join(' ')
-        return { result: fresh.mainline }
-      })
-      console.log('主线 → ' + next)
+    case 'mainline':
+      await cmdMainline({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'butler': {
-      // node {{CLI}} butler <会话id> --caller root  → 认领/更换管家
-      // node {{CLI}} butler                        → 打印当前管家
-      if (!rest[0]) {
-        const current = boardButler(board)
-        console.log(current.sessionId
-          ? '管家会话 → ' + shortSessionId(current.sessionId) + '（认领于 ' + current.claimedAt + '）'
-          : '还没指定管家')
-        return
-      }
-      // 认领闸：只有人能认领，照 handoff 的 --caller root 套路。
-      // 起因 2026-11-10：本工区一个工人会话（session-74a30dcc，只活 10 分钟）把 board.butler
-      // 无条件盖成了自己，之后所有 requireButler 校验全落到它头上，真管家反而「非管家会话」。
-      // 闸只拦写入；「打印当前管家」那条只读不写，谁都能看，所以放在闸前面。
-      if (flags.caller !== 'root') {
-        await appendAudit({
-          event: 'butler_claim_gate_block',
-          relayId: null,
-          mainline: normalizeMainline(board.mainline ?? '') || null,
-          sourceSession: boardSourceSession(board),
-          ok: false,
-          reason: 'caller_not_root',
-        })
-        console.log('管家认领只能由人发起：请带 --caller root')
-        process.exitCode = 1
-        return
-      }
-      await mutateBoard(boardPath, (fresh) => {
-        fresh.butler = { sessionId: rest[0], claimedAt: new Date().toISOString() }
-        // 新会话启动认领管家：若 board 上还挂着本次交班的 relayPending（源会话已记），
-        // 就把自己记为接手会话，让宿主自动补标【续】；没挂 pend事就不写，符合「人开新会话认领」流程。
-        if (fresh.relayPending && typeof fresh.relayPending === 'object' && fresh.relayPending.sourceSession) {
-          fresh.relayPending.nextSession = rest[0]
-        }
-        return {}
-      })
-      console.log('管家会话 → ' + shortSessionId(rest[0]))
+    case 'butler':
+      await cmdButler({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'add': {
-      // --preset 只做「有没有给值」的检查，不查合法清单：清单在宿主那边，
-      // 由派卡时那一步核。这里核不了反而会把一个合法预设拦在门外。
-      const addPreset = flags.preset === undefined
-        ? ''
-        : (typeof flags.preset === 'string' ? flags.preset.trim() : '')
-      if (flags.preset !== undefined && !addPreset) {
-        console.error('--preset 要给值（某个预设 id，比如 standard / ptc / minimal）')
-        process.exitCode = 1
-        return
-      }
-      const card = await mutateBoard(boardPath, (fresh) => ({
-        result: addCard(fresh, {
-          title: rest.join(' '),
-          prompt: flags.prompt ?? '',
-          note: flags.note ?? '',
-          status: flags.status ?? 'todo',
-          agentPreset: addPreset,
-          readScope: readScopeFromFlags(flags['read-scope']),
-          skills: skillsFromFlags(flags.skill),
-        }),
-      }))
-      console.log('加了 ' + card.id + '：' + card.title)
+    case 'add':
+      await cmdAdd({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'move': {
-      const [id, status] = rest
-      const card = await mutateBoard(boardPath, (fresh) => ({ result: setCardStatus(fresh, id, status) }))
-      console.log(card.id + ' → ' + status)
-      // 归档卡也能改状态（archivedAt 跟 status 是两根轴，面板同样允许）。
-      // 但改完它照样是归档的、照样不在 board 默认输出里——不提醒的话很容易
-      // 以为「改个状态就回到板上了」，然后对着看板找不着这张卡。
-      if (isCardArchived(card)) {
-        console.log('（这张卡还归档着，不在默认看板上；要摆回板面跑 unarchive ' + card.id + '）')
-      }
+    case 'move':
+      await cmdMove({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'review': {
-      // 验收一张待验收的卡（c90）：approve → done，reject → 退回 todo + 记打回原因。
-      // 走 /butler/local/review，不是 /butler/api/review——后者有 connection fence，
-      // CLI 手里没有浏览器登录态，裸打只会 403（跟 dispatch/say/abort 同一个理由）。
-      //
-      // 校验放在发请求之前：verdict 写错了直接退 1，别让宿主原话替我们做输入校验。
-      // 原因字段名是 reason（reviewCard 读的就是它），不是 note——写 note 会被静默忽略，
-      // 打回变成「原因空的打回」，卡退回去了却没有理由。
-      const id = rest[0] ?? ''
-      const verdict = rest[1] ?? ''
-      if (!id || !verdict) {
-        console.error('用法: butler-cli.mjs review <卡id> approve|reject [原因] [--note X] [--file <文件>]')
-        console.error('  approve：卡落「已收」；reject：卡退回「未开」+ 原因写进备注（必填）')
-        process.exitCode = 2
-        return
-      }
-      if (verdict !== 'approve' && verdict !== 'reject') {
-        console.error('verdict 只能是 approve 或 reject，收到：' + verdict)
-        process.exitCode = 1
-        return
-      }
-      // 原因来源：--note 优先，其次位置参数（rest[2..]），--file 走文件（长中文别内联）。
-      const noteFlag = flags.note && flags.note !== true ? String(flags.note).trim() : ''
-      const picked = noteFlag ? { ok: true, text: noteFlag } : resolveSayText(rest.slice(2), flags)
-      if (!picked.ok) {
-        console.error(picked.error)
-        process.exitCode = 2
-        return
-      }
-      const reason = String(picked.text ?? '').trim()
-      if (verdict === 'reject' && !reason) {
-        // 宿主也会拒（「打回要写一句原因」），但提前拦一句能省一次往返，也说清怎么给。
-        console.error('打回要写一句原因：review ' + id + ' reject <原因>（或用 --note / --file）')
-        process.exitCode = 2
-        return
-      }
-      const body = { cardId: id, verdict }
-      if (reason) body.reason = reason
-      const r = await postLocal('review', body, flags)
-      if (r.ok) {
-        console.log(verdict === 'approve' ? `${id} → done` : `${id} → 打回：${reason}`)
-      } else {
-        console.error('验收失败：' + (r.error || r.data?.error || r.status))
-        process.exitCode = 1
-      }
+    case 'review':
+      await cmdReview({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'claim': {
-      const [id, sessionId] = rest
-      const card = await mutateBoard(boardPath, (fresh) => {
-        const got = (fresh.cards ?? []).find((item) => item.id === id)
-        if (!got) throw new Error('没有这张卡：' + id)
-        if (!sessionId) throw new Error('还要给会话 id：claim <卡id> <会话id>')
-        got.sessionId = sessionId
-        got.status = 'doing'
-        got.claimedAt = new Date().toISOString()
-        return { result: got }
-      })
-      console.log(card.id + ' ← 会话 ' + shortSessionId(sessionId))
+    case 'claim':
+      await cmdClaim({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'unclaim': {
-      const card = await mutateBoard(boardPath, (fresh) => {
-        const got = (fresh.cards ?? []).find((item) => item.id === rest[0])
-        if (!got) throw new Error('没有这张卡：' + rest[0])
-        delete got.sessionId
-        return { result: got }
-      })
-      console.log(card.id + ' 已解绑会话')
+    case 'unclaim':
+      await cmdUnclaim({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'note': {
-      const [id, ...text] = rest
-      // --file：长中文塞不进命令行（GBK 会掐断），所以允许写文件再指过去。
-      // 复用 resolveSayText——它已经把「读不到文件就明确报错」这件事处理对了。
-      //
-      // 2026-11-10 修：以前这里只有 text.join(' ')，**完全不看 flags.file**。
-      // 于是 `note c56 --file x.txt` 会把备注写成空串，命令还报「备注已替换」——
-      // 静默把原有备注清掉。文件读不到时更糟：一样写空，看不出是失败。
-      const resolved = resolveSayText(text, flags)
-      if (!resolved.ok) {
-        console.error(resolved.error)
-        process.exitCode = 1
-        return
-      }
-      const card = await mutateBoard(boardPath, async (fresh) => {
-        // 先认卡，再判身份：卡主是靠 card.sessionId 认的，没卡就无从谈起。
-        const got = (fresh.cards ?? []).find((item) => item.id === id)
-        if (!got) throw new Error('没有这张卡：' + id)
-        const access = await requireNoteAccess(fresh, flags, got, wsRoot)
-        if (!access.ok) return { result: null, write: false }
-        const line = resolved.text
-        // 默认**整段替换**（源仓库口径：人工编辑 description 就是 update，传什么是什么）。
-        // 追加要用 --append，而且带时间戳和标记——因为「追加」的语义是留痕：
-        // 打回原因、验收记录这类东西不能被后续编辑悄悄冲掉。
-        //
-        // 2026-11-08 我一度把默认改成追加，理由是「覆盖会丢东西」。查了源仓库
-        // （host-ledger.ts:509-552）才看清：它把两种场景分开了——
-        //   人工写备注 = 整段替换（人想重写就重写）
-        //   系统打回   = 追加 `${旧}\n\n[打回 ${时间}] ${原因}`（留痕，冲不掉）
-        // 一刀切追加是错的：人改三次备注就会堆出三份互相矛盾的说明。
-        const old = String(got.note ?? '').trim()
-        if (flags.append === true) {
-          const stamp = new Date().toLocaleString('zh-CN')
-          got.note = old ? old + '\n\n[' + stamp + '] ' + line : line
-        } else {
-          got.note = line
-        }
-        return { result: got, replaced: old }
-      })
-      if (!card) {
-        // 被闸挡住：不落盘，但调用方要拿到信号（以前这里静默 exit 0，拒了也报成功）。
-        process.exitCode = 1
-        return
-      }
-      console.log(card.id + ' 备注已' + (flags.append === true ? '追加' : '替换'))
-      // 替换时把旧内容打出来：万一丢了什么，用户当场看得见。
-      if (flags.append !== true && card.replaced) {
-        const oldText = String(card.replaced).replace(/\s+/g, ' ')
-        console.log('（原来的备注已被替换，旧内容：' + (oldText.length > 120 ? oldText.slice(0, 120) + '…' : oldText) + '）')
-      }
+    case 'note':
+      await cmdNote({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'propose': {
-      const proposal = await mutateBoard(boardPath, async (fresh) => {
-        if (!(await requireButler(fresh, flags))) return { result: null, write: false }
-        return { result: addProposal(fresh, { title: rest.join(' '), why: flags.why ?? '' }) }
-      })
-      if (!proposal) return
-      console.log('提议 ' + proposal.id + '：' + proposal.title)
+    case 'propose':
+      await cmdPropose({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'accept': {
-      const got = await mutateBoard(boardPath, async (fresh) => {
-        if (!(await requireButler(fresh, flags))) return { result: null, write: false }
-        return { result: acceptProposal(fresh, rest[0]) }
-      })
-      if (!got) return
-      console.log('提议 ' + got.proposal.id + ' → 卡 ' + got.card.id)
+    case 'accept':
+      await cmdAccept({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'drop': {
-      const proposal = await mutateBoard(boardPath, async (fresh) => {
-        if (!(await requireButler(fresh, flags))) return { result: null, write: false }
-        return { result: dropProposal(fresh, rest[0]) }
-      })
-      if (!proposal) return
-      console.log('提议 ' + proposal.id + ' 划掉')
+    case 'drop':
+      await cmdDrop({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'handoff': {
-      // §6.3 子代理禁发起：默认拒绝，只有显式 --caller root 才放行。
-      // 专职管家：还得多一层 --as 校验——必须是当前管家会话亲自发起（handoff 归入统筹动作）。
-      // 三条拒绝路径都要给非 0 退出码：c31 只修了最后那条（!result.ok），
-      // 前面两条提前 return 的还在把「拒绝」报成成功，调用方/子代理拿不到信号。
-      // 统一用 process.exitCode，不用 process.exit：Windows 上 exit 撞 libuv 会崩。
-      if (flags.caller !== 'root') {
-        const mainline = normalizeMainline(board.mainline ?? '')
-        await appendAudit({ event: 'handoff_gate_block', relayId: null, mainline: mainline || null, sourceSession: boardSourceSession(board), ok: false, reason: 'caller_not_root' })
-        console.log('子代理/非主会话禁止发起交接')
-        process.exitCode = 1
-        return
-      }
-      if (!(await requireButler(board, flags))) {
-        // requireButler 已经打了「非管家会话，禁止统筹」并记了审计，这里只补退出码。
-        process.exitCode = 1
-        return
-      }
-      const result = await writeHandoff(board, { title: flags.title ?? '', note: flags.note ?? '', relayId: flags.relay, root: wsRoot })
-      // 交接档已生成才记 relayPending：把「本次源会话」落到 board 顶层，供宿主自动打标读。
-      // t-lock：走 mutateBoard，锁内重读——交接档生成期间面板可能刚改过板。
-      if (result.path && flags.as) {
-        await mutateBoard(boardPath, (fresh) => {
-          fresh.relayPending = { seenAt: new Date().toISOString(), sourceSession: flags.as }
-          return {}
-        })
-      }
-      if (!result.ok && result.path) {
-        const [m, r] = [result.reason, result.relayId]
-        console.log('交接档 → ' + result.path + '（已写档，但缺下一步，未触发开新会话；relay ' + r + '；reason ' + m + '）')
-      } else if (result.ok && result.path) {
-        console.log('交接档 → ' + result.path + '（relay ' + result.relayId + '）')
-      } else {
-        console.log('交接被拒：' + result.reason)
-      }
-      // 被拒就得让调用方拿到非 0 退出码，别把失败报成成功。
-      // 用 process.exitCode 而不是 process.exit：Windows 上 exit 撞 libuv 会崩（同 dispatch 那段）。
-      if (!result.ok) process.exitCode = 1
+    case 'handoff':
+      await cmdHandoff({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'log': {
-      console.log(await appendLog(rest.join(' '), projectPath))
+    case 'log':
+      await cmdLog({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'token': {
-      // 生成本地 dispatch 用的 token（没有就生成，有就只打印）。
-      // 服务端 /butler/local/dispatch 拿它当唯一凭据，别提交进 git。
-      // token 按目标工作区存：--ws 时写到那个工区，否则写本工区。
-      const tokenFile = tokenPathIn(wsRoot)
-      let token = readToken(wsRoot)
-      if (!token) {
-        token = randomBytes(24).toString('hex')
-        writeFileSync(tokenFile, token, { mode: 0o600 })
-        console.log('已生成 token 并写入 ' + tokenFile)
-      } else {
-        console.log('token 已存在：' + tokenFile)
-      }
-      console.log(token)
+    case 'token':
+      await cmdToken({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'dispatch': {
-      // 派卡：让宿主建一个真实会话并把这卡的任务发过去（不是子代理）。
-      // 走 /butler/local/dispatch，不是 /butler/api/dispatch——后者有 fence，CLI 过不去。
-      const cardId = rest[0]
-      if (!cardId) {
-        console.error('用法: butler-cli.mjs dispatch <cardId> [--port <端口>] [--ws <工作区路径>] [--permission <权限档>] [--preset <预设id>] [--model <provider/model>]')
-        // 只设 exitCode 不调 process.exit：Windows 上 exit 撞 libuv 会崩（-1073740791）。
-        process.exitCode = 2
-        return
-      }
-      // 临时的权限档（这张卡派这一次用，不写回 board.json）。
-      // 校验在发请求之前：非法值直接退 1 并点名三个合法值——静默发出去等于
-      // 让人以为权限设上了，实际走的是宿主默认档。不给 --permission 就一个字段都不带，
-      // 行为跟以前完全一样（宿主退回卡上的 permission 或默认档）。
-      const body = { cardId }
-      if (flags.permission !== undefined) {
-        const raw = typeof flags.permission === 'string' ? flags.permission.trim() : ''
-        if (!raw) {
-          console.error('--permission 要给值。合法值只有三个：' + PERMISSION_PRESETS.join(' / '))
-          process.exitCode = 1
-          return
-        }
-        if (!PERMISSION_PRESETS.includes(raw)) {
-          console.error('--permission 的值不合法：' + raw + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / '))
-          process.exitCode = 1
-          return
-        }
-        body.permission = raw
-      }
-      // 临时的 agent 预设（CLI --preset）：跟 --permission 一个规矩，优先于卡上的、
-      // 不写回卡。合法清单在宿主手里，这里**只查有没有给值**——把清单一字不差抄进
-      // CLI 就等于「宿主加了预设，CLI 得跟着改一版」，而 CLI 那份还是逐字同步的副本。
-      // 值写错了由宿主在建会话之前拦下，报错里带可用清单。
-      if (flags.preset !== undefined) {
-        const rawPreset = typeof flags.preset === 'string' ? flags.preset.trim() : ''
-        if (!rawPreset) {
-          console.error('--preset 要给值（某个预设 id，比如 standard / ptc / minimal）')
-          process.exitCode = 1
-          return
-        }
-        body.agentPreset = rawPreset
-      }
-      // 临时的模型（CLI --model provider/model）：只对这一次派卡生效，**不写回卡**。
-      //
-      // 为什么只查「有个斜杠、两头都不空」而**不查清单**：可用模型清单在宿主手里
-      // （ctx.llm.listProviders / listModels），把清单一字不差抄进 CLI 就等于
-      // 「宿主装个 provider，CLI 得跟着改一版」，而 CLI 那份还是逐字同步的副本。
-      // 真正在不在清单里由插件在**建会话之前**拦（那边拿得到清单），报错里带可用清单。
-      // 这里只挡明显写错的形状，省一趟网络请求。
-      if (flags.model !== undefined) {
-        const rawModel = typeof flags.model === 'string' ? flags.model.trim() : ''
-        if (!rawModel) {
-          console.error('--model 要给值，写法是 provider/model，例如 buddy/glm-5.4')
-          process.exitCode = 1
-          return
-        }
-        const cut = rawModel.indexOf('/')
-        if (cut <= 0 || cut === rawModel.length - 1) {
-          console.error('--model 的写法不对：' + rawModel + '。应该是 provider/model，例如 buddy/glm-5.4')
-          process.exitCode = 1
-          return
-        }
-        body.model = rawModel
-      }
-      const r = await postLocal('dispatch', body, flags)
-      if (r.ok) {
-        // 把目标工作区一起打出来（2026-11 加）。理由：这张卡派到哪个工作区去干活，
-        // 决定它拿到的是哪块板、哪份代码——用 --ws 时读者很容易以为还是本工区。
-        // 优先用宿主写进卡上的 card.workspaceCwd（那是真正建会话用的 cwd），
-        // 拿不到就退回 CLI 自己算出来的目标工作区——两者本来就该是同一个值。
-        const target = r.data?.workspaceCwd || wsRoot
-        console.log(`已派卡 ${cardId} → 会话 ${r.data.sessionId}`)
-        console.log(`  工作区：${target}`)
-        // 预设回执：这次真用了哪个预设（空 = 没指定，宿主用它配置的默认预设）。
-        // 打出来是为了「派完当场能核对」——不显示的话，预设没生效只能靠翻会话才知道。
-        const presetBack = r.data?.agentPreset
-        if (presetBack) console.log(`  预设：${presetBack}`)
-        // 宿主没有 agentPresets 服务时插件不拦派卡，但要说一句，免得以为预设生效了。
-        if (r.data?.agentPresetNote) console.log(`  预设没生效：${r.data.agentPresetNote}`)
-        // 模型回执：这次真换成了哪个模型（空 = 没指定，工人跑的是宿主默认模型）。
-        // 跟预设回执一个道理——不显示的话，「--model 生没生效」只能靠翻会话才知道。
-        const modelBack = r.data?.model
-        if (modelBack) console.log(`  模型：${modelBack}（派完已把全局默认模型还原）`)
-        if (r.data?.modelNote) console.log(`  模型没指定上：${r.data.modelNote}`)
-      } else {
-        console.error('派卡失败：' + (r.error || r.data?.error || r.status))
-        process.exitCode = 1
-      }
+    case 'dispatch':
+      await cmdDispatch({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'say': {
-      // 给已经派出去的会话补一句话（t42）。派出去的是**真实会话**，不是子代理——
-      // send_message 到不了它；改卡的 note 又要等它下次读卡。这条命令直接把话递进去。
-      //
-      // 用法一：say <卡id> <文本>        → 通过卡反查 sessionId
-      // 用法二：say --session <会话id> <文本> → 直接指定会话（卡可能已经不在了）
-      // 用法三：say <卡id> --file 路径     → 文本从文件读（长中文别走命令行，会 GBK 炸）
-      //
-      // 默认 mode=steer（插到下一步边界，当前这一步跑完就带上），要排队加 --queue。
-      const sessionFlag = flags.session && flags.session !== true ? String(flags.session) : ''
-      const target = rest[0] ?? ''
-      const cardId = sessionFlag ? '' : target
-      if (!sessionFlag && !cardId) {
-        console.error('用法: butler-cli.mjs say <卡id> <文本> [--queue] [--port N] [--ws 路径]')
-        console.error('  或: butler-cli.mjs say --session <会话id> <文本>')
-        console.error('  长文本用 --file <文件路径>（Windows 命令行长中文会 GBK 炸）')
-        process.exitCode = 2
-        return
-      }
-      const textRest = sessionFlag ? rest : rest.slice(1)
-      const picked = resolveSayText(textRest, flags)
-      if (!picked.ok) {
-        console.error(picked.error)
-        process.exitCode = 2
-        return
-      }
-      if (!picked.text) {
-        console.error('文本不能空：说清楚要它干什么')
-        process.exitCode = 2
-        return
-      }
-      const body = { text: picked.text }
-      if (sessionFlag) body.sessionId = sessionFlag
-      else body.cardId = cardId
-      if (flags.queue) body.mode = 'queue'
-      const r = await postLocal('say', body, flags)
-      if (r.ok) {
-        const to = sessionFlag ? shortSessionId(sessionFlag) : cardId
-        console.log(`已发给会话 ${to}（${r.data.mode === 'queue' ? '排队，这轮跑完才看' : '插话，下一步就看'}）`)
-      } else {
-        console.error('发消息失败：' + (r.error || r.data?.error || r.status))
-        process.exitCode = 1
-      }
+    case 'say':
+      await cmdSay({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'reminder': {
-      // 管家会话名下的提醒（c104）：list / set / rm。
-      //
-      // 为什么 CLI 也得有：提醒是结算轮自动建的，出事时（间隔太密、想临时关掉）
-      // 只让人开浏览器点面板，等于「这条功能只对开着页面的人可用」。
-      //
-      // 走 /butler/local/reminders（localGate），不是 /butler/api/reminders——
-      // 后者过 connection fence，CLI 手里没有浏览器登录态，裸打只会 403。
-      // 服务端把 list 也做成 POST + { action:'list' }，这里就统一一个 postLocal。
-      const sub = String(rest[0] ?? '').trim()
-      if (!sub || sub === 'list') {
-        const r = await postLocal('reminders', { action: 'list' }, flags)
-        if (!r.ok) {
-          console.error('列提醒失败：' + (r.error || r.data?.error || r.status))
-          process.exitCode = 1
-          return
-        }
-        if (r.data?.available === false) {
-          console.log('这台宿主没有提醒服务，所以没有提醒可列（插件照常能用）。')
-          return
-        }
-        const list = Array.isArray(r.data?.reminders) ? r.data.reminders : []
-        if (r.data?.why) console.log(r.data.why)
-        if (!list.length) {
-          console.log('管家会话名下没有提醒。（有卡在做时，结算轮会自己建一条巡卡提醒）')
-          return
-        }
-        console.log('管家会话名下的提醒（' + list.length + ' 条）：')
-        for (const item of list) {
-          const every = item.everySeconds ? formatEvery(item.everySeconds) : '一次性'
-          const next = item.nextAt ? String(item.nextAt).replace('T', ' ').slice(0, 16) : '未定'
-          const owner = item.cardId
-            ? ' → ' + item.cardId + (item.cardTitle ? ' ' + item.cardTitle : '')
-            : item.patrol ? '（巡卡，但认不出是哪张卡）' : ''
-          console.log('  ' + item.id + '  ' + item.title + owner)
-          console.log('    间隔 ' + every + '，下次 ' + next)
-        }
-        console.log('')
-        console.log('改间隔：node ' + CLI_PATH + ' reminder set <提醒id> <间隔，如 30m / 900s>')
-        console.log('删掉：  node ' + CLI_PATH + ' reminder rm <提醒id>')
-        return
-      }
-      if (sub === 'set' || sub === 'update') {
-        const id = String(rest[1] ?? '').trim()
-        const raw = String(rest[2] ?? '').trim()
-        if (!id || !raw) {
-          console.error('用法: butler-cli.mjs reminder set <提醒id> <间隔，如 30m / 900s>')
-          process.exitCode = 2
-          return
-        }
-        const seconds = parseEvery(raw)
-        if (!seconds) {
-          console.error('间隔看不懂：' + raw + '。给整数秒（900s）或分钟/小时（30m / 2h），下限 60 秒。')
-          process.exitCode = 1
-          return
-        }
-        // 宿主 every 的下限是 60 秒，服务端也会拦一道。这里先说清楚，
-        // 省得发一趟请求拿一句机器码回来。
-        if (seconds < 60) {
-          console.error('间隔不能小于 60 秒（宿主的 every 下限，再短会被拒）。')
-          process.exitCode = 1
-          return
-        }
-        const r = await postLocal('reminders', { action: 'update', id, everySeconds: seconds }, flags)
-        if (r.ok) {
-          const back = r.data?.reminder
-          console.log(id + ' 间隔已改成 ' + formatEvery(seconds) + (back?.title ? '（' + back.title + '）' : ''))
-        } else {
-          console.error('改提醒失败：' + (r.error || r.data?.error || r.status))
-          process.exitCode = 1
-        }
-        return
-      }
-      if (sub === 'rm' || sub === 'delete' || sub === 'del') {
-        const id = String(rest[1] ?? '').trim()
-        if (!id) {
-          console.error('用法: butler-cli.mjs reminder rm <提醒id>')
-          process.exitCode = 2
-          return
-        }
-        const r = await postLocal('reminders', { action: 'delete', id }, flags)
-        if (r.ok) {
-          console.log(id + ' 已删掉。（有卡还在做的话，下一轮结算会再建一条）')
-        } else {
-          console.error('删提醒失败：' + (r.error || r.data?.error || r.status))
-          process.exitCode = 1
-        }
-        return
-      }
-      console.error('不认识的动作：' + sub + '。只有 list / set / rm。')
-      process.exitCode = 2
+    case 'reminder':
+      await cmdReminder({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
-    case 'abort': {
-      // 叫停一张卡认领的会话（t42）。走 sessionController.cancel，不是 abort。
-      // 叫停后会话会写 turn/end（reason.kind=aborted），下一轮结算把卡退回「未开」。
-      const sessionFlag = flags.session && flags.session !== true ? String(flags.session) : ''
-      const cardId = sessionFlag ? '' : (rest[0] ?? '')
-      if (!sessionFlag && !cardId) {
-        console.error('用法: butler-cli.mjs abort <卡id> [--port N] [--ws 路径]')
-        console.error('  或: butler-cli.mjs abort --session <会话id>')
-        process.exitCode = 2
-        return
-      }
-      const body = sessionFlag ? { sessionId: sessionFlag } : { cardId }
-      const r = await postLocal('abort', body, flags)
-      if (r.ok) {
-        console.log(`已叫停会话 ${shortSessionId(r.data.sessionId ?? sessionFlag)}（卡的状态等下一轮结算退回「未开」）`)
-      } else {
-        console.error('叫停失败：' + (r.error || r.data?.error || r.status))
-        process.exitCode = 1
-      }
+    case 'abort':
+      await cmdAbort({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
-    }
     default:
       console.log(USAGE)
   }
