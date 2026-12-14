@@ -1243,39 +1243,7 @@ const settleText = (card) => {
             }
             return items.length > 0 && h('div', { key: 'meta', style: cardMetaStyle(theme) }, items)
           })(),
-          // 展开区：在同一张卡内部摊开。位置紧贴 meta、编辑条之前——
-          // 先看全文再决定改不改状态，顺序跟读卡一样。
-          // 三块各带一个小标题；哪块是空的就整块不渲染，不留空标题。
-          isExpanded && h('div', { key: 'expanded', style: expandWrapStyle(theme) },
-            fullNote.trim()
-              ? h('div', { key: 'notebox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
-                  h('div', { style: expandLabelStyle(theme) }, '备注全文'),
-                  h('div', { key: 'notetext', style: expandNoteStyle(theme) }, fullNote))
-              : null,
-            fullPrompt.trim()
-              ? h('div', { key: 'promptbox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
-                  h('div', { style: expandLabelStyle(theme) },
-                    '工人实收正文 ' + fullPrompt.length + ' 字'),
-                  h('div', { key: 'prompttext', style: expandPromptStyle(theme) }, fullPrompt))
-              : null,
-            scopeList.length > 0
-              ? h('div', { key: 'scopebox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
-                  h('div', { style: expandLabelStyle(theme) }, '范围 ' + scopeList.length + ' 条'),
-                  h('div', { key: 'scopelist', style: expandScopeStyle(theme) },
-                    scopeList.map((item, index) => h('div', { key: 'scope' + index }, item))))
-              : null,
-            // 派卡预设：卡上写了才有这一块。没写就整块不渲染——「没指定」
-            // 跟「指定了什么」是两回事，写一句「没指定」反而占地方。
-            cardPreset.trim()
-              ? h('div', { key: 'presetbox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
-                  h('div', { style: expandLabelStyle(theme) }, '派卡预设'),
-                  h('div', { key: 'presettext', style: expandNoteStyle(theme) }, cardPreset))
-              : null,
-            // 全都空（理论上进不来：没东西就没有入口），留一句话说明为什么是空的。
-            !fullNote.trim() && !fullPrompt.trim() && scopeList.length === 0 && !cardPreset.trim()
-              ? h('div', { key: 'empty', style: expandHintStyle(theme) }, '这张卡没有备注、正文、范围和预设')
-              : null,
-          ),
+          isExpanded && cardExpandedView(env, { fullNote, fullPrompt, scopeList, cardPreset }),
           // 编辑条：状态按钮 + 删卡（二次确认）。平时不显示，省地方。
           // 带会话的卡少一个「已收」：那一步只能由人在验收条上点「通过」。
           isEditing && h('div', {
@@ -1357,402 +1325,453 @@ const settleText = (card) => {
               onClick: () => openInline(card, 'reject'),
             }, '打回'),
           ),
-          // 卡内联输入条（t47）：跟编辑条、审阅区同一层级——卡片下方、卡壳之内。
-          // 打回要一句原因、发消息要一段话，都在这儿就地写，不弹窗：
-          // 点按钮只摊开这一行（不发请求），填完点右边那颗才真发。
-          // 放在验收闸**外面**：验收闸那个容器是「通过 / 打回」两颗按钮的位置，
-          // 输入条挤进去会把「容器里就那两颗」这条版式判据搞乱。
-          inlineFor(card) && (() => {
-            const current = inlineFor(card)
-            const rejecting = current.action === 'reject'
-            const sending = current.action === 'say'
-            const hint = rejecting
-              ? '写一句为什么打回（会记进卡的备注，工人下次能看见）'
-              : '要对这个会话说什么（默认插话：它当前这一步跑完就看得到）'
-            const goLabel = rejecting ? '确认打回' : (busy === 'say' ? '发着…' : '发出去')
-            return h('div', { key: 'inlineInput', style: inlineWrapStyle(theme) },
-              h('div', { style: previewHintStyle(theme) }, hint),
-              h('textarea', {
-                rows: 2,
-                value: current.text,
-                placeholder: rejecting ? '比如：跑偏了，第三条验收没跑' : '比如：登录那条路别动，只改导出',
-                autoFocus: true,
-                style: previewInputStyle(theme),
-                onChange: (event) => setInlineInput({
-                  ...current, text: String(event.target.value ?? ''),
-                }),
-              }),
-              h('div', {
-                style: { display: 'flex', gap: 6, alignItems: 'center' },
-              },
-                h('button', {
-                  key: 'inlineGo',
-                  title: rejecting ? '把这张卡退回「未开」，并把这句原因记进备注' : '把这句话插进那个会话（它的下一步就看得到）',
-                  onClick: () => (rejecting ? confirmReject(card) : sayToCard(card, current.text)),
-                  style: {
-                    padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 12,
-                    fontFamily: SANS, fontWeight: 700,
-                    background: rejecting ? theme.blocked : theme.doing,
-                    color: onAccent(theme),
-                    border: '1px solid ' + (rejecting ? theme.blocked : theme.doing),
-                  },
-                }, goLabel),
-                h('button', {
-                  key: 'inlineCancel',
-                  title: '收起这一段，什么都不发',
-                  onClick: closeInline,
-                  style: plainBtnStyle(theme, theme.muted),
-                }, '取消'),
-              ),
-            )
-          })(),
-          // 派卡前审阅区（t45）：跟编辑条同一层级——卡片下方、卡壳之内。
-          // 摊开的是工人**实际会收到的那段话**（卡正文 + 范围 + 守则，后端拼好的原文），
-          // 不是面板自己再拼一遍：两处各拼一次，迟早拼出不一样的东西。
-          preview && preview.cardId === card.id && (() => {
-            const edited = preview.body !== preview.origBody
-              || preview.scopeText !== preview.origScope
-              || preview.readScopeText !== preview.origReadScope
-              || preview.skillsText !== preview.origSkills
-            const rulesText = String(preview.segments?.rules ?? '')
-            const fallbackText = String(preview.segments?.card ?? '')
-            // 能不能派：后端说了算（跟 dispatch 闸门同源）。false 时按钮禁掉 + 一行红字。
-            //
-            // 但正文框里现写的东西也算数：点「通过并派出去」会**先把改过的正文存回卡里**
-            // 再派，所以只要草稿里有正文，存完那一趟就过得去闸门。只看后端的
-            // canDispatch 会让「空卡→当场补正文→按钮还是灰的」变成死路（人只能先取消、
-            // 去别的入口改卡、再回来）。两处都看，语义是「存完这一下能不能派」。
-            // 能不能派：只看**正文框里现写的东西**（c116，治 a2 的「灰按钮没理由」）。
-            // 以前是 `preview.canDispatch === true || 草稿有字`：canDispatch 来自后端那份快照
-            // （建审阅区那一刻卡上有没有 prompt），跟草稿不是一个东西。于是「卡本来有正文、
-            // 人把它清空」时按钮还是亮的，点下去弹一句 toast 就没了——按钮在说谎。
-            // 真正的闸门在后端 dispatch（trim 之后要有东西），这里只要跟它同口径：
-            // 草稿 trim 之后有字就能派（点下去会先把草稿存回卡里），没字就灰着。
-            const draftBody = String(preview.body ?? '')
-            const canGo = draftBody.trim().length > 0
-            const blocked = !canGo || previewLoading === card.id
-            // 预设与模型收起后，那行开关必须自己带出「现在选的是什么」——
-            // 否则人摊都不摊就点派卡，派完才发现用的是别的预设。
-            // 空串 = 跟宿主默认走，不啰嗦。
-            const presetNow = String(preview.agentPreset ?? '')
-            const modelNow = String(preview.model ?? '')
-            const dispatchOptsSummary = [
-              presetNow ? '预设 ' + presetNow : '',
-              modelNow ? '模型 ' + modelNow : '',
-            ].filter(Boolean).join(' · ')
-            // 三条警告不跟着收起：它们说的都是「这一趟会失败或会静默降级」，
-            // 藏进折叠块里等于没说。收起状态下人只看得见这行。
-            // 后两条摊开之后块里本来就有同一句，别再重复一遍。
-            const presetMissing = Boolean(presetNow) && !presetsError
-              && !presetList.some((item) => item.id === presetNow)
-            const dispatchOptsWarning = presetMissing
-              ? '卡上写的预设 ' + presetNow + ' 不在宿主的清单里，派出去会报错'
-              : (dispatchOptsOpen
-                ? ''
-                : (presetsError
-                  ? '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话'
-                  : (modelCatalogError
-                    ? '宿主没给模型清单（' + modelCatalogError + '），这次按宿主默认模型跑'
-                    : '')))
-            return h('div', { key: 'preview', style: previewWrapStyle(theme) },
-              // 右上角：两颗按钮钉在这张卡的角上（c116，治 a2）。
-              // 以前它们在首行的行尾，靠 marginLeft: 'auto' 推过去——那是「这一行」的
-              // 行尾，不是「这张卡」的右上角；首行字一多按钮就被挤到中间去。
-              h('div', { key: 'actions', style: previewActionsStyle() },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT } },
-                  h('button', {
-                    key: 'previewCancel',
-                    title: '不派了，卡上一个字节都不动',
-                    onClick: cancelPreview,
-                    style: plainBtnStyle(theme, theme.muted),
-                  }, '取消'),
-                  h('button', {
-                    key: 'previewGo',
-                    title: canGo
-                      ? '先把正文和范围存回卡里，再建会话派出去'
-                      : '这张卡没写正文，派不出去——先把要做的事写进正文框',
-                    disabled: blocked,
-                    onClick: () => confirmDispatch(),
-                    style: {
-                      padding: '2px 9px', borderRadius: 4,
-                      cursor: blocked ? 'not-allowed' : 'pointer',
-                      fontSize: FS_LABEL, fontFamily: SANS, fontWeight: 700,
-                      letterSpacing: 0.2,
-                      background: canGo ? theme.accent : theme.alt,
-                      color: canGo ? onAccent(theme) : theme.muted,
-                      border: '1px solid ' + (canGo ? theme.accent : theme.border),
-                      // 禁用态必须自己降透明度：浏览器默认的 disabled 在深色底上几乎看不出来，
-                      // 点下去没反应又不像坏掉，就成了 a2 的「按了无反馈」。
-                      opacity: blocked ? 0.45 : 1,
-                      transition: 'opacity .12s ease, background .12s ease',
-                      WebkitAppRegion: 'no-drag',
-                    },
-                  }, previewLoading === card.id ? '派着…' : '通过并派出去'),
-                ),
-                // 派不出去的理由紧贴按钮：挪到离按钮 400px 的正文框下面，没人会往下翻去找。
-                // 只在这一处说，正文框下面那句重复的红字已经删了。
-                !canGo && h('div', {
-                  style: {
-                    fontSize: FS_HINT, lineHeight: 1.4, color: theme.blocked,
-                    fontFamily: SANS, whiteSpace: 'nowrap',
-                  },
-                }, '正文空着，派不出去'),
-              ),
-              // 首行只留元信息（字数 + 权限档），右侧给按钮组留出宽度，不许压字。
-              h('div', {
-                key: 'meta',
-                style: {
-                  display: 'flex', flexWrap: 'wrap', gap: GAP_TIGHT, alignItems: 'center',
-                  paddingRight: 168, minHeight: 20,
-                },
-              },
-                h('span', {
-                  style: {
-                    fontSize: FS_META, fontFamily: MONO,
-                    // 正文是兜底的时候这个数字不是「这张卡写了多少」，别让它看着像
-                    // 「卡已经写好了 6512 字」。整串换成 blocked 色，跟旁边那句
-                    // 「正文空着，派不出去」同一个语气。
-                    color: preview.fromCardPrompt ? theme.text : theme.blocked,
-                    letterSpacing: 0.2, fontVariantNumeric: 'tabular-nums',
-                  },
-                  title: preview.fromCardPrompt
-                    ? '工人收到的总字数（卡正文 + 范围 + 守则）'
-                    : '卡上没写正文，这个字数里包含兜底文案，不是这张卡的内容',
-                }, '工人会收到 ' + preview.bytes + ' 字'
-                  + (edited ? '（改过，字数按原样算）' : '')
-                  + (preview.fromCardPrompt ? '' : '（其中正文是兜底文案，卡上没写）')),
-                h('span', {
-                  style: {
-                    fontSize: FS_META, fontFamily: MONO, color: theme.accent,
-                    fontVariantNumeric: 'tabular-nums',
-                  },
-                  title: '这张卡派出去会用这个权限档',
-                }, preview.permission ? '权限 ' + preview.permission : '权限 不设'),
-              ),
-              // 预设 / 模型收进一行开关（c123，用户 2026-12-14 点名「这段一般用不到，
-              // 默认折叠」。原话还有一句「小字内容没必要写吧」——那两句说明
-              // （「改完会存进卡里」「只对这一次生效…」）一并删了，不再设 hint）。
-              //
-              // 为什么敢收：绝大多数派卡都跟宿主的默认预设和模型走，两块下拉摊在首屏
-              // 会切走一屏里最贵的那段高度（实测 75px），把正文和范围（真正每次都要看
-              // 的那两个）往下挤。
-              // 收起时那行必须自己带出「现在选的是什么」，否则摊都不摊就派卡，
-              // 派完才发现用的是别的预设。三条警告也不跟着收起——藏进折叠块等于没说。
-              h('div', {
-                key: 'dispatchOpts',
-                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
-              },
-                h('div', {
-                  style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
-                },
-                  h('button', {
-                    key: 'dispatchOptsToggle',
-                    title: dispatchOptsOpen
-                      ? '收起预设和模型，这几行省下来给正文'
-                      : '这次派卡想指定预设或模型？摊开来选（不摊就是宿主默认）',
-                    onClick: () => setDispatchOptsOpen((prev) => !prev),
-                    style: {
-                      padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
-                      background: dispatchOptsOpen ? theme.accent + '22' : 'transparent',
-                      color: dispatchOptsOpen ? theme.accent : theme.muted,
-                      fontSize: FS_HINT, fontFamily: SANS,
-                      border: '1px solid ' + (dispatchOptsOpen ? theme.accent + '88' : theme.border),
-                      WebkitAppRegion: 'no-drag',
-                    },
-                  }, (dispatchOptsOpen ? '收起预设和模型' : '预设和模型') + (dispatchOptsOpen ? '' : ' · 跟宿主默认')),
-                  // 只有「选过东西」或者「有警告」的时候才补一句——没选就是跟着宿主默认走，
-                  // 再写一行「预设 默认 · 模型 默认」纯属噪声。
-                  dispatchOptsSummary
-                    ? h('span', {
-                        key: 'dispatchOptsSummary',
-                        style: { fontSize: FS_HINT, fontFamily: MONO, color: theme.accent },
-                        title: '收起后这两项照样生效',
-                      }, dispatchOptsSummary)
-                    : null,
-                  dispatchOptsWarning
-                    ? h('span', {
-                        key: 'dispatchOptsWarning',
-                        style: { fontSize: FS_HINT, fontFamily: SANS, color: theme.blocked },
-                      }, dispatchOptsWarning)
-                    : null,
-                ),
-                dispatchOptsOpen ? h('div', {
-                  key: 'dispatchOptsBody',
-                  style: { display: 'flex', flexDirection: 'column', gap: GAP_BLOCK },
-                },
-                  // 预设：这次用哪个 agent 预设建会话。改它会随正文一起存回卡里
-                  // （跟正文/范围同级：是这张卡的规格）。
-                  // 宿主没有 agentPresets 服务时整块换成一句说明，下拉不出现——
-                  // 给一个空的、点了没反应的下拉比明说「这个宿主认不了预设」更糟。
-                  h('div', {
-                    key: 'presetBox',
-                    style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
-                  },
-                    h('span', { style: previewLabelStyle(theme) }, '预设'),
-                    h('div', {
-                      style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
-                    },
-                      presetsError
-                        ? h('span', { style: previewHintStyle(theme) },
-                            '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话')
-                        : h('select', {
-                            value: String(preview.agentPreset ?? ''),
-                            title: '这张卡派出去用哪个 agent 预设；不选就是宿主默认预设',
-                            style: {
-                              padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
-                              fontFamily: MONO, background: theme.alt, color: theme.text,
-                              border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
-                              maxWidth: '100%',
-                            },
-                            onChange: (event) => setPreview({ ...preview, agentPreset: String(event.target.value ?? '') }),
-                          },
-                            h('option', { value: '', key: 'auto' }, '（不指定，用宿主默认）'),
-                            presetList.map((item) => h('option', {
-                              key: 'preset-' + item.id,
-                              value: item.id,
-                              // broken 的项不给选：选了建会话会被宿主拒，那不是「一个选项」。
-                              disabled: item.broken === true,
-                              title: item.broken === true
-                                ? '这个预设现在是坏的，选了也建不出会话'
-                                : (item.description || item.name || item.id),
-                            }, item.broken === true
-                              ? item.id + '（坏了）'
-                              : (item.name ? item.id + ' · ' + item.name : item.id))),
-                          ),
-                    ),
-                  ),
-                  // 模型（c115）：跟预设**不一样**——它只对这一次派卡生效，不写回卡。
-                  // 理由：模型是环境属性（宿主的模型清单会变、用户随时在切），卡是任务属性，
-                  // 把两者焊死，切默认模型时这张卡就会被插件否认成「说好的模型没了」。
-                  // 所以默认项叫「跟宿主默认」，选了才带 model 出去。
-                  h('div', {
-                    key: 'modelBox',
-                    style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
-                  },
-                    h('span', { style: previewLabelStyle(theme) }, '模型'),
-                    h('div', {
-                      style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
-                    },
-                      modelCatalogError || modelCatalog.length === 0
-                        ? h('span', { style: previewHintStyle(theme) },
-                            '宿主没给模型清单'
-                            + (modelCatalogError ? '（' + modelCatalogError + '）' : '')
-                            + '，这次按宿主默认模型跑')
-                        : h('select', {
-                            value: String(preview.model ?? ''),
-                            title: '这一次派卡用哪个模型；不选就是跟宿主的默认模型走',
-                            style: {
-                              padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
-                              fontFamily: MONO, background: theme.alt, color: theme.text,
-                              border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
-                              maxWidth: '100%',
-                            },
-                            onChange: (event) => setPreview({ ...preview, model: String(event.target.value ?? '') }),
-                          },
-                            h('option', { value: '', key: 'auto' }, '（跟宿主默认）'),
-                            // 按 provider 分组：provider/model 才是宿主要的那串，光 model 名会撞。
-                            modelCatalog.map((provider) => h('optgroup', {
-                              key: 'prov-' + provider.id,
-                              label: provider.name || provider.id,
-                            }, (Array.isArray(provider.models) ? provider.models : []).map((item) => h('option', {
-                              key: 'model-' + provider.id + '-' + item.id,
-                              value: provider.id + '/' + item.id,
-                              title: provider.id + '/' + item.id,
-                            }, item.name && item.name !== item.id
-                              ? item.id + ' · ' + item.name
-                              : item.id)))),
-                          ),
-                    ),
-                  ),
-                ) : null,
-              ),
-              // 卡正文：能改。标签 → 框 → hint 三段，四个框一律这个顺序（c116，治 a3）。
-              // 空正文时框里只放一句短提示，兜底原文单独一行放框下面——
-              // 塞进 placeholder 看着像「已经写好了」，实际 value 是空串（第 3 页总评）。
-              h('div', {
-                key: 'bodyBox',
-                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
-              },
-                h('span', { style: previewLabelStyle(theme) }, '正文'),
-                h('textarea', {
-                  rows: previewRows(preview.body, 4),
-                  value: preview.body,
-                  placeholder: '这张卡还没写正文。写清楚要做什么，工人才能干。',
-                  style: previewInputStyle(theme),
-                  onChange: (event) => setPreview({ ...preview, body: String(event.target.value ?? '') }),
-                }),
-                h('div', { style: previewHintStyle(theme) },
-                  '工人实际收到的内容；改了会存回卡里'),
-                !preview.fromCardPrompt && h('div', {
-                  key: 'fallback',
-                  style: previewFallbackStyle(theme),
-                }, '派出去时正文还是空的，工人会收到这段兜底：' + fallbackText),
-              ),
-              // 范围：一行一个路径，改完会随正文一起存回卡里。
-              h('div', {
-                key: 'scopeBox',
-                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
-              },
-                h('span', { style: previewLabelStyle(theme) }, '可改（scope）'),
-                h('textarea', {
-                  rows: previewRows(preview.scopeText, 3),
-                  value: preview.scopeText,
-                  placeholder: '一行一个路径，不写就是不限',
-                  style: previewInputStyle(theme),
-                  onChange: (event) => setPreview({ ...preview, scopeText: String(event.target.value ?? '') }),
-                }),
-                h('div', { style: previewHintStyle(theme) },
-                  '一行一个路径：这张卡只许改这些'),
-              ),
-              // 只读参考（readScope）：可以读、一个字节都不许改。跟 scope 分开两个框——
-              // 混在一个框里存回去就变成「这些也能改」了，那正是这张卡要修的东西。
-              h('div', {
-                key: 'readScopeBox',
-                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
-              },
-                h('span', { style: previewLabelStyle(theme) }, '只读参考（readScope）'),
-                h('textarea', {
-                  rows: previewRows(preview.readScopeText, 3),
-                  value: preview.readScopeText,
-                  placeholder: '一行一个路径：可以读，但不许改',
-                  style: previewInputStyle(theme),
-                  onChange: (event) => setPreview({ ...preview, readScopeText: String(event.target.value ?? '') }),
-                }),
-                h('div', { style: previewHintStyle(theme) },
-                  '一行一个路径：可以读，一个字节都不许改'),
-              ),
-              // 卡上点名的 skill：一行一个。工人会话里有 skill 清单也有 skill 工具，但没人点名
-              // 它不会主动去读——写在这里，派出去的正文里就会多一段叫它先读。
-              h('div', {
-                key: 'skillsBox',
-                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
-              },
-                h('span', { style: previewLabelStyle(theme) }, '点名的 skill'),
-                h('textarea', {
-                  rows: previewRows(preview.skillsText, 3),
-                  value: preview.skillsText,
-                  placeholder: 'coding-skill',
-                  style: previewInputStyle(theme),
-                  onChange: (event) => setPreview({ ...preview, skillsText: String(event.target.value ?? '') }),
-                }),
-                h('div', { style: previewHintStyle(theme) },
-                  '一行一个名字：工人动手前会先读一遍'),
-              ),
-              // 守则：只读。改它会影响所有卡，所以面板上只给看、给滚。
-              h('div', {
-                key: 'rulesBox',
-                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
-              },
-                h('span', { style: previewLabelStyle(theme) }, '工人守则'),
-                rulesText
-                  ? h('div', { style: previewReadonlyStyle(theme) }, rulesText)
-                  : h('div', { style: previewHintStyle(theme) }, '没有守则文件，这次只发正文和范围'),
-                h('div', { style: previewHintStyle(theme) },
-                  '工人守则.md（通用，改它会影响所有卡）'),
-              ),
-            )
-          })(),
+          inlineFor(card) && cardInlineInputView(env, card),
+          preview && preview.cardId === card.id && cardPreviewView(env, card),
         )
+    }
+
+    // 展开区：在同一张卡内部摊开。位置紧贴 meta、编辑条之前——
+    // 先看全文再决定改不改状态，顺序跟读卡一样。
+    // 三块各带一个小标题；哪块是空的就整块不渲染，不留空标题。
+    function cardExpandedView(env, view) {
+      const { theme } = env
+      const { cardPreset, fullNote, fullPrompt, scopeList } = view
+return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
+        fullNote.trim()
+          ? h('div', { key: 'notebox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+              h('div', { style: expandLabelStyle(theme) }, '备注全文'),
+              h('div', { key: 'notetext', style: expandNoteStyle(theme) }, fullNote))
+          : null,
+        fullPrompt.trim()
+          ? h('div', { key: 'promptbox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+              h('div', { style: expandLabelStyle(theme) },
+                '工人实收正文 ' + fullPrompt.length + ' 字'),
+              h('div', { key: 'prompttext', style: expandPromptStyle(theme) }, fullPrompt))
+          : null,
+        scopeList.length > 0
+          ? h('div', { key: 'scopebox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+              h('div', { style: expandLabelStyle(theme) }, '范围 ' + scopeList.length + ' 条'),
+              h('div', { key: 'scopelist', style: expandScopeStyle(theme) },
+                scopeList.map((item, index) => h('div', { key: 'scope' + index }, item))))
+          : null,
+        // 派卡预设：卡上写了才有这一块。没写就整块不渲染——「没指定」
+        // 跟「指定了什么」是两回事，写一句「没指定」反而占地方。
+        cardPreset.trim()
+          ? h('div', { key: 'presetbox', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+              h('div', { style: expandLabelStyle(theme) }, '派卡预设'),
+              h('div', { key: 'presettext', style: expandNoteStyle(theme) }, cardPreset))
+          : null,
+        // 全都空（理论上进不来：没东西就没有入口），留一句话说明为什么是空的。
+        !fullNote.trim() && !fullPrompt.trim() && scopeList.length === 0 && !cardPreset.trim()
+          ? h('div', { key: 'empty', style: expandHintStyle(theme) }, '这张卡没有备注、正文、范围和预设')
+          : null,
+      )
+    }
+
+    // 卡内联输入条（t47）：跟编辑条、审阅区同一层级——卡片下方、卡壳之内。
+    // 打回要一句原因、发消息要一段话，都在这儿就地写，不弹窗：
+    // 点按钮只摊开这一行（不发请求），填完点右边那颗才真发。
+    // 放在验收闸**外面**：验收闸那个容器是「通过 / 打回」两颗按钮的位置，
+    // 输入条挤进去会把「容器里就那两颗」这条版式判据搞乱。
+    function cardInlineInputView(env, card) {
+      const {
+        busy, closeInline, confirmReject, inlineFor, sayToCard, setInlineInput,
+        theme,
+      } = env
+      const current = inlineFor(card)
+      const rejecting = current.action === 'reject'
+      const sending = current.action === 'say'
+      const hint = rejecting
+        ? '写一句为什么打回（会记进卡的备注，工人下次能看见）'
+        : '要对这个会话说什么（默认插话：它当前这一步跑完就看得到）'
+      const goLabel = rejecting ? '确认打回' : (busy === 'say' ? '发着…' : '发出去')
+      return h('div', { key: 'inlineInput', style: inlineWrapStyle(theme) },
+        h('div', { style: previewHintStyle(theme) }, hint),
+        h('textarea', {
+          rows: 2,
+          value: current.text,
+          placeholder: rejecting ? '比如：跑偏了，第三条验收没跑' : '比如：登录那条路别动，只改导出',
+          autoFocus: true,
+          style: previewInputStyle(theme),
+          onChange: (event) => setInlineInput({
+            ...current, text: String(event.target.value ?? ''),
+          }),
+        }),
+        h('div', {
+          style: { display: 'flex', gap: 6, alignItems: 'center' },
+        },
+          h('button', {
+            key: 'inlineGo',
+            title: rejecting ? '把这张卡退回「未开」，并把这句原因记进备注' : '把这句话插进那个会话（它的下一步就看得到）',
+            onClick: () => (rejecting ? confirmReject(card) : sayToCard(card, current.text)),
+            style: {
+              padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 12,
+              fontFamily: SANS, fontWeight: 700,
+              background: rejecting ? theme.blocked : theme.doing,
+              color: onAccent(theme),
+              border: '1px solid ' + (rejecting ? theme.blocked : theme.doing),
+            },
+          }, goLabel),
+          h('button', {
+            key: 'inlineCancel',
+            title: '收起这一段，什么都不发',
+            onClick: closeInline,
+            style: plainBtnStyle(theme, theme.muted),
+          }, '取消'),
+        ),
+      )
+    }
+
+    // 派卡前审阅区（t45）：跟编辑条同一层级——卡片下方、卡壳之内。
+    // 摊开的是工人**实际会收到的那段话**（卡正文 + 范围 + 守则，后端拼好的原文），
+    // 不是面板自己再拼一遍：两处各拼一次，迟早拼出不一样的东西。
+    function cardPreviewView(env, card) {
+      const {
+        cancelPreview, confirmDispatch, dispatchOptsOpen, modelCatalog, modelCatalogError,
+        presetList, presetsError, preview, previewLoading, setDispatchOptsOpen, setPreview,
+        theme,
+      } = env
+      const edited = preview.body !== preview.origBody
+        || preview.scopeText !== preview.origScope
+        || preview.readScopeText !== preview.origReadScope
+        || preview.skillsText !== preview.origSkills
+      const rulesText = String(preview.segments?.rules ?? '')
+      const fallbackText = String(preview.segments?.card ?? '')
+      // 能不能派：后端说了算（跟 dispatch 闸门同源）。false 时按钮禁掉 + 一行红字。
+      //
+      // 但正文框里现写的东西也算数：点「通过并派出去」会**先把改过的正文存回卡里**
+      // 再派，所以只要草稿里有正文，存完那一趟就过得去闸门。只看后端的
+      // canDispatch 会让「空卡→当场补正文→按钮还是灰的」变成死路（人只能先取消、
+      // 去别的入口改卡、再回来）。两处都看，语义是「存完这一下能不能派」。
+      // 能不能派：只看**正文框里现写的东西**（c116，治 a2 的「灰按钮没理由」）。
+      // 以前是 `preview.canDispatch === true || 草稿有字`：canDispatch 来自后端那份快照
+      // （建审阅区那一刻卡上有没有 prompt），跟草稿不是一个东西。于是「卡本来有正文、
+      // 人把它清空」时按钮还是亮的，点下去弹一句 toast 就没了——按钮在说谎。
+      // 真正的闸门在后端 dispatch（trim 之后要有东西），这里只要跟它同口径：
+      // 草稿 trim 之后有字就能派（点下去会先把草稿存回卡里），没字就灰着。
+      const draftBody = String(preview.body ?? '')
+      const canGo = draftBody.trim().length > 0
+      const blocked = !canGo || previewLoading === card.id
+      // 预设与模型收起后，那行开关必须自己带出「现在选的是什么」——
+      // 否则人摊都不摊就点派卡，派完才发现用的是别的预设。
+      // 空串 = 跟宿主默认走，不啰嗦。
+      const presetNow = String(preview.agentPreset ?? '')
+      const modelNow = String(preview.model ?? '')
+      const dispatchOptsSummary = [
+        presetNow ? '预设 ' + presetNow : '',
+        modelNow ? '模型 ' + modelNow : '',
+      ].filter(Boolean).join(' · ')
+      // 三条警告不跟着收起：它们说的都是「这一趟会失败或会静默降级」，
+      // 藏进折叠块里等于没说。收起状态下人只看得见这行。
+      // 后两条摊开之后块里本来就有同一句，别再重复一遍。
+      const presetMissing = Boolean(presetNow) && !presetsError
+        && !presetList.some((item) => item.id === presetNow)
+      const dispatchOptsWarning = presetMissing
+        ? '卡上写的预设 ' + presetNow + ' 不在宿主的清单里，派出去会报错'
+        : (dispatchOptsOpen
+          ? ''
+          : (presetsError
+            ? '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话'
+            : (modelCatalogError
+              ? '宿主没给模型清单（' + modelCatalogError + '），这次按宿主默认模型跑'
+              : '')))
+      return h('div', { key: 'preview', style: previewWrapStyle(theme) },
+        // 右上角：两颗按钮钉在这张卡的角上（c116，治 a2）。
+        // 以前它们在首行的行尾，靠 marginLeft: 'auto' 推过去——那是「这一行」的
+        // 行尾，不是「这张卡」的右上角；首行字一多按钮就被挤到中间去。
+        h('div', { key: 'actions', style: previewActionsStyle() },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT } },
+            h('button', {
+              key: 'previewCancel',
+              title: '不派了，卡上一个字节都不动',
+              onClick: cancelPreview,
+              style: plainBtnStyle(theme, theme.muted),
+            }, '取消'),
+            h('button', {
+              key: 'previewGo',
+              title: canGo
+                ? '先把正文和范围存回卡里，再建会话派出去'
+                : '这张卡没写正文，派不出去——先把要做的事写进正文框',
+              disabled: blocked,
+              onClick: () => confirmDispatch(),
+              style: {
+                padding: '2px 9px', borderRadius: 4,
+                cursor: blocked ? 'not-allowed' : 'pointer',
+                fontSize: FS_LABEL, fontFamily: SANS, fontWeight: 700,
+                letterSpacing: 0.2,
+                background: canGo ? theme.accent : theme.alt,
+                color: canGo ? onAccent(theme) : theme.muted,
+                border: '1px solid ' + (canGo ? theme.accent : theme.border),
+                // 禁用态必须自己降透明度：浏览器默认的 disabled 在深色底上几乎看不出来，
+                // 点下去没反应又不像坏掉，就成了 a2 的「按了无反馈」。
+                opacity: blocked ? 0.45 : 1,
+                transition: 'opacity .12s ease, background .12s ease',
+                WebkitAppRegion: 'no-drag',
+              },
+            }, previewLoading === card.id ? '派着…' : '通过并派出去'),
+          ),
+          // 派不出去的理由紧贴按钮：挪到离按钮 400px 的正文框下面，没人会往下翻去找。
+          // 只在这一处说，正文框下面那句重复的红字已经删了。
+          !canGo && h('div', {
+            style: {
+              fontSize: FS_HINT, lineHeight: 1.4, color: theme.blocked,
+              fontFamily: SANS, whiteSpace: 'nowrap',
+            },
+          }, '正文空着，派不出去'),
+        ),
+        // 首行只留元信息（字数 + 权限档），右侧给按钮组留出宽度，不许压字。
+        h('div', {
+          key: 'meta',
+          style: {
+            display: 'flex', flexWrap: 'wrap', gap: GAP_TIGHT, alignItems: 'center',
+            paddingRight: 168, minHeight: 20,
+          },
+        },
+          h('span', {
+            style: {
+              fontSize: FS_META, fontFamily: MONO,
+              // 正文是兜底的时候这个数字不是「这张卡写了多少」，别让它看着像
+              // 「卡已经写好了 6512 字」。整串换成 blocked 色，跟旁边那句
+              // 「正文空着，派不出去」同一个语气。
+              color: preview.fromCardPrompt ? theme.text : theme.blocked,
+              letterSpacing: 0.2, fontVariantNumeric: 'tabular-nums',
+            },
+            title: preview.fromCardPrompt
+              ? '工人收到的总字数（卡正文 + 范围 + 守则）'
+              : '卡上没写正文，这个字数里包含兜底文案，不是这张卡的内容',
+          }, '工人会收到 ' + preview.bytes + ' 字'
+            + (edited ? '（改过，字数按原样算）' : '')
+            + (preview.fromCardPrompt ? '' : '（其中正文是兜底文案，卡上没写）')),
+          h('span', {
+            style: {
+              fontSize: FS_META, fontFamily: MONO, color: theme.accent,
+              fontVariantNumeric: 'tabular-nums',
+            },
+            title: '这张卡派出去会用这个权限档',
+          }, preview.permission ? '权限 ' + preview.permission : '权限 不设'),
+        ),
+        // 预设 / 模型收进一行开关（c123，用户 2026-12-14 点名「这段一般用不到，
+        // 默认折叠」。原话还有一句「小字内容没必要写吧」——那两句说明
+        // （「改完会存进卡里」「只对这一次生效…」）一并删了，不再设 hint）。
+        //
+        // 为什么敢收：绝大多数派卡都跟宿主的默认预设和模型走，两块下拉摊在首屏
+        // 会切走一屏里最贵的那段高度（实测 75px），把正文和范围（真正每次都要看
+        // 的那两个）往下挤。
+        // 收起时那行必须自己带出「现在选的是什么」，否则摊都不摊就派卡，
+        // 派完才发现用的是别的预设。三条警告也不跟着收起——藏进折叠块等于没说。
+        h('div', {
+          key: 'dispatchOpts',
+          style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+        },
+          h('div', {
+            style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
+          },
+            h('button', {
+              key: 'dispatchOptsToggle',
+              title: dispatchOptsOpen
+                ? '收起预设和模型，这几行省下来给正文'
+                : '这次派卡想指定预设或模型？摊开来选（不摊就是宿主默认）',
+              onClick: () => setDispatchOptsOpen((prev) => !prev),
+              style: {
+                padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
+                background: dispatchOptsOpen ? theme.accent + '22' : 'transparent',
+                color: dispatchOptsOpen ? theme.accent : theme.muted,
+                fontSize: FS_HINT, fontFamily: SANS,
+                border: '1px solid ' + (dispatchOptsOpen ? theme.accent + '88' : theme.border),
+                WebkitAppRegion: 'no-drag',
+              },
+            }, (dispatchOptsOpen ? '收起预设和模型' : '预设和模型') + (dispatchOptsOpen ? '' : ' · 跟宿主默认')),
+            // 只有「选过东西」或者「有警告」的时候才补一句——没选就是跟着宿主默认走，
+            // 再写一行「预设 默认 · 模型 默认」纯属噪声。
+            dispatchOptsSummary
+              ? h('span', {
+                  key: 'dispatchOptsSummary',
+                  style: { fontSize: FS_HINT, fontFamily: MONO, color: theme.accent },
+                  title: '收起后这两项照样生效',
+                }, dispatchOptsSummary)
+              : null,
+            dispatchOptsWarning
+              ? h('span', {
+                  key: 'dispatchOptsWarning',
+                  style: { fontSize: FS_HINT, fontFamily: SANS, color: theme.blocked },
+                }, dispatchOptsWarning)
+              : null,
+          ),
+          dispatchOptsOpen ? h('div', {
+            key: 'dispatchOptsBody',
+            style: { display: 'flex', flexDirection: 'column', gap: GAP_BLOCK },
+          },
+            // 预设：这次用哪个 agent 预设建会话。改它会随正文一起存回卡里
+            // （跟正文/范围同级：是这张卡的规格）。
+            // 宿主没有 agentPresets 服务时整块换成一句说明，下拉不出现——
+            // 给一个空的、点了没反应的下拉比明说「这个宿主认不了预设」更糟。
+            h('div', {
+              key: 'presetBox',
+              style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+            },
+              h('span', { style: previewLabelStyle(theme) }, '预设'),
+              h('div', {
+                style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
+              },
+                presetsError
+                  ? h('span', { style: previewHintStyle(theme) },
+                      '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话')
+                  : h('select', {
+                      value: String(preview.agentPreset ?? ''),
+                      title: '这张卡派出去用哪个 agent 预设；不选就是宿主默认预设',
+                      style: {
+                        padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
+                        fontFamily: MONO, background: theme.alt, color: theme.text,
+                        border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
+                        maxWidth: '100%',
+                      },
+                      onChange: (event) => setPreview({ ...preview, agentPreset: String(event.target.value ?? '') }),
+                    },
+                      h('option', { value: '', key: 'auto' }, '（不指定，用宿主默认）'),
+                      presetList.map((item) => h('option', {
+                        key: 'preset-' + item.id,
+                        value: item.id,
+                        // broken 的项不给选：选了建会话会被宿主拒，那不是「一个选项」。
+                        disabled: item.broken === true,
+                        title: item.broken === true
+                          ? '这个预设现在是坏的，选了也建不出会话'
+                          : (item.description || item.name || item.id),
+                      }, item.broken === true
+                        ? item.id + '（坏了）'
+                        : (item.name ? item.id + ' · ' + item.name : item.id))),
+                    ),
+              ),
+            ),
+            // 模型（c115）：跟预设**不一样**——它只对这一次派卡生效，不写回卡。
+            // 理由：模型是环境属性（宿主的模型清单会变、用户随时在切），卡是任务属性，
+            // 把两者焊死，切默认模型时这张卡就会被插件否认成「说好的模型没了」。
+            // 所以默认项叫「跟宿主默认」，选了才带 model 出去。
+            h('div', {
+              key: 'modelBox',
+              style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+            },
+              h('span', { style: previewLabelStyle(theme) }, '模型'),
+              h('div', {
+                style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
+              },
+                modelCatalogError || modelCatalog.length === 0
+                  ? h('span', { style: previewHintStyle(theme) },
+                      '宿主没给模型清单'
+                      + (modelCatalogError ? '（' + modelCatalogError + '）' : '')
+                      + '，这次按宿主默认模型跑')
+                  : h('select', {
+                      value: String(preview.model ?? ''),
+                      title: '这一次派卡用哪个模型；不选就是跟宿主的默认模型走',
+                      style: {
+                        padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
+                        fontFamily: MONO, background: theme.alt, color: theme.text,
+                        border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
+                        maxWidth: '100%',
+                      },
+                      onChange: (event) => setPreview({ ...preview, model: String(event.target.value ?? '') }),
+                    },
+                      h('option', { value: '', key: 'auto' }, '（跟宿主默认）'),
+                      // 按 provider 分组：provider/model 才是宿主要的那串，光 model 名会撞。
+                      modelCatalog.map((provider) => h('optgroup', {
+                        key: 'prov-' + provider.id,
+                        label: provider.name || provider.id,
+                      }, (Array.isArray(provider.models) ? provider.models : []).map((item) => h('option', {
+                        key: 'model-' + provider.id + '-' + item.id,
+                        value: provider.id + '/' + item.id,
+                        title: provider.id + '/' + item.id,
+                      }, item.name && item.name !== item.id
+                        ? item.id + ' · ' + item.name
+                        : item.id)))),
+                    ),
+              ),
+            ),
+          ) : null,
+        ),
+        // 卡正文：能改。标签 → 框 → hint 三段，四个框一律这个顺序（c116，治 a3）。
+        // 空正文时框里只放一句短提示，兜底原文单独一行放框下面——
+        // 塞进 placeholder 看着像「已经写好了」，实际 value 是空串（第 3 页总评）。
+        h('div', {
+          key: 'bodyBox',
+          style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+        },
+          h('span', { style: previewLabelStyle(theme) }, '正文'),
+          h('textarea', {
+            rows: previewRows(preview.body, 4),
+            value: preview.body,
+            placeholder: '这张卡还没写正文。写清楚要做什么，工人才能干。',
+            style: previewInputStyle(theme),
+            onChange: (event) => setPreview({ ...preview, body: String(event.target.value ?? '') }),
+          }),
+          h('div', { style: previewHintStyle(theme) },
+            '工人实际收到的内容；改了会存回卡里'),
+          !preview.fromCardPrompt && h('div', {
+            key: 'fallback',
+            style: previewFallbackStyle(theme),
+          }, '派出去时正文还是空的，工人会收到这段兜底：' + fallbackText),
+        ),
+        // 范围：一行一个路径，改完会随正文一起存回卡里。
+        h('div', {
+          key: 'scopeBox',
+          style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+        },
+          h('span', { style: previewLabelStyle(theme) }, '可改（scope）'),
+          h('textarea', {
+            rows: previewRows(preview.scopeText, 3),
+            value: preview.scopeText,
+            placeholder: '一行一个路径，不写就是不限',
+            style: previewInputStyle(theme),
+            onChange: (event) => setPreview({ ...preview, scopeText: String(event.target.value ?? '') }),
+          }),
+          h('div', { style: previewHintStyle(theme) },
+            '一行一个路径：这张卡只许改这些'),
+        ),
+        // 只读参考（readScope）：可以读、一个字节都不许改。跟 scope 分开两个框——
+        // 混在一个框里存回去就变成「这些也能改」了，那正是这张卡要修的东西。
+        h('div', {
+          key: 'readScopeBox',
+          style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+        },
+          h('span', { style: previewLabelStyle(theme) }, '只读参考（readScope）'),
+          h('textarea', {
+            rows: previewRows(preview.readScopeText, 3),
+            value: preview.readScopeText,
+            placeholder: '一行一个路径：可以读，但不许改',
+            style: previewInputStyle(theme),
+            onChange: (event) => setPreview({ ...preview, readScopeText: String(event.target.value ?? '') }),
+          }),
+          h('div', { style: previewHintStyle(theme) },
+            '一行一个路径：可以读，一个字节都不许改'),
+        ),
+        // 卡上点名的 skill：一行一个。工人会话里有 skill 清单也有 skill 工具，但没人点名
+        // 它不会主动去读——写在这里，派出去的正文里就会多一段叫它先读。
+        h('div', {
+          key: 'skillsBox',
+          style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+        },
+          h('span', { style: previewLabelStyle(theme) }, '点名的 skill'),
+          h('textarea', {
+            rows: previewRows(preview.skillsText, 3),
+            value: preview.skillsText,
+            placeholder: 'coding-skill',
+            style: previewInputStyle(theme),
+            onChange: (event) => setPreview({ ...preview, skillsText: String(event.target.value ?? '') }),
+          }),
+          h('div', { style: previewHintStyle(theme) },
+            '一行一个名字：工人动手前会先读一遍'),
+        ),
+        // 守则：只读。改它会影响所有卡，所以面板上只给看、给滚。
+        h('div', {
+          key: 'rulesBox',
+          style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+        },
+          h('span', { style: previewLabelStyle(theme) }, '工人守则'),
+          rulesText
+            ? h('div', { style: previewReadonlyStyle(theme) }, rulesText)
+            : h('div', { style: previewHintStyle(theme) }, '没有守则文件，这次只发正文和范围'),
+          h('div', { style: previewHintStyle(theme) },
+            '工人守则.md（通用，改它会影响所有卡）'),
+        ),
+      )
     }
 
     // 提取自 Panel（c125）：Panel 的 return 大段，env 同理。
