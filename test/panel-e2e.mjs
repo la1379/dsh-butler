@@ -311,11 +311,17 @@ async function main() {
       .filter((el) => String(el.style.borderLeft || '').startsWith('3px solid ')).length`)
     check('页面上渲染出 2 张卡', cardCount === 2, 'count=' + cardCount)
 
+    // c121 起主线与短期目标各有一个常驻多行框，`document.querySelectorAll('textarea')`
+    // 在页面一加载就不再是 0，也不能用 `querySelector('textarea')` 取「第一个」——
+    // 它取到的是短期目标那条常驻框，字会输进便签里，打回请求永远不发。
+    // 按打回输入条自己的 placeholder 认（唯一一处带「跑偏了」的框）。
+    const REJECT_AREA = 'textarea[placeholder*="跑偏了"]'
+    const rejectAreaCount = `document.querySelectorAll(${JSON.stringify(REJECT_AREA)}).length`
     // —— 3. 打回（c105 修的那条路的真机验证） ——
     const reviewPostsBefore = countRequests('POST', '/butler/api/review')
     const rejectPoint = await centerOfButton('打回', '端到端乙')
     await mouseClick(rejectPoint.x, rejectPoint.y)
-    await waitFor('document.querySelectorAll(\'textarea\').length > 0', '打回输入条摊开')
+    await waitFor(rejectAreaCount + ' > 0', '打回输入条摊开')
     check('点「打回」后输入条摊开（出现 textarea）', true)
     await sleep(250)
     check(
@@ -327,11 +333,11 @@ async function main() {
 
     // 输入原因：真鼠标点进 textarea 聚焦，再用 CDP 的 insertText 输入。
     // 不走「改 .value + 派 input 事件」：React 受控组件认原生 setter，那样写状态不更新。
-    const textareaPoint = await centerOfSelector('textarea')
+    const textareaPoint = await centerOfSelector(REJECT_AREA)
     await mouseClick(textareaPoint.x, textareaPoint.y)
     await send('Input.insertText', { text: rejectReason }, sessionId)
     await sleep(150)
-    const typedValue = await evaluate('document.querySelector(\'textarea\').value')
+    const typedValue = await evaluate('document.querySelector(' + JSON.stringify(REJECT_AREA) + ').value')
     check('原因输入进了输入条', typedValue === rejectReason, 'value=' + JSON.stringify(typedValue))
 
     const confirmPoint = await centerOfButton('确认打回', '端到端乙')

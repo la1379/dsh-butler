@@ -217,7 +217,12 @@ if (HAS_REAL_BOARD) {
   // —— 3. 打回：t47 起不再弹窗。点「打回」只摊本卡输入条，不发请求；
   //       填好点「确认打回」才 post('review', {verdict:'reject', reason})；留空要说一句。
   //       病根：宿主 Electron 的 prompt 是抛异常的桩，原来取返回值那一行一抛，onClick 就断在那儿。
-  const textareas = () => walk(tree).filter((n) => n.type === 'textarea')
+  // c121 起，主线与短期目标各有一个**常驻**多行框（「一句话说清这条线要往哪走」
+  // 「下一条短期目标」）。它们一直挂在树上，不能再拿「页面上有几个 textarea」
+  // 当「打回输入条摊开了」——那是两个概念。这里按 placeholder 认输入条。
+  const PERSISTENT_AREAS = ['下一条短期目标', '一句话说清这条线要往哪走']
+  const textareas = () => walk(tree).filter(
+    (n) => n.type === 'textarea' && !PERSISTENT_AREAS.includes(n.props?.placeholder))
   await render()
   requests.length = 0
   button('打回').props.onClick()

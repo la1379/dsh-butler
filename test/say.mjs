@@ -641,7 +641,10 @@ check('panel.html 里不再有第二套写操作实现', !/api\/(say|abort|revie
   buttonOf('发消息').props.onClick()
   await new Promise((res) => setTimeout(res, 60))
   await renderPanel()
-  const textareasOf = () => nodes().filter((n) => n.type === 'textarea')
+  // c121 起主线与短期目标各有一个常驻多行框，数 textarea 不能当「输入条摊开了」。
+  const PERSISTENT_AREAS = ['下一条短期目标', '一句话说清这条线要往哪走']
+  const textareasOf = () => nodes().filter(
+    (n) => n.type === 'textarea' && !PERSISTENT_AREAS.includes(n.props?.placeholder))
   check('前端：点「发消息」不发 POST（先摊输入条）',
     frontRequests.filter((req) => req.method === 'POST').length === 0,
     JSON.stringify(frontRequests.map((req) => req.method + ' ' + req.url)))

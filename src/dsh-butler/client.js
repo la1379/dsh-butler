@@ -553,6 +553,26 @@ const settleText = (card) => {
       }
     }
 
+    // 写长句的地方（主线、下一条短期目标、短期目标改字）用多行框：
+    // 单行框字一多就只剩一条缝，右边「保存」两个字还被挤成竖排。
+    // 跟 editInputStyle 并列而不是改它——单行的地方（标题、加卡标题）本来就该单行。
+    function editTextareaStyle(theme) {
+      return {
+        width: '100%', padding: '4px 6px', borderRadius: 4, fontSize: 12,
+        fontFamily: SANS, lineHeight: 1.5, resize: 'vertical', minHeight: 0,
+        background: theme.alt, color: theme.text,
+        border: '1px solid ' + theme.accent + '66', outline: 'none',
+        WebkitAppRegion: 'no-drag',
+      }
+    }
+
+    // 多行框该给几行：按草稿字符数估，中文 28 字一行。
+    // 不量 scrollHeight——一次渲染里读 DOM 会让受控组件抖动。
+    // 下限 3 行（空草稿也够看），上限 8 行（再长就滚动，别把半块面板吃掉）。
+    function textareaRows(text) {
+      return Math.min(8, Math.max(3, Math.ceil(String(text ?? '').length / 28)))
+    }
+
     // 12px 下限现在只管正文和卡面：用户坐远了看，10 / 10.5 在 420 宽的窗里就是看不清。
     // 11px 只给标签 / 说明 / 元信息这类短词（见上面 FS_*），靠字重和颜色分层。
     // 提亮以后 muted 已经够 4.5:1，不再靠 opacity 压淡——压淡等于把刚提上来的对比度又还回去，
@@ -973,6 +993,10 @@ const settleText = (card) => {
       // 短期目标便签（c119）：只存草稿，真数据在 board.notes 里。
       // 草稿不落 localStorage——它是动作，不是设置（跟 mainlineDraft 一个口径）。
       const [noteDraft, setNoteDraft] = react.useState('')
+
+      // 短期目标改字（c1xx）：双击文字摊开多行框，形状 { index, text }；null = 没在改。
+      // 跟卡片标题双击编辑一个口径：失焦**不**自动存——点旁边那颗 ✕ 时不该先存一遍。
+      const [noteEdit, setNoteEdit] = react.useState(null)
 
       // 外观（c76）：浮层开关、宽度、透明度。三者都只进 localStorage，
       // 不进 board.json——这是「我这块屏上怎么摆」，不是板子的数据。
@@ -1921,6 +1945,20 @@ const settleText = (card) => {
       const removeNote = async (index) => {
         const next = notesOf(board?.notes).filter((note, at) => at !== index)
         await patchNotes(next, '删掉了')
+      }
+      // 原地改第 index 条的 text。不另起一条路由——跟 addNote / toggleNote / removeNote
+      // 一样，整份 notes 发上去。空文本 trim 完当「取消」：一条空便签留在板上比没有更烦。
+      const editNote = async (index, text) => {
+        const next = String(text ?? '').trim()
+        if (!next) {
+          setNoteEdit(null)
+          return
+        }
+        const ok = await patchNotes(
+          notesOf(board?.notes).map((note, at) => (at === index ? { ...note, text: next } : note)),
+          '改好了',
+        )
+        if (ok) setNoteEdit(null)
       }
 
       // 没拖过就贴右下角；拖过就按记下的坐标。
@@ -3175,15 +3213,19 @@ const settleText = (card) => {
             // 就再也点不进去——用户原话「板子上的长期目标改不了，信息滞后」。
             // 现在 READ_ONLY 只在 !mainlineEdit 时走到，右侧那颗「改」负责进编辑态。
             if (mainlineEdit) {
-              return h('div', { style: { display: 'flex', gap: 5, alignItems: 'center' } },
-                h('input', {
+              // 多行框（c1xx）：单行框字一多就只剩一条缝，右边「保存」两个字还被挤成竖排。
+              // 按钮贴着框底边（flex-end），不再居中浮着。
+              return h('div', { style: { display: 'flex', gap: 5, alignItems: 'flex-end' } },
+                h('textarea', {
                   value: mainlineDraft,
+                  rows: textareaRows(mainlineDraft),
                   autoFocus: true,
                   placeholder: '一句话说清这条线要往哪走',
-                  style: editInputStyle(theme),
+                  style: editTextareaStyle(theme),
                   onChange: (event) => setMainlineDraft(event.target.value),
                   onKeyDown: (event) => {
-                    if (event.key === 'Enter') {
+                    // textarea 里回车是换行——只认 Ctrl+Enter（Mac 上 Cmd+Enter）。
+                    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
                       event.preventDefault()
                       saveMainline()
                     } else if (event.key === 'Escape') {
@@ -3195,9 +3237,9 @@ const settleText = (card) => {
                   },
                 }),
                 h('button', {
-                  title: '存下这句主线',
+                  title: '存下这句主线（Ctrl+Enter）',
                   onClick: saveMainline,
-                  style: editBtnStyle(theme, theme.accent, false),
+                  style: { ...editBtnStyle(theme, theme.accent, false), flex: '0 0 auto', whiteSpace: 'nowrap' },
                 }, '保存'),
               )
             }
@@ -3245,44 +3287,81 @@ const settleText = (card) => {
                 : h('div', {
                     key: '__list',
                     style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT, fontSize: FS_BODY },
-                  }, notes.map((note, index) => h('div', {
-                    key: '__note' + index,
-                    style: { display: 'flex', gap: 6, alignItems: 'flex-start' },
-                  },
-                    h('input', {
-                      type: 'checkbox',
-                      checked: note.done === true,
-                      title: note.done === true ? '点一下恢复成没做完' : '做完就勾上',
-                      onChange: () => toggleNote(index),
-                      style: { marginTop: 2, cursor: 'pointer', WebkitAppRegion: 'no-drag' },
-                    }),
-                    // 做完的划掉、降到次要色，但**留着**——短期目标是「做完一条划一条」，
-                    // 划掉的那条本身就是进度，自动消失等于把做过的活擦掉了。
-                    h('span', {
-                      style: {
-                        flex: '1 1 auto', lineHeight: 1.55, wordBreak: 'break-word',
-                        textDecoration: note.done === true ? 'line-through' : 'none',
-                        color: note.done === true ? theme.muted : theme.text,
-                      },
-                    }, note.text),
-                    h('button', {
-                      title: '删掉这条',
-                      onClick: () => removeNote(index),
-                      style: plainBtnStyle(theme, theme.muted),
-                    }, '✕'),
-                  ))),
-              // 底部加一条：输入框 + 「加」。Enter 提交、Esc 清空（跟主线编辑那一行同一口径）。
+                  }, notes.map((note, index) => {
+                    // 编辑态（c1xx）：双击文字摊开多行框。失焦**不**自动存——点旁边那颗 ✕ 时
+                    // 不该先存一遍，跟卡片标题双击编辑一个口径。✕ 语义不变（还是删掉这条）。
+                    const editing = noteEdit && noteEdit.index === index
+                    const boxStyle = {
+                      flex: '1 1 auto', lineHeight: 1.55, wordBreak: 'break-word',
+                      textDecoration: note.done === true ? 'line-through' : 'none',
+                      color: note.done === true ? theme.muted : theme.text,
+                    }
+                    return h('div', {
+                      key: '__note' + index,
+                      style: { display: 'flex', gap: 6, alignItems: editing ? 'flex-end' : 'flex-start' },
+                    },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: note.done === true,
+                        title: note.done === true ? '点一下恢复成没做完' : '做完就勾上',
+                        onChange: () => toggleNote(index),
+                        style: { marginTop: 2, cursor: 'pointer', WebkitAppRegion: 'no-drag' },
+                      }),
+                      editing
+                        ? h('textarea', {
+                            value: noteEdit.text,
+                            rows: textareaRows(noteEdit.text),
+                            autoFocus: true,
+                            placeholder: '改这条短期目标',
+                            style: editTextareaStyle(theme),
+                            onChange: (event) => setNoteEdit({ index, text: event.target.value }),
+                            onKeyDown: (event) => {
+                              // 回车是换行；只有 Ctrl+Enter（Mac 上 Cmd+Enter）才存。
+                              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                                event.preventDefault()
+                                editNote(index, noteEdit.text)
+                              } else if (event.key === 'Escape') {
+                                event.preventDefault()
+                                setNoteEdit(null)
+                              }
+                            },
+                          })
+                        // 做完的划掉、降到次要色，但**留着**——短期目标是「做完一条划一条」，
+                        // 划掉的那条本身就是进度，自动消失等于把做过的活擦掉了。
+                        // 双击进编辑态（打错一个字不用删掉重打）。
+                        : h('span', {
+                            title: '双击改这条',
+                            onDoubleClick: () => setNoteEdit({ index, text: note.text }),
+                            style: { ...boxStyle, cursor: 'text' },
+                          }, note.text),
+                      editing
+                        ? h('button', {
+                            title: '存下这条（Ctrl+Enter）',
+                            onClick: () => editNote(index, noteEdit.text),
+                            style: { ...editBtnStyle(theme, theme.accent, false), flex: '0 0 auto', whiteSpace: 'nowrap' },
+                          }, '保存')
+                        : null,
+                      h('button', {
+                        title: '删掉这条',
+                        onClick: () => removeNote(index),
+                        style: { ...plainBtnStyle(theme, theme.muted), flex: '0 0 auto' },
+                      }, '✕'),
+                    )
+                  })),
+              // 底部加一条：多行框 + 「加一条」。回车换行、Ctrl+Enter 提交、Esc 清空
+              // （跟主线编辑那一行同一口径）。
               h('div', {
                 key: '__addnote',
-                style: { display: 'flex', gap: 5, alignItems: 'center', marginTop: GAP_BLOCK },
+                style: { display: 'flex', gap: 5, alignItems: 'flex-end', marginTop: GAP_BLOCK },
               },
-                h('input', {
+                h('textarea', {
                   value: noteDraft,
+                  rows: textareaRows(noteDraft),
                   placeholder: '下一条短期目标',
-                  style: editInputStyle(theme),
+                  style: editTextareaStyle(theme),
                   onChange: (event) => setNoteDraft(event.target.value),
                   onKeyDown: (event) => {
-                    if (event.key === 'Enter') {
+                    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
                       event.preventDefault()
                       addNote()
                     } else if (event.key === 'Escape') {
@@ -3296,7 +3375,7 @@ const settleText = (card) => {
                   onClick: addNote,
                   // 不叫「加」：卡片列表底下那颗加卡的按钮就是「加」，两颗同名的话
                   // 测试里 buttonOf('加') 会先撞到这一颗，把加卡那条老断言带歪。
-                  style: plainBtnStyle(theme, theme.accent),
+                  style: { ...plainBtnStyle(theme, theme.accent), flex: '0 0 auto', whiteSpace: 'nowrap' },
                 }, '加一条'),
               ),
             ]
@@ -3625,6 +3704,8 @@ const settleText = (card) => {
 
     exports.apply = apply
     exports.inject = ['connection', 'sessions', 'workspaces']
+    // 纯函数挂出来给 test/panel-html.mjs 直接调（行数按字符数估，不靠渲染）。
+    exports.textareaRows = textareaRows
     return module.exports
   },
 })

@@ -796,8 +796,11 @@ check('bootword 走的是 GET', bootReq?.method === 'GET', String(bootReq?.metho
 check('开机词写进了剪贴板', clipboardWrites.length === 1 && clipboardWrites[0] === BOOTWORD_TEXT,
   JSON.stringify(clipboardWrites))
 check('剪贴板里就是「项目管家」那段', String(clipboardWrites[0] ?? '').includes('项目管家'), String(clipboardWrites[0] ?? '').slice(0, 40))
+// c121 起主线与短期目标各有一个常驻多行框，数 textarea 不能当「全文摊开了」。
+// 开机词全文那个框是**只读**的（防误改），按这个认，不按「页面上有没有 textarea」。
+const bootwordAreas = (list) => list.filter((n) => n.type === 'textarea' && n.props?.readOnly === true)
 check('复制成功后不再摊开全文（剪贴板成了就不占地方）',
-  nodes().filter((n) => n.type === 'textarea').length === 0, '')
+  bootwordAreas(nodes()).length === 0, 'got=' + bootwordAreas(nodes()).length)
 
 // —— 7. 源码结构断言：剪贴板降级三档都在 ——
 check('源码里有 navigator.clipboard 的路子', /navigator\??\.clipboard\??\.writeText/.test(clientSource))
@@ -1040,7 +1043,8 @@ check('开机词走 navigator.clipboard.writeText',
   shellClipboardWrites.length === 1 && shellClipboardWrites[0] === SHELL_BOOTWORD,
   JSON.stringify(shellClipboardWrites))
 await renderShell()
-check('剪贴板成了就不摊全文', shellNodes().filter((n) => n.type === 'textarea').length === 0, '')
+check('剪贴板成了就不摊全文', bootwordAreas(shellNodes()).length === 0,
+  'got=' + bootwordAreas(shellNodes()).length)
 
 // 剪贴板被拒 → 退回手动档：全文摊出来、只读、toast 说清楚
 shellClipboardThrows = true
@@ -1049,7 +1053,7 @@ shellRequests.length = 0
 shellButtons('复制开机词')[0].props.onClick()
 await shellSettle()
 await renderShell()
-const shellAreas = shellNodes().filter((n) => n.type === 'textarea')
+const shellAreas = bootwordAreas(shellNodes())
 check('剪贴板被拒时把开机词全文摊出来', shellAreas.length === 1, 'got=' + shellAreas.length)
 check('摊出来的就是开机词全文', shellAreas[0]?.props?.value === SHELL_BOOTWORD,
   JSON.stringify(String(shellAreas[0]?.props?.value ?? '').slice(0, 24)))

@@ -2088,7 +2088,8 @@ check('「填主线」紧挨在提示右边（同一个 flex 行的第 2 颗子�
 })())))
 
 await act(() => buttonOf('填主线').props.onClick())
-const mainlineInput = () => nodes().find((n) => n.type === 'input' && n.props?.placeholder === '一句话说清这条线要往哪走')
+// 主线编辑态现在是一个多行 textarea（单行 input 会在长句上横着截断、按钮被挤成竖排）。
+const mainlineInput = () => nodes().find((n) => n.type === 'textarea' && n.props?.placeholder === '一句话说清这条线要往哪走')
 check('点「填主线」摊出输入框', mainlineInput() !== undefined)
 check('摊成输入框后提示句收起（只读态让位）', !text(tree).includes(MAINLINE_SECTION))
 check('输入框旁边有「保存」', buttonCount('保存') === 1, 'got=' + buttonCount('保存'))
@@ -2642,9 +2643,9 @@ await paint()
 
   const mainlineCard = () => nodes().find((n) => n.props?.key === 'mainlinecard')
   const noteCard = () => nodes().find((n) => n.props?.key === 'notecard')
-  const mainlineInput = () => nodes().find((n) => n.type === 'input'
+  const mainlineInput = () => nodes().find((n) => n.type === 'textarea'
     && n.props?.placeholder === '一句话说清这条线要往哪走')
-  const noteInput = () => nodes().find((n) => n.type === 'input'
+  const noteInput = () => nodes().find((n) => n.type === 'textarea'
     && n.props?.placeholder === '下一条短期目标')
   // 每条便签那一行：key 是 '__note' + 下标（底部的加一行是 '__addnote'，不以 '__note' 开头）。
   const noteRows = () => walk(noteCard()).filter((n) => String(n.props?.key ?? '').startsWith('__note'))
@@ -2857,14 +2858,14 @@ await paint()
     noteRows().length === 1 && noteCheckbox(noteRows()[0])?.props?.checked === true,
     JSON.stringify(noteRows().map((r) => text(noteTextSpan(r)))))
 
-  // —— 7) 加一条：回车提交，body 里 notes 是完整数组（老的 + 新的） ——
+  // —— 7) 加一条：Ctrl+Enter 提交，body 里 notes 是完整数组（老的 + 新的） ——
   requests.length = 0
   await act(() => fire(noteInput(), 'onChange', { target: { value: '第三条，回车加进去' } }))
   check('输入框的值跟上了', noteInput()?.props?.value === '第三条，回车加进去',
     JSON.stringify(noteInput()?.props?.value))
-  await act(() => fire(noteInput(), 'onKeyDown', { key: 'Enter', preventDefault() {} }))
+  await act(() => fire(noteInput(), 'onKeyDown', { key: 'Enter', ctrlKey: true, preventDefault() {} }))
   const addBody = lastPost('board')?.body
-  check('回车加一条：POST board 的 notes 是完整数组（1 条旧的 + 1 条新的）',
+  check('Ctrl+Enter 加一条：POST board 的 notes 是完整数组（1 条旧的 + 1 条新的）',
     Array.isArray(addBody?.notes) && addBody.notes.length === 2
     && addBody.notes[0].text === '再补主线入口'
     && addBody.notes[1].text === '第三条，回车加进去'
@@ -2880,6 +2881,182 @@ await paint()
   check('便签输入框按 Esc：草稿清空、一个请求都不发',
     noteInput()?.props?.value === '' && requests.length === 0,
     JSON.stringify({ value: noteInput()?.props?.value, req: requests.map((r) => r.url) }))
+
+  // 收尾：把假板还原，后面的收尾断言看的是原板。
+  board.mainline = '把缺口补上'
+  delete board.notes
+  stateStub = null
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+}
+
+// ————————————————————————————————————————————————
+// 二十四、写长句的两处改成多行 textarea + 便签能改了（c1xx）
+// ————————————————————————————————————————————————
+// 用户现场（2026-12-13）：主线写成 143 字之后点「改」，出来的是一个单行框，字被横着截断，
+// 右边「保存」两个字被挤成竖排。原话「修改的时候，预览只有一行，可读性很差，不便操作」。
+// 短期目标那条「下一条短期目标」同理。另一半是「短期目标加了后无法编辑只能删除」。
+//
+// 这一节查的顺序还是从入口到落盘：
+//   行数纯函数 → 主线框是 textarea → Enter 不存 / Ctrl+Enter 才存 → 按钮不竖排
+//   → 便签输入框同一套 → 双击文字进编辑态 → Esc 撤 / Ctrl+Enter 存 / 空文本当取消。
+{
+  globalThis.window.__BUTLER_STANDALONE__ = true
+  board.cards = savedCardsOwned
+  board.mainline = '把缺口补上'
+  board.notes = [
+    { text: '先把面板的便签做出来', done: false },
+    { text: '再补主线入口', done: false },
+  ]
+  stateStub = null
+  storage.set('dsh-butler:status', 'all')
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+
+  const fire = (node, prop, arg) => (
+    node && typeof node.props?.[prop] === 'function' ? node.props[prop](arg) : undefined
+  )
+  const mainlineBox = () => nodes().find((n) => n.props?.placeholder === '一句话说清这条线要往哪走')
+  const noteBox = () => nodes().find((n) => n.props?.placeholder === '下一条短期目标')
+  const noteCard = () => nodes().find((n) => n.props?.key === 'notecard')
+  const noteRows = () => walk(noteCard()).filter((n) => String(n.props?.key ?? '').startsWith('__note'))
+  const noteTextSpan = (row) => walk(row).find((n) => n.type === 'span')
+  const noteEditBox = (row) => walk(row).find((n) => n.type === 'textarea')
+  const noteDeleteBtn = (row) => walk(row).find((n) => n.type === 'button' && text(n) === '✕')
+  const posts = () => postTo('board').length
+  const keyEvt = (key, mods = {}) => ({ key, preventDefault() {}, ...mods })
+  const LONG = '一'.repeat(143)
+
+  // —— 1) 行数纯函数：143 字的主线至少 5 行（直接调函数，不靠渲染） ——
+  check('行数纯函数在工厂出口上，测试能直接调', typeof mod.textareaRows === 'function',
+    'typeof=' + typeof mod.textareaRows)
+  check('143 字的主线算出来 ≥ 5 行（单行框就是这个病根）',
+    typeof mod.textareaRows === 'function' && mod.textareaRows(LONG) >= 5,
+    'rows=' + String(mod.textareaRows?.(LONG)))
+  check('行数纯函数有上下限：空草稿 3 行、极长草稿封顶 8 行',
+    mod.textareaRows?.('') === 3 && mod.textareaRows?.('一'.repeat(5000)) === 8,
+    JSON.stringify({ empty: mod.textareaRows?.(''), huge: mod.textareaRows?.('一'.repeat(5000)) }))
+
+  // —— 2) 主线编辑态：框是 textarea，Enter 换行、Ctrl+Enter 才存 ——
+  await act(() => fire(buttonOf('改'), 'onClick'))
+  check('主线编辑态的框是 textarea（不是单行 input）',
+    mainlineBox()?.type === 'textarea'
+    && !nodes().some((n) => n.type === 'input' && n.props?.placeholder === '一句话说清这条线要往哪走'),
+    JSON.stringify({ type: mainlineBox()?.type }))
+  check('编辑态的容器 alignItems 是 flex-end（按钮贴框底，不浮在中间）', (() => {
+    const box = mainlineBox()
+    const row = box ? parentOf(box) : undefined
+    return row?.props?.style?.alignItems === 'flex-end'
+  })(), JSON.stringify(parentOf(mainlineBox())?.props?.style))
+  check('两颗按钮不许被压成竖排（style 里有 whiteSpace:nowrap 或 flex:0 0 auto）', (() => {
+    const save = buttonOf('保存')?.props?.style ?? {}
+    const add = buttonOf('加一条')?.props?.style ?? {}
+    const ok = (s) => s.whiteSpace === 'nowrap' || s.flex === '0 0 auto'
+    return ok(save) && ok(add)
+  })(), JSON.stringify({
+    save: buttonOf('保存')?.props?.style, add: buttonOf('加一条')?.props?.style,
+  }))
+
+  await act(() => fire(mainlineBox(), 'onChange', { target: { value: LONG } }))
+  check('主线框的 rows 跟纯函数算出来的一致（长草稿自动多行，不靠测 DOM）',
+    Number(mainlineBox()?.props?.rows) === mod.textareaRows?.(LONG),
+    JSON.stringify({ rows: mainlineBox()?.props?.rows, want: mod.textareaRows?.(LONG) }))
+
+  requests.length = 0
+  await act(() => fire(mainlineBox(), 'onKeyDown', keyEvt('Enter')))
+  check('主线框按 Enter 不保存（textarea 里回车是换行），POST 0 次',
+    posts() === 0 && mainlineBox() !== undefined,
+    JSON.stringify({ posts: posts(), open: mainlineBox() !== undefined }))
+
+  requests.length = 0
+  await act(async () => { board.mainline = LONG; await fire(mainlineBox(), 'onKeyDown', keyEvt('Enter', { ctrlKey: true })) })
+  check('主线框按 Ctrl+Enter 才保存：POST 一次，body 里只有 mainline',
+    posts() === 1 && lastPost('board')?.body?.mainline === LONG
+    && lastPost('board')?.body?.cards === undefined,
+    JSON.stringify({ posts: posts(), body: lastPost('board')?.body }))
+
+  // Mac 上是 Cmd+Enter（metaKey），同一颗键两种改法都得存。
+  await act(() => fire(buttonOf('改'), 'onClick'))
+  requests.length = 0
+  await act(async () => { await fire(mainlineBox(), 'onKeyDown', keyEvt('Enter', { metaKey: true })) })
+  check('主线框按 Cmd+Enter（metaKey）也保存', posts() === 1, 'posts=' + posts())
+
+  // —— 3) 短期目标新增行：同一套（textarea + Ctrl+Enter） ——
+  board.mainline = '把缺口补上'
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  check('「下一条短期目标」也是 textarea', noteBox()?.type === 'textarea',
+    JSON.stringify({ type: noteBox()?.type }))
+  await act(() => fire(noteBox(), 'onChange', { target: { value: '第三条' } }))
+  requests.length = 0
+  await act(() => fire(noteBox(), 'onKeyDown', keyEvt('Enter')))
+  check('便签输入框按 Enter 不提交，POST 0 次',
+    posts() === 0 && noteBox()?.props?.value === '第三条',
+    JSON.stringify({ posts: posts(), value: noteBox()?.props?.value }))
+  await act(() => fire(noteBox(), 'onKeyDown', keyEvt('Enter', { ctrlKey: true })))
+  check('便签输入框按 Ctrl+Enter 才提交，POST 一次',
+    posts() === 1 && lastPost('board')?.body?.notes?.at(-1)?.text === '第三条',
+    JSON.stringify({ posts: posts(), notes: lastPost('board')?.body?.notes }))
+  board.notes = lastPost('board').body.notes
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+
+  // —— 4) 便签能改了：双击文字进编辑态 ——
+  check('每条便签的文字节点带 onDoubleClick（没有编辑入口就只能删了重打）',
+    noteRows().length > 0 && noteRows().every((r) => typeof noteTextSpan(r)?.props?.onDoubleClick === 'function'),
+    JSON.stringify(noteRows().map((r) => typeof noteTextSpan(r)?.props?.onDoubleClick)))
+
+  await act(() => fire(noteTextSpan(noteRows()[0]), 'onDoubleClick'))
+  check('双击文字进编辑态：那一行出现 textarea，value 等于原文',
+    noteEditBox(noteRows()[0])?.props?.value === '先把面板的便签做出来',
+    JSON.stringify(noteEditBox(noteRows()[0])?.props?.value))
+  check('编辑态那一行：✕ 还在（语义不变，仍是删掉这条），另挂一颗「保存」',
+    noteDeleteBtn(noteRows()[0]) !== undefined
+    && walk(noteRows()[0]).some((n) => n.type === 'button' && text(n) === '保存'),
+    JSON.stringify(walk(noteRows()[0]).filter((n) => n.type === 'button').map(text)))
+  check('编辑态不挂 onBlur 自动存（点 ✕ 时不该先存一遍）',
+    noteEditBox(noteRows()[0])?.props?.onBlur === undefined,
+    JSON.stringify(Object.keys(noteEditBox(noteRows()[0])?.props ?? {})))
+
+  // —— 5) Esc 撤：一个字节都不发，文本回到原文 ——
+  await act(() => fire(noteEditBox(noteRows()[0]), 'onChange', { target: { value: '改过的第一条' } }))
+  requests.length = 0
+  await act(() => fire(noteEditBox(noteRows()[0]), 'onKeyDown', keyEvt('Escape')))
+  check('便签编辑态按 Esc：POST 0 次，文本回到原文',
+    posts() === 0 && noteEditBox(noteRows()[0]) === undefined
+    && text(noteTextSpan(noteRows()[0])) === '先把面板的便签做出来',
+    JSON.stringify({ posts: posts(), text: text(noteTextSpan(noteRows()[0])) }))
+
+  // —— 6) Ctrl+Enter 存：POST 一次，body 里那条 notes 的 text 是新值 ——
+  await act(() => fire(noteTextSpan(noteRows()[0]), 'onDoubleClick'))
+  await act(() => fire(noteEditBox(noteRows()[0]), 'onChange', { target: { value: '改过的第一条' } }))
+  requests.length = 0
+  await act(() => fire(noteEditBox(noteRows()[0]), 'onKeyDown', keyEvt('Enter', { ctrlKey: true })))
+  const editBody = lastPost('board')?.body
+  check('便签编辑态按 Ctrl+Enter：POST 一次，body 里第 1 条的 text 是新值、其余不动',
+    posts() === 1 && editBody?.notes?.[0]?.text === '改过的第一条'
+    && editBody?.notes?.[1]?.text === '再补主线入口' && editBody?.notes?.[0]?.done === false,
+    JSON.stringify({ posts: posts(), notes: editBody?.notes }))
+  check('存完退出编辑态（不留在编辑态里让人以为没存上）',
+    noteEditBox(noteRows()[0]) === undefined, JSON.stringify(noteRows().map((r) => noteEditBox(r) !== undefined)))
+
+  // —— 7) 空文本当取消：trim 完是空就不写盘（空便签留在板上比没有更烦） ——
+  board.notes = editBody.notes
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+  await act(() => fire(noteTextSpan(noteRows()[0]), 'onDoubleClick'))
+  await act(() => fire(noteEditBox(noteRows()[0]), 'onChange', { target: { value: '   ' } }))
+  requests.length = 0
+  await act(() => fire(noteEditBox(noteRows()[0]), 'onKeyDown', keyEvt('Enter', { ctrlKey: true })))
+  check('空文本存不进去：POST 0 次，退出编辑态、原文不动',
+    posts() === 0 && noteEditBox(noteRows()[0]) === undefined
+    && text(noteTextSpan(noteRows()[0])) === '改过的第一条',
+    JSON.stringify({ posts: posts(), text: text(noteTextSpan(noteRows()[0])) }))
 
   // 收尾：把假板还原，后面的收尾断言看的是原板。
   board.mainline = '把缺口补上'
