@@ -2390,6 +2390,39 @@ const modelRow = () => rowOfTitle('要派出去的模型卡')
 const modelSelect = () => walk(modelRow()).find((n) => n.type === 'select'
   && String(n.props?.title ?? '').includes('这一次派卡用哪个模型'))
 const optionNodes = (node) => (node ? walk(node).filter((n) => n.type === 'option') : [])
+
+// —— 预设/模型默认折叠（c123，用户 2026-12-14：「这段一般用不到，设定一下默认折叠」）——
+const optsToggle = () => walk(modelRow()).find((n) => n.props?.key === 'dispatchOptsToggle')
+const optsBody = () => walk(modelRow()).find((n) => n.props?.key === 'dispatchOptsBody')
+const presetSelect = () => walk(modelRow()).find((n) => n.type === 'select'
+  && String(n.props?.title ?? '').includes('哪个 agent 预设'))
+check('默认收起：摊开第一眼看不到预设下拉（这段一般用不到）',
+  presetSelect() === undefined, JSON.stringify(walk(modelRow()).filter((n) => n.type === 'select').map((n) => n.props?.title)))
+check('默认收起：也看不到模型下拉',
+  modelSelect() === undefined, JSON.stringify(walk(modelRow()).filter((n) => n.type === 'select').map((n) => n.props?.title)))
+check('默认收起：两块的下拉都不渲染进树（不是 display:none 藏起来）',
+  optsBody() === undefined, String(optsBody()))
+check('收起时留一颗明确的开关（不然用户以为功能被删了）',
+  optsToggle() !== undefined && text(optsToggle()).includes('预设和模型'), JSON.stringify(text(optsToggle())))
+check('收起时开关自己说清「跟宿主默认」（不摊开也不会误派成别的预设）',
+  text(optsToggle()).includes('跟宿主默认'), JSON.stringify(text(optsToggle())))
+check('收起时没选东西就不补一行「预设 默认 · 模型 默认」（那是噪声）',
+  walk(modelRow()).find((n) => n.props?.key === 'dispatchOptsSummary') === undefined,
+  JSON.stringify(text(optsToggle())))
+// 用户原话「小字内容没必要写吧」：那两句说明一并删了，别再加回来。
+check('那两句小字说明没了（「改完会存进卡里」「只对这一次生效」都不许出现在审阅区）',
+  !text(modelRow()).includes('改完会存进卡里') && !text(modelRow()).includes('只对这一次生效'),
+  JSON.stringify(text(modelRow()).slice(-300)))
+
+// 摊开之后才看得到两块，下面的断言都在摊开态里跑。
+await act(() => optsToggle().props.onClick())
+check('点开关摊出预设下拉（摊开之后才渲染）', presetSelect() !== undefined,
+  JSON.stringify(walk(modelRow()).filter((n) => n.type === 'select').map((n) => n.props?.title)))
+check('摊开后开关文案翻成「收起预设和模型」',
+  text(optsToggle()).includes('收起预设和模型'), JSON.stringify(text(optsToggle())))
+check('摊开之后那两句小字说明也不许冒出来（删就是删，不是藏）',
+  !text(modelRow()).includes('改完会存进卡里') && !text(modelRow()).includes('只对这一次生效'),
+  JSON.stringify(text(modelRow()).slice(-400)))
 check('审阅区里有模型下拉（派卡那一刻能选，c115）', modelSelect() !== undefined,
   JSON.stringify(walk(modelRow()).filter((n) => n.type === 'select').map((n) => n.props?.title)))
 check('模型下拉第一项是「（跟宿主默认）」，值是空串',
@@ -2404,8 +2437,6 @@ check('选项的值是 provider/model（宿主要的那串）',
   optionNodes(modelSelect()).map((n) => String(n.props?.value ?? '')).join(',')
     === ',buddy/glm-5.4,buddy/deepseek-v4.1-flash,llamacpp/qwen3-8b',
   JSON.stringify(optionNodes(modelSelect()).map((n) => n.props?.value)))
-check('下拉下面说清「只对这一次生效，不存进卡里」',
-  text(modelRow()).includes('只对这一次生效，不存进卡里'))
 
 // 不选（跟宿主默认）：dispatch body 里一个 model 键都不该有（跟老行为逐字节一样）。
 requests.length = 0
@@ -2470,6 +2501,10 @@ await paint()
   await bootModelBoard()
   requests.length = 0
   await act(() => dispatchBtnOf(rowOfTitle('要派出去的模型卡')).props.onClick())
+  // 预设/模型两块从 c123 起默认收起，所以本节先摊开再量几何——
+  // 这一节查的是「摊开之后排得对不对」，收起态由上面那组 c123 断言单独守着。
+  await act(() => walk(rowOfTitle('要派出去的模型卡'))
+    .find((n) => n.props?.key === 'dispatchOptsToggle').props.onClick())
   const geoRow = () => rowOfTitle('要派出去的模型卡')
   const previewBox = () => walk(geoRow()).find((n) => n.props?.key === 'preview')
   // 一切都在审阅区**里面**找：卡面自己也有一个 key='meta'（状态/模型那一行），

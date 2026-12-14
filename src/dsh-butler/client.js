@@ -949,6 +949,11 @@ const settleText = (card) => {
       // 后两个是正文/范围的草稿：改了不立刻写盘，点通过才存进卡里。
       const [preview, setPreview] = react.useState(null)
       const [previewLoading, setPreviewLoading] = react.useState('')
+      // 审阅区里「预设 / 模型」那两块摊不摊开（c123，用户 2026-12-14 点名）。
+      // 默认收起：绝大多数派卡都跟宿主的默认预设和模型走，两块下拉摊在首屏
+      // 会切走约 200px，把正文和范围（真正每次都要看的那两个）挤下去。
+      // 只存内存：这是「这次摊不摊」，不是设置，每开一次审阅区都从收起开始。
+      const [dispatchOptsOpen, setDispatchOptsOpen] = react.useState(false)
 
       // 卡内联输入条（t47）：宿主 Electron 里的 prompt 是个直接抛
       // 「prompt() is not supported.」的桩，于是「打回」「发消息」两处
@@ -2557,6 +2562,29 @@ const settleText = (card) => {
             const draftBody = String(preview.body ?? '')
             const canGo = draftBody.trim().length > 0
             const blocked = !canGo || previewLoading === card.id
+            // 预设与模型收起后，那行开关必须自己带出「现在选的是什么」——
+            // 否则人摊都不摊就点派卡，派完才发现用的是别的预设。
+            // 空串 = 跟宿主默认走，不啰嗦。
+            const presetNow = String(preview.agentPreset ?? '')
+            const modelNow = String(preview.model ?? '')
+            const dispatchOptsSummary = [
+              presetNow ? '预设 ' + presetNow : '',
+              modelNow ? '模型 ' + modelNow : '',
+            ].filter(Boolean).join(' · ')
+            // 三条警告不跟着收起：它们说的都是「这一趟会失败或会静默降级」，
+            // 藏进折叠块里等于没说。收起状态下人只看得见这行。
+            // 后两条摊开之后块里本来就有同一句，别再重复一遍。
+            const presetMissing = Boolean(presetNow) && !presetsError
+              && !presetList.some((item) => item.id === presetNow)
+            const dispatchOptsWarning = presetMissing
+              ? '卡上写的预设 ' + presetNow + ' 不在宿主的清单里，派出去会报错'
+              : (dispatchOptsOpen
+                ? ''
+                : (presetsError
+                  ? '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话'
+                  : (modelCatalogError
+                    ? '宿主没给模型清单（' + modelCatalogError + '），这次按宿主默认模型跑'
+                    : '')))
             return h('div', { key: 'preview', style: previewWrapStyle(theme) },
               // 右上角：两颗按钮钉在这张卡的角上（c116，治 a2）。
               // 以前它们在首行的行尾，靠 marginLeft: 'auto' 推过去——那是「这一行」的
@@ -2632,104 +2660,141 @@ const settleText = (card) => {
                   title: '这张卡派出去会用这个权限档',
                 }, preview.permission ? '权限 ' + preview.permission : '权限 不设'),
               ),
-              // 预设：这次用哪个 agent 预设建会话。改它会随正文一起存回卡里
-              // （跟正文/范围同级：是这张卡的规格），所以下面写了「改完会存进卡里」。
-              // 宿主没有 agentPresets 服务时整块换成一句说明，下拉不出现——
-              // 给一个空的、点了没反应的下拉比明说「这个宿主认不了预设」更糟。
+              // 预设 / 模型收进一行开关（c123，用户 2026-12-14 点名「这段一般用不到，
+              // 默认折叠」。原话还有一句「小字内容没必要写吧」——那两句说明
+              // （「改完会存进卡里」「只对这一次生效…」）一并删了，不再设 hint）。
               //
-              // 标签一律在控件上方、hint 在最下面（c116，治 a3）：以前预设/模型是
-              // 「标签 + 控件同行」，四个输入框却是「控件 + 说明在下」，同屏两种顺序，
-              // 读的人分不清哪句话在说哪个框。
+              // 为什么敢收：绝大多数派卡都跟宿主的默认预设和模型走，两块下拉摊在首屏
+              // 会切走约 200px，把正文和范围（真正每次都要看的那两个）挤下去。
+              // 收起时那行必须自己带出「现在选的是什么」，否则摊都不摊就派卡，
+              // 派完才发现用的是别的预设。三条警告也不跟着收起——藏进折叠块等于没说。
               h('div', {
-                key: 'presetBox',
+                key: 'dispatchOpts',
                 style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
               },
-                h('span', { style: previewLabelStyle(theme) }, '预设'),
                 h('div', {
                   style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
                 },
-                  presetsError
-                    ? h('span', { style: previewHintStyle(theme) },
-                        '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话')
-                    : h('select', {
-                        value: String(preview.agentPreset ?? ''),
-                        title: '这张卡派出去用哪个 agent 预设；不选就是宿主默认预设',
-                        style: {
-                          padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
-                          fontFamily: MONO, background: theme.alt, color: theme.text,
-                          border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
-                          maxWidth: '100%',
-                        },
-                        onChange: (event) => setPreview({ ...preview, agentPreset: String(event.target.value ?? '') }),
-                      },
-                        h('option', { value: '', key: 'auto' }, '（不指定，用宿主默认）'),
-                        presetList.map((item) => h('option', {
-                          key: 'preset-' + item.id,
-                          value: item.id,
-                          // broken 的项不给选：选了建会话会被宿主拒，那不是「一个选项」。
-                          disabled: item.broken === true,
-                          title: item.broken === true
-                            ? '这个预设现在是坏的，选了也建不出会话'
-                            : (item.description || item.name || item.id),
-                        }, item.broken === true
-                          ? item.id + '（坏了）'
-                          : (item.name ? item.id + ' · ' + item.name : item.id))),
-                      ),
-                  // 卡上写的预设不在清单里（宿主删了/改了名）：如实说出来，别静默显示成默认。
-                  String(preview.agentPreset ?? '') && !presetsError
-                    && !presetList.some((item) => item.id === String(preview.agentPreset ?? ''))
-                    ? h('span', { style: { fontSize: FS_HINT, fontFamily: SANS, color: theme.blocked } },
-                        '卡上写的 ' + preview.agentPreset + ' 不在宿主的清单里，派出去会报错')
+                  h('button', {
+                    key: 'dispatchOptsToggle',
+                    title: dispatchOptsOpen
+                      ? '收起预设和模型，这几行省下来给正文'
+                      : '这次派卡想指定预设或模型？摊开来选（不摊就是宿主默认）',
+                    onClick: () => setDispatchOptsOpen((prev) => !prev),
+                    style: {
+                      padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
+                      background: dispatchOptsOpen ? theme.accent + '22' : 'transparent',
+                      color: dispatchOptsOpen ? theme.accent : theme.muted,
+                      fontSize: FS_HINT, fontFamily: SANS,
+                      border: '1px solid ' + (dispatchOptsOpen ? theme.accent + '88' : theme.border),
+                      WebkitAppRegion: 'no-drag',
+                    },
+                  }, (dispatchOptsOpen ? '收起预设和模型' : '预设和模型') + (dispatchOptsOpen ? '' : ' · 跟宿主默认')),
+                  // 只有「选过东西」或者「有警告」的时候才补一句——没选就是跟着宿主默认走，
+                  // 再写一行「预设 默认 · 模型 默认」纯属噪声。
+                  dispatchOptsSummary
+                    ? h('span', {
+                        key: 'dispatchOptsSummary',
+                        style: { fontSize: FS_HINT, fontFamily: MONO, color: theme.accent },
+                        title: '收起后这两项照样生效',
+                      }, dispatchOptsSummary)
+                    : null,
+                  dispatchOptsWarning
+                    ? h('span', {
+                        key: 'dispatchOptsWarning',
+                        style: { fontSize: FS_HINT, fontFamily: SANS, color: theme.blocked },
+                      }, dispatchOptsWarning)
                     : null,
                 ),
-                h('div', { style: previewHintStyle(theme) },
-                  '改完会存进卡里（跟正文、范围一起）'),
-              ),
-              // 模型（c115）：跟预设**不一样**——它只对这一次派卡生效，不写回卡。
-              // 理由：模型是环境属性（宿主的模型清单会变、用户随时在切），卡是任务属性，
-              // 把两者焊死，切默认模型时这张卡就会被插件否认成「说好的模型没了」。
-              // 所以默认项叫「跟宿主默认」，选了才带 model 出去。
-              h('div', {
-                key: 'modelBox',
-                style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
-              },
-                h('span', { style: previewLabelStyle(theme) }, '模型'),
-                h('div', {
-                  style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
+                dispatchOptsOpen ? h('div', {
+                  key: 'dispatchOptsBody',
+                  style: { display: 'flex', flexDirection: 'column', gap: GAP_BLOCK },
                 },
-                  modelCatalogError || modelCatalog.length === 0
-                    ? h('span', { style: previewHintStyle(theme) },
-                        '宿主没给模型清单'
-                        + (modelCatalogError ? '（' + modelCatalogError + '）' : '')
-                        + '，这次按宿主默认模型跑')
-                    : h('select', {
-                        value: String(preview.model ?? ''),
-                        title: '这一次派卡用哪个模型；不选就是跟宿主的默认模型走',
-                        style: {
-                          padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
-                          fontFamily: MONO, background: theme.alt, color: theme.text,
-                          border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
-                          maxWidth: '100%',
-                        },
-                        onChange: (event) => setPreview({ ...preview, model: String(event.target.value ?? '') }),
-                      },
-                        h('option', { value: '', key: 'auto' }, '（跟宿主默认）'),
-                        // 按 provider 分组：provider/model 才是宿主要的那串，光 model 名会撞。
-                        modelCatalog.map((provider) => h('optgroup', {
-                          key: 'prov-' + provider.id,
-                          label: provider.name || provider.id,
-                        }, (Array.isArray(provider.models) ? provider.models : []).map((item) => h('option', {
-                          key: 'model-' + provider.id + '-' + item.id,
-                          value: provider.id + '/' + item.id,
-                          title: provider.id + '/' + item.id,
-                        }, item.name && item.name !== item.id
-                          ? item.id + ' · ' + item.name
-                          : item.id)))),
-                      ),
-                ),
-                h('div', { style: previewHintStyle(theme) },
-                  '只对这一次生效，不存进卡里；派完会把这个会话换成这个模型，'
-                  + '宿主的默认模型派完就还原'),
+                  // 预设：这次用哪个 agent 预设建会话。改它会随正文一起存回卡里
+                  // （跟正文/范围同级：是这张卡的规格）。
+                  // 宿主没有 agentPresets 服务时整块换成一句说明，下拉不出现——
+                  // 给一个空的、点了没反应的下拉比明说「这个宿主认不了预设」更糟。
+                  h('div', {
+                    key: 'presetBox',
+                    style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+                  },
+                    h('span', { style: previewLabelStyle(theme) }, '预设'),
+                    h('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
+                    },
+                      presetsError
+                        ? h('span', { style: previewHintStyle(theme) },
+                            '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话')
+                        : h('select', {
+                            value: String(preview.agentPreset ?? ''),
+                            title: '这张卡派出去用哪个 agent 预设；不选就是宿主默认预设',
+                            style: {
+                              padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
+                              fontFamily: MONO, background: theme.alt, color: theme.text,
+                              border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
+                              maxWidth: '100%',
+                            },
+                            onChange: (event) => setPreview({ ...preview, agentPreset: String(event.target.value ?? '') }),
+                          },
+                            h('option', { value: '', key: 'auto' }, '（不指定，用宿主默认）'),
+                            presetList.map((item) => h('option', {
+                              key: 'preset-' + item.id,
+                              value: item.id,
+                              // broken 的项不给选：选了建会话会被宿主拒，那不是「一个选项」。
+                              disabled: item.broken === true,
+                              title: item.broken === true
+                                ? '这个预设现在是坏的，选了也建不出会话'
+                                : (item.description || item.name || item.id),
+                            }, item.broken === true
+                              ? item.id + '（坏了）'
+                              : (item.name ? item.id + ' · ' + item.name : item.id))),
+                          ),
+                    ),
+                  ),
+                  // 模型（c115）：跟预设**不一样**——它只对这一次派卡生效，不写回卡。
+                  // 理由：模型是环境属性（宿主的模型清单会变、用户随时在切），卡是任务属性，
+                  // 把两者焊死，切默认模型时这张卡就会被插件否认成「说好的模型没了」。
+                  // 所以默认项叫「跟宿主默认」，选了才带 model 出去。
+                  h('div', {
+                    key: 'modelBox',
+                    style: { display: 'flex', flexDirection: 'column', gap: GAP_TIGHT },
+                  },
+                    h('span', { style: previewLabelStyle(theme) }, '模型'),
+                    h('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT, flexWrap: 'wrap' },
+                    },
+                      modelCatalogError || modelCatalog.length === 0
+                        ? h('span', { style: previewHintStyle(theme) },
+                            '宿主没给模型清单'
+                            + (modelCatalogError ? '（' + modelCatalogError + '）' : '')
+                            + '，这次按宿主默认模型跑')
+                        : h('select', {
+                            value: String(preview.model ?? ''),
+                            title: '这一次派卡用哪个模型；不选就是跟宿主的默认模型走',
+                            style: {
+                              padding: '2px 6px', borderRadius: 4, fontSize: FS_BODY,
+                              fontFamily: MONO, background: theme.alt, color: theme.text,
+                              border: '1px solid ' + theme.border, WebkitAppRegion: 'no-drag',
+                              maxWidth: '100%',
+                            },
+                            onChange: (event) => setPreview({ ...preview, model: String(event.target.value ?? '') }),
+                          },
+                            h('option', { value: '', key: 'auto' }, '（跟宿主默认）'),
+                            // 按 provider 分组：provider/model 才是宿主要的那串，光 model 名会撞。
+                            modelCatalog.map((provider) => h('optgroup', {
+                              key: 'prov-' + provider.id,
+                              label: provider.name || provider.id,
+                            }, (Array.isArray(provider.models) ? provider.models : []).map((item) => h('option', {
+                              key: 'model-' + provider.id + '-' + item.id,
+                              value: provider.id + '/' + item.id,
+                              title: provider.id + '/' + item.id,
+                            }, item.name && item.name !== item.id
+                              ? item.id + ' · ' + item.name
+                              : item.id)))),
+                          ),
+                    ),
+                  ),
+                ) : null,
               ),
               // 卡正文：能改。标签 → 框 → hint 三段，四个框一律这个顺序（c116，治 a3）。
               // 空正文时框里只放一句短提示，兜底原文单独一行放框下面——
