@@ -2197,33 +2197,40 @@ const settleText = (card) => {
             ]
           })())),
 
+          // c122：标题拆成两行——第一行只放卡数 · 在跑数，模型串下沉成第二行。
+          // 以前三样挤一条 flex 行，模型串被 overflow/ellipsis 掐成「c120…」。
           section([
-            h('span', { key: '__livecount' }, '卡片 ' + liveCards.length + ' 张'),
-            // 收起时胶囊上那个「在跑 N」，展开后在这里也能看见（2026-12-07 改）：
-            // 同一个口径、同一个数，用户能当场核对，不用猜胶囊上的数是怎么来的。
-            h('span', { key: '__sep', style: { color: theme.muted, fontWeight: 400, opacity: 0.5 } }, '·'),
-            h('span', {
-              key: '__runningcount',
-              title: '此刻真在跑的会话数（解会话日志判出来的，不是按卡的状态数的）',
-              style: {
-                color: runningTotal > 0 ? theme.accent : theme.muted,
-                fontWeight: 400, letterSpacing: 0.2,
-              },
-            }, runningTotal > 0 ? '在跑 ' + runningTotal + ' 个' : '空闲'),
+            [
+              h('span', { key: '__livecount' }, '卡片 ' + liveCards.length + ' 张'),
+              // 收起时胶囊上那个「在跑 N」，展开后在这里也能看见（2026-12-07 改）：
+              // 同一个口径、同一个数，用户能当场核对，不用猜胶囊上的数是怎么来的。
+              h('span', { key: '__sep', style: { color: theme.muted, fontWeight: 400, opacity: 0.5 } }, '·'),
+              h('span', {
+                key: '__runningcount',
+                title: '此刻真在跑的会话数（解会话日志判出来的，不是按卡的状态数的）',
+                style: {
+                  color: runningTotal > 0 ? theme.accent : theme.muted,
+                  fontWeight: 400, letterSpacing: 0.2,
+                },
+              }, runningTotal > 0 ? '在跑 ' + runningTotal + ' 个' : '空闲'),
+            ],
             // 在跑的都是什么模型（c115）：新会话还没开过口时读不到，就整条不出现——
             // 这里显示的是**上一次落盘**的模型，不是此刻正在跑的那一轮（注释见 modelLabelOf）。
-            runningModelText
-              ? h('span', {
-                key: '__runningmodels',
-                title: '这些工人上一次落盘用的模型（各自会话的 lastUsed）。'
-                  + '刚派出去还没开过口的会话没有这条记录，等它跑第一轮就会出来。',
-                style: {
-                  color: theme.muted, fontWeight: 400, fontFamily: MONO, fontSize: 11,
-                  letterSpacing: 0, overflow: 'hidden', textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap', maxWidth: '100%',
-                },
-              }, runningModelText)
-              : null,
+            // c122：整行不渲染（不是渲染一个空的行）；只有一个工人时照旧显示，不特判。
+            ...(runningModelText
+              ? [[
+                h('span', {
+                  key: '__runningmodels',
+                  title: '这些工人上一次落盘用的模型（各自会话的 lastUsed）。'
+                    + '刚派出去还没开过口的会话没有这条记录，等它跑第一轮就会出来。',
+                  style: {
+                    color: theme.muted, fontWeight: 400, fontFamily: MONO, fontSize: 11,
+                    letterSpacing: 0, whiteSpace: 'normal', wordBreak: 'break-word',
+                    lineHeight: 1.5,
+                  },
+                }, runningModelText),
+              ]]
+              : []),
           ], [
             // 状态筛选（t39）：一排 chip，每颗带张数。点一颗只看那类，再点同一颗回全部。
             // 归档不再单独开一个「显示归档」开关：归档就是一种状态，跟别的状态并列。
@@ -3802,19 +3809,43 @@ const settleText = (card) => {
 
     // 小标题条：title 可以是字符串，也可以是一组元素（会话区那个小标题要挂一颗
     // 「复制开机词」按钮，所以得能塞子节点进去）。
+    // c122：title 还可以是「数组的数组」——每个内层数组当一行渲染（列方向排，行间距 4，
+    // 行内仍是原来那条 flex）。单层数组 / 单个节点 / 字符串的走法一个字没变：
+    // 判定只看「是不是有内层数组」，老调用（主线 / 短期目标 / 提议 / 会话区）照旧一行。
     // 小标题靠「字距 + 字重」撑层级，不靠字号压小：12px 是中文的下限，
     // 再小用户坐远了就看不清（这是 c89 改的主因）。
     // 也不挂 text-transform: uppercase——汉字没有大小写，那条声明对中文是空转
     // （measure-cjk 的 T09 就是在点这个）。
-    const section = (title, body) => h('div', {
-      style: { padding: '10px 13px', borderTop: '1px solid ' + theme.border },
-    }, h('div', {
-      style: {
-        color: theme.muted, fontSize: 12, letterSpacing: 0.6, marginBottom: 7,
-        fontWeight: 600,
-        display: 'flex', alignItems: 'center', gap: 6,
-      },
-    }, title), body)
+    const sectionTitleStyle = {
+      color: theme.muted, fontSize: 12, letterSpacing: 0.6, marginBottom: 7,
+      fontWeight: 600,
+    }
+    const section = (title, body) => {
+      const multiRow = Array.isArray(title) && title.some((item) => Array.isArray(item))
+      const titleNode = multiRow
+        ? h('div', {
+          style: {
+            ...sectionTitleStyle,
+            display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 4,
+          },
+        }, title
+          .filter((row) => Array.isArray(row))
+          // 整行空（元素全是 null）就不占位：模型串读不到时第二行根本不该出现。
+          .filter((row) => row.some((item) => item !== null && item !== undefined && item !== false))
+          .map((row, i) => h('div', {
+            key: '__row' + i,
+            style: { display: 'flex', alignItems: 'center', gap: 6 },
+          }, row)))
+        : h('div', {
+          style: {
+            ...sectionTitleStyle,
+            display: 'flex', alignItems: 'center', gap: 6,
+          },
+        }, title)
+      return h('div', {
+        style: { padding: '10px 13px', borderTop: '1px solid ' + theme.border },
+      }, titleNode, body)
+    }
 
       // c125：return 大段提到 factory 作用域后，这里每帧造一份 env 快照。
       // 字段就是它原先闭包捕获的 Panel 变量；cardNode 走 cardEnv 的薄包装。

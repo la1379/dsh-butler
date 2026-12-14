@@ -2377,11 +2377,65 @@ check('读不到模型的卡卡面上不出「未知」这种假信息',
   !walk(rowOfTitle('还没开口的工人')).some((n) => n.type === 'span' && text(n) === '未知'),
   JSON.stringify(walk(rowOfTitle('还没开口的工人')).map(text)))
 
+// —— c122：模型串下沉成第二行（第一行只放卡数 · 在跑数） ——
+// 2026-12-13 用户现场：「第一行挤了三种信息，模型那串还被截成 c120…」。
+// 判据先能分辨真假：① 看父容器——同一行就是同一个父 div；② 看节点自己的 style 字段。
+const liveCountNode = () => nodes().find((n) => n.props?.key === '__livecount')
+const runningCountNode = () => nodes().find((n) => n.props?.key === '__runningcount')
+check('c122 ①：模型串跟卡数不在同一个容器里（模型串有自己的行）',
+  runningModelSpan() !== undefined && liveCountNode() !== undefined
+  && parentOf(runningModelSpan()) !== undefined
+  && parentOf(runningModelSpan()) !== parentOf(liveCountNode()),
+  JSON.stringify({
+    model: text(parentOf(runningModelSpan() ?? {})),
+    live: text(parentOf(liveCountNode() ?? {})),
+  }))
+check('c122 ①补：卡数、在跑数、间隔点仍在同一行（第一行没被拆散）',
+  liveCountNode() !== undefined && runningCountNode() !== undefined
+  && parentOf(liveCountNode()) === parentOf(runningCountNode())
+  && parentOf(nodes().find((n) => n.props?.key === '__sep')) === parentOf(liveCountNode()),
+  JSON.stringify(text(parentOf(liveCountNode() ?? {}))))
+check('c122 ②：模型串节点上没有 textOverflow: ellipsis，也没有 whiteSpace: nowrap（应为 normal）',
+  runningModelSpan()?.props?.style?.textOverflow === undefined
+  && runningModelSpan()?.props?.style?.whiteSpace === 'normal'
+  && runningModelSpan()?.props?.style?.overflow === undefined
+  && runningModelSpan()?.props?.style?.maxWidth === undefined,
+  JSON.stringify(runningModelSpan()?.props?.style))
+check('c122 ②补：模型串仍是等宽 11px（c115 的样子没丢）',
+  runningModelSpan()?.props?.style?.fontSize === 11
+  && String(runningModelSpan()?.props?.style?.fontFamily ?? '').includes('ui-monospace'),
+  JSON.stringify({
+    fontSize: runningModelSpan()?.props?.style?.fontSize,
+    fontFamily: runningModelSpan()?.props?.style?.fontFamily,
+  }))
+check('c122 ②补：模型串的 title 还在（说清是上一次落盘）',
+  String(runningModelSpan()?.props?.title ?? '').includes('上一次落盘'),
+  JSON.stringify(runningModelSpan()?.props?.title))
+check('c122 ④：单层数组调 section() 仍是单层一行（会话区那条标题：label + 按钮同属一个 flex 行）',
+  (() => {
+    const label = nodes().find((n) => n.props?.key === 'label')
+    const boot = nodes().find((n) => n.props?.key === 'bootword')
+    return label !== undefined && boot !== undefined
+      && parentOf(label) === parentOf(boot)
+      && parentOf(label)?.props?.style?.flexDirection === undefined
+      && parentOf(label)?.props?.style?.display === 'flex'
+  })(),
+  JSON.stringify(parentOf(nodes().find((n) => n.props?.key === 'label') ?? {})?.props?.style))
+
 // 后端一个模型都没读到（老宿主 / projcache 都没有）：整条不渲染。
 await bootModelBoard(modelState({ dispatchModels: {} }))
 check('dispatchModels 为空时不在「在跑」旁边硬塞一行模型',
   runningModelSpan() === undefined && text(runningCountSpan()) === '在跑 3 个',
   JSON.stringify({ model: runningModelSpan() === undefined, count: text(runningCountSpan()) }))
+// —— c122 ③：没有模型串时第二行整行不渲染（不是渲染一个空的行） ——
+check('c122 ③：后端不返回 dispatchModels 时 __runningmodels 这颗节点不存在，第二行也不留空壳',
+  runningModelSpan() === undefined
+  && nodes().filter((n) => String(n.props?.key ?? '').startsWith('__row')).length === 1,
+  JSON.stringify(nodes().filter((n) => String(n.props?.key ?? '').startsWith('__row')).map((n) => n.props?.key)))
+check('c122 ③补：没有模型串时第一行照旧（卡数 · 在跑数还在同一个容器里）',
+  liveCountNode() !== undefined && runningCountNode() !== undefined
+  && parentOf(liveCountNode()) === parentOf(runningCountNode()),
+  JSON.stringify(text(parentOf(liveCountNode() ?? {}))))
 
 // —— 派卡预览：模型下拉 ——
 await bootModelBoard()
