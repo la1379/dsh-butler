@@ -3068,6 +3068,209 @@ await paint()
 }
 
 // ————————————————————————————————————————————————
+// 二十点九、收起态胶囊能拖走，原位留虚线框能放回来（c124）
+// ————————————————————————————————————————————————
+// 用户原话：「管家插件缩小后，那个位置可能会挡住 dsh 内置的画面，我希望它有个固定位置，
+// 比如现在，但是必要时也可以拖动；拖走后，原来固定位置有一个虚线框，方便我放回去。」
+//
+// 口径：
+//   ① 没拖过 = 右下角距边 16px（原位），胶囊和虚线框都从 HOME_INSET 取这个数；
+//   ② 拖走 = 存 dsh-butler:pos，刷新/重开还在那儿（走已有的 localStorage）；
+//   ③ 拖走后原位留一个跟胶囊一样大的虚线框：点它、拖着经过它（高亮）、在它上面松手，都归位；
+//   ④ 纯点击（没移动超过 4px）仍然是开/合面板——加了拖动不许把点击吃掉。
+//
+// 判据先能分辨真假：虚线框的尺寸断言故意用**跟保底尺寸不同**的假矩形（120×34，
+// 保底是 96×30）——量到了才是 120×34，没量到就是 96×30，两种结果不一样。
+const HOME_ANCHOR_TITLE = '点一下放回原位'
+const anchor = () => nodes().find((n) => n.props?.key === 'homeAnchor' || String(n.props?.title ?? '') === HOME_ANCHOR_TITLE)
+check('c124：原位距离只有一个真源（const HOME_INSET = 16）', /const HOME_INSET = 16\b/.test(clientSource))
+check('c124：代码里不再散落 right: 16 / bottom: 16 字面量',
+  !/(right|bottom):\s*16\b/.test(codeOnly),
+  JSON.stringify(codeOnly.match(/(right|bottom):\s*16\b/g) ?? []))
+check('c124：展开态外壳和虚线框都从 homeCorner() 取原位（两处，没有第三处）',
+  (codeOnly.match(/homeCorner\(\)/g) ?? []).length === 2,
+  String((codeOnly.match(/homeCorner\(\)/g) ?? []).length))
+check('c124：归位只有一个出口（localStorage.removeItem(POS_KEY) 全文件只有一处）',
+  (codeOnly.match(/removeItem\(POS_KEY\)/g) ?? []).length === 1,
+  String((codeOnly.match(/removeItem\(POS_KEY\)/g) ?? []).length))
+check('c124：拖动门闩在（movedRef 声明 + 胶囊 onClick 先看它、用完立刻清）',
+  /const movedRef = react\.useRef\(false\)/.test(clientSource)
+  && /if \(movedRef\.current\) \{ movedRef\.current = false; return \}/.test(clientSource))
+check('c124：收起态胶囊接了 onPointerDown: startDrag',
+  /onPointerDown: startDrag/.test(clientSource))
+
+// 假矩形故意不等于保底尺寸（96×30）：量到真尺寸才是 120×34。
+const BOX_RECT = { left: 100, top: 100, width: 120, height: 34, right: 220, bottom: 134 }
+// 1200×900 视口下原位虚线框的位置：右、下各留 16px。
+const ANCHOR_RECT = { left: 1064, top: 850, right: 1184, bottom: 884 }
+globalThis.innerWidth = 1200
+globalThis.innerHeight = 900
+const fakeBox = () => ({ getBoundingClientRect: () => BOX_RECT })
+const fakeAnchor = () => ({ getBoundingClientRect: () => ANCHOR_RECT })
+const ptrEvt = (x, y) => ({
+  button: 0, pointerType: 'mouse', pointerId: 1, clientX: x, clientY: y,
+  currentTarget: { setPointerCapture() {} }, preventDefault() {}, stopPropagation() {},
+})
+const firePtr = (node, prop, x, y) => node?.props?.[prop]?.(ptrEvt(x, y))
+// startDrag 把 move / up 挂在 document 上（捕获相位），桩的 removeEventListener 是空的，
+// 所以按「调用前后的增量」取这一次挂上去的那两个。
+const grabDocHandlers = (run) => {
+  const from = listeners.length
+  run()
+  const added = listeners.slice(from)
+  return {
+    move: added.find((l) => l.type === 'pointermove')?.fn,
+    up: added.find((l) => l.type === 'pointerup')?.fn,
+  }
+}
+
+async function bootCollapsedAt(pos) {
+  globalThis.window.__BUTLER_STANDALONE__ = false
+  storage.set('dsh-butler:open', '0')
+  if (pos) storage.set('dsh-butler:pos', JSON.stringify(pos))
+  else storage.delete('dsh-butler:pos')
+  stateStub = null
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+}
+// 把胶囊 ref 换成能量尺寸的假元素，再清 effects 重画一次——量尺寸那个 effect 才会真跑。
+async function measureWithBox() {
+  capsule().props.ref.current = fakeBox()
+  states.length = 0
+  effectsRun.clear()
+  await paint()
+}
+
+// —— 1) 没拖过：胶囊在原位，没有虚线框 ——
+await bootCollapsedAt(null)
+check('c124：没拖过时胶囊贴在右下角原位（right / bottom 都是 16）',
+  capsule()?.props?.style?.right === 16 && capsule()?.props?.style?.bottom === 16,
+  JSON.stringify({ right: capsule()?.props?.style?.right, bottom: capsule()?.props?.style?.bottom }))
+check('c124：没拖过就没有虚线框（pos 为空时不渲染锚点）', anchor() === undefined)
+check('c124：胶囊接了 onPointerDown（收起态能按住拖走）',
+  typeof capsule()?.props?.onPointerDown === 'function')
+
+// —— 2) 纯点击：先走一遍完整的按下/不动/松手，再点一下 —— 
+await bootCollapsedAt(null)
+capsule().props.ref.current = fakeBox()
+const jitter = grabDocHandlers(() => firePtr(capsule(), 'onPointerDown', 150, 110))
+check('c124：按下胶囊真的挂上了文档级 pointermove / pointerup',
+  typeof jitter.move === 'function' && typeof jitter.up === 'function',
+  JSON.stringify({ move: typeof jitter.move, up: typeof jitter.up }))
+jitter.move?.(ptrEvt(152, 111))
+jitter.up?.(ptrEvt(152, 111))
+await settle()
+await paint()
+check('c124：手抖 2px 不算拖动——没写 dsh-butler:pos，胶囊还在原位',
+  storage.get('dsh-butler:pos') === undefined && capsule()?.props?.style?.right === 16,
+  JSON.stringify({ pos: storage.get('dsh-butler:pos'), right: capsule()?.props?.style?.right }))
+await act(() => capsule().props.onClick())
+check('c124：没移动过的点击照旧开面板（拖动没把点击吃掉）', capsule() === undefined)
+
+// —— 3) 真拖一次：落盘 + 改用 left/top + 原位出现虚线框 ——
+await bootCollapsedAt(null)
+await measureWithBox()
+const drag1 = grabDocHandlers(() => firePtr(capsule(), 'onPointerDown', 150, 110))
+drag1.move?.(ptrEvt(300, 300))
+drag1.up?.(ptrEvt(300, 300))
+await settle()
+await paint()
+const storedPos = JSON.parse(storage.get('dsh-butler:pos') ?? 'null')
+check('c124：拖走胶囊后 dsh-butler:pos 落盘了（刷新 / 重开还在那儿）',
+  storedPos !== null && typeof storedPos?.x === 'number' && typeof storedPos?.y === 'number',
+  JSON.stringify(storedPos))
+check('c124：拖走之后胶囊改用 left/top（不再钉在右下角）',
+  capsule()?.props?.style?.left === storedPos?.x && capsule()?.props?.style?.top === storedPos?.y
+  && capsule()?.props?.style?.right === undefined && capsule()?.props?.style?.bottom === undefined,
+  JSON.stringify(capsule()?.props?.style))
+check('c124：拖走后原位出现虚线框（key = homeAnchor）', anchor() !== undefined)
+check('c124：虚线框是 1px dashed（不是实线）、圆角 999、底色透明',
+  /^1px dashed /.test(String(anchor()?.props?.style?.border ?? ''))
+  && anchor()?.props?.style?.borderRadius === 999
+  && anchor()?.props?.style?.background === 'transparent',
+  JSON.stringify({ border: anchor()?.props?.style?.border, radius: anchor()?.props?.style?.borderRadius }))
+check('c124：虚线框尺寸跟胶囊一致（量的是胶囊真矩形 120×34，不是保底 96×30）',
+  anchor()?.props?.style?.width === 120 && anchor()?.props?.style?.height === 34,
+  JSON.stringify({ w: anchor()?.props?.style?.width, h: anchor()?.props?.style?.height }))
+check('c124：虚线框是固定定位、原位 right/bottom 16、可点、标题说清怎么用',
+  anchor()?.props?.style?.position === 'fixed'
+  && anchor()?.props?.style?.right === 16 && anchor()?.props?.style?.bottom === 16
+  && anchor()?.props?.style?.cursor === 'pointer'
+  && anchor()?.props?.style?.pointerEvents === 'auto'
+  && String(anchor()?.props?.title ?? '') === HOME_ANCHOR_TITLE,
+  JSON.stringify(anchor()?.props?.style))
+check('c124：虚线框平时用 border 色（没高亮）',
+  String(anchor()?.props?.style?.border ?? '').includes('#51657a'),
+  String(anchor()?.props?.style?.border))
+
+// —— 4) 拖过一次之后的那一下 click 不算点击（门闩），再点一次才算 ——
+await act(() => capsule().props.onClick())
+check('c124：拖过的那一下 click 被门闩吞掉（不弹面板）', capsule() !== undefined)
+await act(() => capsule().props.onClick())
+check('c124：门闩用完立刻清——下一次点击照旧开面板（不是永久不响应）', capsule() === undefined)
+
+// —— 5) 读回已存的 pos：刷新后胶囊还在那儿 ——
+await bootCollapsedAt({ x: 300, y: 300 })
+check('c124：读回已存的 pos 时胶囊直接落在 left/top（刷新后还在那儿）',
+  capsule()?.props?.style?.left === 300 && capsule()?.props?.style?.top === 300
+  && capsule()?.props?.style?.right === undefined && capsule()?.props?.style?.bottom === undefined
+  && anchor() !== undefined,
+  JSON.stringify(capsule()?.props?.style))
+
+// —— 6) 拖着经过虚线框：高亮；松手落在框上：归位 ——
+await measureWithBox()
+anchor().props.ref.current = fakeAnchor()
+check('c124：虚线框带 onPointerEnter / onPointerLeave（经过时高亮的入口在）',
+  typeof anchor()?.props?.onPointerEnter === 'function' && typeof anchor()?.props?.onPointerLeave === 'function')
+const drag2 = grabDocHandlers(() => firePtr(capsule(), 'onPointerDown', 350, 310))
+drag2.move?.(ptrEvt(1120, 866))
+await settle()
+await paint()
+check('c124：拖着经过虚线框时边框换成强调色（高亮）',
+  String(anchor()?.props?.style?.border ?? '').includes('#7abb09'),
+  String(anchor()?.props?.style?.border))
+drag2.up?.(ptrEvt(1120, 866))
+await settle()
+await paint()
+check('c124：松手落在虚线框上就归位——dsh-butler:pos 被删、胶囊回原位、框消失',
+  storage.get('dsh-butler:pos') === undefined
+  && capsule()?.props?.style?.right === 16 && capsule()?.props?.style?.bottom === 16
+  && capsule()?.props?.style?.left === undefined && capsule()?.props?.style?.top === undefined
+  && anchor() === undefined,
+  JSON.stringify({ pos: storage.get('dsh-butler:pos'), style: capsule()?.props?.style }))
+
+// —— 7) 点一下虚线框也归位（同一个出口）——
+await bootCollapsedAt({ x: 300, y: 300 })
+await measureWithBox()
+await act(() => anchor().props.onClick())
+check('c124：点一下虚线框就归位——dsh-butler:pos 被删、胶囊回原位、框消失',
+  storage.get('dsh-butler:pos') === undefined
+  && capsule()?.props?.style?.right === 16 && capsule()?.props?.style?.bottom === 16
+  && anchor() === undefined,
+  JSON.stringify({ pos: storage.get('dsh-butler:pos'), style: capsule()?.props?.style }))
+
+// —— 8) 独立窗口里没有虚线框 ——
+globalThis.window.__BUTLER_STANDALONE__ = true
+storage.set('dsh-butler:open', '0')
+storage.set('dsh-butler:pos', JSON.stringify({ x: 300, y: 300 }))
+states.length = 0
+effectsRun.clear()
+await paint()
+check('c124：独立窗口里不渲染虚线框（isStandalone 时没有锚点）', anchor() === undefined)
+
+// —— 收尾：把桩还原成别的套件默认的样子 ——
+globalThis.window.__BUTLER_STANDALONE__ = true
+storage.delete('dsh-butler:open')
+storage.delete('dsh-butler:pos')
+globalThis.innerWidth = undefined
+globalThis.innerHeight = undefined
+for (const ref of refs) if (ref) ref.current = null
+states.length = 0
+effectsRun.clear()
+await paint()
+
+// ————————————————————————————————————————————————
 // 二十一、收尾：真实 board.json 一个字节没动
 // ————————————————————————————————————————————————
 checkRealBoardUnchanged(REAL_BOARD, check)

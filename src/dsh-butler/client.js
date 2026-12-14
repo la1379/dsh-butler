@@ -19,6 +19,11 @@ window.__ModuleLoader__.load({
     const MOUNT_ID = 'dsh-butler-fab'
     const THEME_KEY = 'dsh-butler:theme'
     const POS_KEY = 'dsh-butler:pos'
+    // 原位（右下角）离边的距离。整个 client.js 里只有这一处写这个数：
+    // 展开态的外壳、收起态的胶囊、拖走后留下的虚线框，三处都从它取。
+    // 写死两份「16」的那版改一处漏一处，两边还不报错。
+    const HOME_INSET = 16
+    const homeCorner = () => ({ right: HOME_INSET, bottom: HOME_INSET })
     // 「说人话」开关：开着的整板显示卡的大白话版（卡的 plain 字段），关着显示原标题。
     const PLAIN_KEY = 'dsh-butler:plain'
     // 状态筛选（t39）：存的是 chip 的档位（all / doing / review / blocked / todo / done / archived）。
@@ -1008,6 +1013,16 @@ const settleText = (card) => {
       const headerRef = react.useRef(null)
       const posRef = react.useRef(pos)
       posRef.current = pos
+      // 拖过没拖过：胶囊上按下又拖走时，松手那一下会紧跟着触发一次 click，
+      // 不拦住就把「拖走」当成「点开面板」。只记**这一次**拖动有没有超过 4px，
+      // 用完立刻清掉——不许做成「拖过一次之后永久不响应点击」。
+      const movedRef = react.useRef(false)
+      // 原位那个虚线框：ref 用来判「松手是不是落在框上」，anchorHot 用来高亮。
+      const anchorRef = react.useRef(null)
+      const [anchorHot, setAnchorHot] = react.useState(false)
+      // 虚线框尺寸跟胶囊对齐：胶囊宽高跟着文字走（「在跑 3」比「空闲」宽），
+      // 量不到（首帧、DOM 桩没有 getBoundingClientRect）就退回这个保底尺寸。
+      const [anchorSize, setAnchorSize] = react.useState({ w: 96, h: 30 })
       const theme = THEMES[themeIndex]
 
       react.useEffect(() => {
@@ -1056,6 +1071,24 @@ const settleText = (card) => {
         el.addEventListener('pointerdown', onDown)
         return () => el.removeEventListener('pointerdown', onDown)
       }, [open])
+
+      // 虚线框要跟胶囊一样大：胶囊宽高跟着文字走（「在跑 3」比「空闲」宽），
+      // 所以量一次真尺寸存起来，窗口 resize / 数字变了就重量。
+      // 量不到（DOM 桩没有 getBoundingClientRect、胶囊这帧还没挂上）就留着保底尺寸。
+      react.useEffect(() => {
+        const measure = () => {
+          const rect = boxRef.current?.getBoundingClientRect?.()
+          if (!rect || !(rect.width > 0) || !(rect.height > 0)) return
+          setAnchorSize((prev) => (
+            prev.w === Math.round(rect.width) && prev.h === Math.round(rect.height)
+              ? prev
+              : { w: Math.round(rect.width), h: Math.round(rect.height) }
+          ))
+        }
+        measure()
+        window.addEventListener?.('resize', measure)
+        return () => window.removeEventListener?.('resize', measure)
+      }, [open, pos, data])
 
       // 会话标题只有客户端拿得到（宿主那边只看得到 id 和文件大小）。
       // 定期报给宿主存进 titles.json，独立小窗才能显示「这个会话在干什么」。
@@ -1250,6 +1283,15 @@ const settleText = (card) => {
         }
       }
 
+      // 归位只有一个出口：点虚线框、松手落在虚线框上，两条路都走它。
+      // 少了 removeItem 的话 pos 变 null 了但下次刷新又从 localStorage 读回老位置，
+      // 「放回去」只是看起来回去了。
+      const resetToHome = () => {
+        try { localStorage.removeItem(POS_KEY) } catch { /* ignore */ }
+        posRef.current = null
+        setPos(null)
+      }
+
       // 拖标题栏搬家。用 pointer 事件 + setPointerCapture：
       // 即使指针滑出窗口也照样收得到 move，比 mousedown 稳。
       // 独立窗口里整页铺满，没有「搬到哪」这回事，直接不响应。
@@ -1261,6 +1303,10 @@ const settleText = (card) => {
         const rect = el.getBoundingClientRect()
         const offset = { x: event.clientX - rect.left, y: event.clientY - rect.top }
         const target = event.currentTarget
+        // 按下时先清门闩：上一次拖动留下的 true 不能带到这一次（否则纯点击被吞）。
+        const startX = event.clientX
+        const startY = event.clientY
+        movedRef.current = false
 
         setDragging(true)
         event.preventDefault()
@@ -1268,18 +1314,37 @@ const settleText = (card) => {
         try { target.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
 
         const move = (ev) => {
+          // 超过 4px 才算「拖过」。手抖一下不算，胶囊上的纯点击仍然是开/合面板。
+          if (!movedRef.current
+            && Math.abs(ev.clientX - startX) <= 4 && Math.abs(ev.clientY - startY) <= 4) return
+          movedRef.current = true
           const maxX = Math.max(4, window.innerWidth - rect.width - 4)
           const maxY = Math.max(4, window.innerHeight - 48)
           const x = Math.min(maxX, Math.max(4, ev.clientX - offset.x))
           const y = Math.min(maxY, Math.max(4, ev.clientY - offset.y))
           posRef.current = { x, y }
           setPos({ x, y })
+          // 拖着经过原位那个框时高亮。指针被胶囊 setPointerCapture 抓走了，
+          // 框自己收不到 pointerenter/leave，只能在这里按矩形判一次。
+          const anchorRect = anchorRef.current?.getBoundingClientRect?.()
+          setAnchorHot(Boolean(anchorRect
+            && ev.clientX >= anchorRect.left && ev.clientX <= anchorRect.right
+            && ev.clientY >= anchorRect.top && ev.clientY <= anchorRect.bottom))
         }
-        const up = () => {
+        const up = (ev) => {
           document.removeEventListener('pointermove', move, true)
           document.removeEventListener('pointerup', up, true)
           document.removeEventListener('pointercancel', up, true)
           setDragging(false)
+          setAnchorHot(false)
+          // 松手落在原位那个虚线框上 = 放回去，不落盘坐标。
+          const anchorRect = anchorRef.current?.getBoundingClientRect?.()
+          if (anchorRect
+            && ev?.clientX >= anchorRect.left && ev?.clientX <= anchorRect.right
+            && ev?.clientY >= anchorRect.top && ev?.clientY <= anchorRect.bottom) {
+            resetToHome()
+            return
+          }
           try {
             if (posRef.current) localStorage.setItem(POS_KEY, JSON.stringify(posRef.current))
           } catch { /* ignore */ }
@@ -1979,7 +2044,7 @@ const settleText = (card) => {
         ? { width: '100%', maxWidth: STANDALONE_MAX_W, height: '100vh', margin: '0 auto' }
         : pos
           ? { left: pos.x, top: pos.y }
-          : { right: 16, bottom: 16 }
+          : homeCorner()
 
       // 内嵌小窗的浮层外壳：绝对固定在 DSH 页面右下角，可拖。
       // 独立窗口里这套不能要——position:fixed + 半透明阴影 + 只占一小块，
@@ -2006,16 +2071,45 @@ const settleText = (card) => {
         // 你不如显示有几个工人正在跑」）。口径走 runningWorkerCount：后端判会话，
         // 前端只数长度（2026-12-12 起不再按卡的状态数，理由都在那个函数上面）。
         const runningCount = runningWorkerCount(data?.board?.cards, data?.runningSessions)
-        // 收起后固定回右下角原位置：展开是「你刚拖到哪」，收起是「它本来在哪」。
-        return h('div', {
+        // 收起态也认 pos（c124 改）：原来「收起固定回右下角」是为了不让胶囊挡住看板，
+        // 但钉死之后挡的是 DSH 自己的界面，用户要的是「默认在这、挡了能拖走」。
+        // 拖走后原位留一个虚线框当归位锚点；没拖过（pos 为空）就没有那个框。
+        const anchor = pos
+          ? h('div', {
+            key: 'homeAnchor',
+            ref: anchorRef,
+            onPointerEnter: () => setAnchorHot(true),
+            onPointerLeave: () => setAnchorHot(false),
+            onClick: resetToHome,
+            title: '点一下放回原位',
+            style: {
+              position: 'fixed', ...homeCorner(),
+              width: anchorSize.w, height: anchorSize.h,
+              border: '1px dashed ' + (anchorHot ? theme.accent : theme.border),
+              borderRadius: 999, background: 'transparent',
+              pointerEvents: 'auto', cursor: 'pointer',
+              // 压在胶囊下面：胶囊拖回来时不被框盖住。
+              zIndex: 2147482999,
+              boxSizing: 'border-box',
+            },
+          })
+          : null
+        return h(react.Fragment, null, anchor, h('div', {
           ref: boxRef,
           style: {
-            ...shell, right: 16, bottom: 16,
-            padding: '6px 12px', borderRadius: 999, cursor: 'pointer',
+            ...shell, ...placement,
+            padding: '6px 12px', borderRadius: 999,
+            cursor: dragging ? 'grabbing' : 'pointer',
             background: theme.bg, color: theme.text, fontSize: 12,
             display: 'flex', alignItems: 'center', gap: 6,
           },
-          onClick: toggle,
+          onPointerDown: startDrag,
+          // 拖过的那一下 click 不算点击：松手会紧跟着触发一次 onClick，
+          // 不拦住就把「拖走」当成「点开面板」。门闩用完立刻清，纯点击照旧开合。
+          onClick: () => {
+            if (movedRef.current) { movedRef.current = false; return }
+            toggle()
+          },
           title: runningCount > 0
             ? '有 ' + runningCount + ' 个工人在跑。点开看板'
             : '现在没有工人在跑。点开看板',
@@ -2026,7 +2120,7 @@ const settleText = (card) => {
           runningCount > 0
             ? h('span', { style: { color: theme.accent } }, '在跑 ' + runningCount)
             : h('span', { style: { color: theme.muted } }, '空闲'),
-        )
+        ))
       }
 
       const board = data?.board
