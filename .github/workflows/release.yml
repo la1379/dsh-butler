@@ -1,0 +1,43 @@
+# tag push v* 触发：版本校验 → 全量测试 → npm pack → tar 清单校验 → 发 GitHub Release。
+# 平台选择理由：node test/all.mjs 的全量断言只在 Windows 上验证过全绿，所以与 test.yml 保持同一平台
+# windows-latest；步骤里只用 node / npm / gh，都是 runner 自带的，不写只在某个 OS 才有的命令。
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+# 并发组带上 github.workflow：与 test.yml 的同名模板（${{ github.workflow }}-${{ github.ref }}）
+# 各自独立，同一次 tag push 两条工作流并行跑、不会互相取消。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Check tag matches package version
+        run: node scripts/release-check.mjs version "${{ github.ref_name }}"
+      - name: Run tests
+        run: node test/all.mjs
+      - name: Pack package
+        # 必须写 ./：npm 会把裸的 src/dsh-butler 当成 GitHub 的 owner/repo 去 ls-remote。
+        run: npm pack ./src/dsh-butler --pack-destination dist
+      - name: Check tar manifest against files whitelist
+        run: node scripts/release-check.mjs tar
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-publish.mjs --tag "${{ github.ref_name }}"
