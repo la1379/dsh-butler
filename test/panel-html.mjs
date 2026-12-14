@@ -3418,6 +3418,57 @@ effectsRun.clear()
 await paint()
 
 // ————————————————————————————————————————————————
+// 二十一点五、无障碍（c133）：键盘可达、鼠标不悬停也能靠读屏/键盘摸到
+// ————————————————————————————————————————————————
+// 源码级：输入控件一个不漏都带 aria-label；原生 button 外、有 onClick 的块要么
+// 有 role + tabIndex + onKeyDown，要么是带 aria-hidden 的纯装饰背板。
+const ariaLabelCount = (clientSource.match(/['"]aria-label['"]\s*:/g) ?? []).length
+check('c133：client.js 里 aria-label 覆盖到各大区（≥ 60 处）', ariaLabelCount >= 60, 'got=' + ariaLabelCount)
+check('c133：client.js 有 aria-expanded / aria-pressed / aria-modal',
+  /['"]aria-expanded['"]\s*:/.test(clientSource) && /['"]aria-pressed['"]\s*:/.test(clientSource)
+  && /['"]aria-modal['"]\s*:/.test(clientSource))
+check('c133：有 focus-visible 轮廓样式，且走 --butler-accent 变量不写死色值',
+  /focus-visible/.test(clientSource) && /outline: 2px solid var\(--butler-accent\) !important/.test(clientSource))
+check('c133：focus-visible 样式在 apply 里装上（ensureFocusStyle）',
+  /ensureFocusStyle\(\)/.test(clientSource) && /function ensureFocusStyle\(\)/.test(clientSource))
+
+// 渲染级：顶栏「外观」按钮有 aria-label，展开/收起时 aria-expanded 跟着变。
+await act(() => appearanceBtn().props.onClick())
+check('c133：外观按钮带 aria-label（外观设置）',
+  appearanceBtn()?.props?.['aria-label'] === '外观设置', JSON.stringify(appearanceBtn()?.props?.['aria-label']))
+check('c133：外观展开时 aria-expanded 是 true',
+  appearanceBtn()?.props?.['aria-expanded'] === 'true', String(appearanceBtn()?.props?.['aria-expanded']))
+await act(() => appearanceBtn().props.onClick())
+check('c133：外观收起时 aria-expanded 是 false',
+  appearanceBtn()?.props?.['aria-expanded'] === 'false', String(appearanceBtn()?.props?.['aria-expanded']))
+
+// 说人话开关：aria-pressed 跟着状态走。
+const plainBtn = () => nodes().find((n) => n.type === 'button' && n.props?.['aria-pressed'] !== undefined && /^(说人话|人话)$/.test(text(n)))
+check('c133：说人话开关有 aria-pressed 布尔态',
+  plainBtn()?.props?.['aria-pressed'] === 'false' || plainBtn()?.props?.['aria-pressed'] === 'true',
+  String(plainBtn()?.props?.['aria-pressed']))
+
+// 收起态胶囊：不是原生 button，但承担按钮角色，必须有 role + tabIndex + 键盘回车。
+storage.set('dsh-butler:open', '0')
+globalThis.window.__BUTLER_STANDALONE__ = false
+states.length = 0
+effectsRun.clear()
+await paint()
+check('c133：收起态胶囊带 role=button 与 aria-label',
+  capsule()?.props?.role === 'button' && typeof capsule()?.props?.['aria-label'] === 'string'
+  && capsule().props['aria-label'].length > 0,
+  JSON.stringify({ role: capsule()?.props?.role, label: capsule()?.props?.['aria-label'] }))
+check('c133：收起态胶囊 tabIndex=0（键盘能聚焦）', capsule()?.props?.tabIndex === 0, String(capsule()?.props?.tabIndex))
+check('c133：收起态胶囊绑了 onKeyDown（回车/空格能点开）', typeof capsule()?.props?.onKeyDown === 'function')
+
+// 收尾还原
+globalThis.window.__BUTLER_STANDALONE__ = true
+storage.delete('dsh-butler:open')
+states.length = 0
+effectsRun.clear()
+await paint()
+
+// ————————————————————————————————————————————————
 // 二十一、收尾：真实 board.json 一个字节没动
 // ————————————————————————————————————————————————
 checkRealBoardUnchanged(REAL_BOARD, check)

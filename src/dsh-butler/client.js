@@ -1130,6 +1130,7 @@ const settleText = (card) => {
             // 关掉开关就不显示，免得平时也占地方。
             plainMode && !isEditing && !hasPlain && h('button', {
               key: 'translate',
+              'aria-label': '把这张卡翻成人话',
               title: '让模型把这张卡翻成一句大白话（翻完存进卡里，下次不再调模型）',
               disabled: translating === card.id,
               onClick: () => translateCard(card),
@@ -1148,6 +1149,7 @@ const settleText = (card) => {
             // 以为能点两次），要派就点审阅区里那颗「通过并派出去」。
             !archived && status === 'todo' && !(preview && preview.cardId === card.id) && h('button', {
               key: 'dispatch',
+              'aria-label': '派这张卡：先看工人会收到什么',
               title: '先看工人会收到什么，改完再派（不会立刻建会话）',
               disabled: previewLoading === card.id,
               onClick: () => openPreview(card),
@@ -1160,6 +1162,7 @@ const settleText = (card) => {
             // 编辑条展开时不给——那里面本来就有一颗，两处同时出现会让人以为能点两次。
             !archived && !isEditing && canDelete(card) && h('button', {
               key: 'delete',
+              'aria-label': '删除这张卡',
               title: '删掉这张卡（会问一次，删了就没了——只想清走请用「归档」）',
               onClick: () => removeCard(card),
               style: cardDeleteStyle(theme),
@@ -1170,12 +1173,14 @@ const settleText = (card) => {
             cardAct && (archived
               ? h('button', {
                   key: 'unarchive',
+                  'aria-label': '恢复这张卡到板上',
                   title: '把这张卡放回板上（记录一直没丢）',
                   onClick: () => unarchiveOne(card),
                   style: { ...cardActStyle(theme), marginLeft: 'auto' },
                 }, '恢复')
               : h('button', {
                   key: 'archive',
+                  'aria-label': '归档这张卡',
                   title: '干完了，收进档案（卡还在板上，记录都留着，随时能恢复）',
                   onClick: () => archiveOne(card),
                   style: { ...cardActStyle(theme), marginLeft: 'auto' },
@@ -1184,6 +1189,8 @@ const settleText = (card) => {
             // 编辑条开着时不渲染：那时候卡上已经有一份标题输入框和编辑条，再多一层就啰嗦了。
             !isEditing && expandable && h('button', {
               key: 'expand',
+              'aria-label': isExpanded ? '收起这张卡全文' : '展开这张卡全文',
+              'aria-expanded': isExpanded ? 'true' : 'false',
               title: isExpanded
                 ? '收起来，只看摘要'
                 : '摊开这张卡：备注全文 / 工人实收正文 / 范围（能选中复制）',
@@ -1194,6 +1201,7 @@ const settleText = (card) => {
             // 卡面上有归档/恢复时它不挂 auto：那个由快捷入口推到最右，铅笔跟在后面。
             h('button', {
               key: 'edit',
+              'aria-label': isEditing ? '收起编辑条' : '编辑这张卡',
               title: isEditing ? '收起编辑条' : '改这张卡',
               onClick: () => (isEditing ? cancelEdit() : startEdit(card)),
               style: cardAct ? pencilStyle(theme) : { ...pencilStyle(theme), marginLeft: 'auto' },
@@ -1203,6 +1211,7 @@ const settleText = (card) => {
           // 编辑态：标题变输入框，回车存、Esc 撤，失焦不自动存（免得点「删」时先存一遍）。
           isEditing
             ? h('input', {
+                'aria-label': '卡片标题',
                 value: editTitle,
                 autoFocus: true,
                 style: editInputStyle(theme),
@@ -1221,7 +1230,16 @@ const settleText = (card) => {
                 key: 'title',
                 style: cardTitleStyle(theme),
                 title: tip,
+                role: 'button',
+                tabIndex: 0,
+                'aria-label': '编辑标题：' + String(card.title ?? ''),
                 onDoubleClick: () => startEdit(card),
+                onKeyDown: (event) => {
+                  if (event?.key === 'Enter' || event?.key === ' ') {
+                    event.preventDefault?.()
+                    startEdit(card)
+                  }
+                },
               }, showPlain ? card.plain : card.title),
           // 第 2.5 层：正文没填的明说（t117 / a6）。
           // 卡面第 3 层显示的是 `note`，审阅区填的是 `prompt`；板上有一批老卡 prompt
@@ -1322,6 +1340,7 @@ const settleText = (card) => {
           },
             statusKeysFor(card).map((key) => h('button', {
               key,
+              'aria-label': '改成「' + STATUS_LABEL[key] + '」',
               title: '改成「' + STATUS_LABEL[key] + '」',
               onClick: () => setStatus(card, key),
               style: editBtnStyle(theme, theme[key] ?? theme.todo, status === key),
@@ -1332,12 +1351,14 @@ const settleText = (card) => {
             archived
               ? h('button', {
                   key: 'unarchive',
+                  'aria-label': '恢复这张卡到板上',
                   title: '把这张卡放回板上（记录一直没丢）',
                   onClick: () => unarchiveOne(card),
                   style: plainBtnStyle(theme, theme.muted),
                 }, '恢复')
               : canArchive(card) && h('button', {
                   key: 'archive',
+                  'aria-label': '归档这张卡',
                   title: '干完了，收进档案（卡还在板上，记录都留着，随时能恢复）',
                   onClick: () => archiveOne(card),
                   style: plainBtnStyle(theme, theme.muted),
@@ -1346,17 +1367,20 @@ const settleText = (card) => {
             // 别的时候没意义：还没派（没 sessionId）、跑完了（review/done）都没人听。
             canSay(card) && h('button', {
               key: 'say',
+              'aria-label': '给这个会话发消息',
               title: '给这个会话补一句话（点了先展开输入条，填完点「发出去」才真发）',
               onClick: () => openInline(card, 'say'),
               style: plainBtnStyle(theme, theme.doing),
             }, '发消息'),
             canSay(card) && h('button', {
               key: 'abort',
+              'aria-label': '叫停这个会话',
               title: '叫停这个会话（会问一次；卡等下一轮结算退回「未开」可重派）',
               onClick: () => abortCard(card),
               style: plainBtnStyle(theme, theme.blocked),
             }, '叫停'),
             h('button', {
+              'aria-label': '删除这张卡',
               title: '删掉这张卡（会问一次，删了就没了——只想清走请用「归档」）',
               onClick: () => removeCard(card),
               style: {
@@ -1368,6 +1392,7 @@ const settleText = (card) => {
             }, '删除'),
             h('button', {
               title: '不改了',
+              'aria-label': '收起编辑条',
               onClick: cancelEdit,
               style: plainBtnStyle(theme, theme.muted),
             }, '收起'),
@@ -1378,6 +1403,7 @@ const settleText = (card) => {
             style: { marginTop: 5, display: 'flex', gap: 6 },
           },
             h('button', {
+              'aria-label': '验收通过',
               style: {
                 padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 12,
                 background: theme.accent, color: onAccent(theme, themeRaw), fontWeight: 700,
@@ -1387,6 +1413,7 @@ const settleText = (card) => {
               onClick: () => post('review', { cardId: card.id, verdict: 'approve' }),
             }, '通过'),
             h('button', {
+              'aria-label': '打回这张卡',
               style: {
                 padding: '2px 9px', borderRadius: 3, cursor: 'pointer', fontSize: 12,
                 background: 'transparent', color: theme.muted,
@@ -1460,6 +1487,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         h('div', { style: previewHintStyle(theme) }, hint),
         h('textarea', {
           rows: 2,
+          'aria-label': hint,
           value: current.text,
           placeholder: rejecting ? '比如：跑偏了，第三条验收没跑' : '比如：登录那条路别动，只改导出',
           autoFocus: true,
@@ -1473,6 +1501,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         },
           h('button', {
             key: 'inlineGo',
+            'aria-label': rejecting ? '确认打回' : '发出去',
             title: rejecting ? '把这张卡退回「未开」，并把这句原因记进备注' : '把这句话插进那个会话（它的下一步就看得到）',
             onClick: () => (rejecting ? confirmReject(card) : sayToCard(card, current.text)),
             style: {
@@ -1485,6 +1514,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           }, goLabel),
           h('button', {
             key: 'inlineCancel',
+            'aria-label': '取消',
             title: '收起这一段，什么都不发',
             onClick: closeInline,
             style: plainBtnStyle(theme, theme.muted),
@@ -1554,12 +1584,14 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: GAP_TIGHT } },
             h('button', {
               key: 'previewCancel',
+              'aria-label': '取消派卡',
               title: '不派了，卡上一个字节都不动',
               onClick: cancelPreview,
               style: plainBtnStyle(theme, theme.muted),
             }, '取消'),
             h('button', {
               key: 'previewGo',
+              'aria-label': '通过并派出去',
               title: canGo
                 ? '先把正文和范围存回卡里，再建会话派出去'
                 : '这张卡没写正文，派不出去——先把要做的事写进正文框',
@@ -1639,6 +1671,8 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           },
             h('button', {
               key: 'dispatchOptsToggle',
+              'aria-label': dispatchOptsOpen ? '收起预设和模型' : '展开预设和模型',
+              'aria-expanded': dispatchOptsOpen ? 'true' : 'false',
               title: dispatchOptsOpen
                 ? '收起预设和模型，这几行省下来给正文'
                 : '这次派卡想指定预设或模型？摊开来选（不摊就是宿主默认）',
@@ -1688,6 +1722,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                   ? h('span', { style: previewHintStyle(theme) },
                       '宿主没给预设清单（' + presetsError + '），这次按宿主默认预设建会话')
                   : h('select', {
+                      'aria-label': '派卡预设',
                       value: String(preview.agentPreset ?? ''),
                       title: '这张卡派出去用哪个 agent 预设；不选就是宿主默认预设',
                       style: {
@@ -1731,6 +1766,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                       + (modelCatalogError ? '（' + modelCatalogError + '）' : '')
                       + '，这次按宿主默认模型跑')
                   : h('select', {
+                      'aria-label': '这次派卡用哪个模型',
                       value: String(preview.model ?? ''),
                       title: '这一次派卡用哪个模型；不选就是跟宿主的默认模型走',
                       style: {
@@ -1767,6 +1803,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         },
           h('span', { style: previewLabelStyle(theme) }, '正文'),
           h('textarea', {
+            'aria-label': '卡正文',
             rows: previewRows(preview.body, 4),
             value: preview.body,
             placeholder: '这张卡还没写正文。写清楚要做什么，工人才能干。',
@@ -1787,6 +1824,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         },
           h('span', { style: previewLabelStyle(theme) }, '可改（scope）'),
           h('textarea', {
+            'aria-label': '可改范围',
             rows: previewRows(preview.scopeText, 3),
             value: preview.scopeText,
             placeholder: '一行一个路径，不写就是不限',
@@ -1804,6 +1842,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         },
           h('span', { style: previewLabelStyle(theme) }, '只读参考（readScope）'),
           h('textarea', {
+            'aria-label': '只读参考范围',
             rows: previewRows(preview.readScopeText, 3),
             value: preview.readScopeText,
             placeholder: '一行一个路径：可以读，但不许改',
@@ -1821,6 +1860,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         },
           h('span', { style: previewLabelStyle(theme) }, '点名的 skill'),
           h('textarea', {
+            'aria-label': '点名的 skill',
             rows: previewRows(preview.skillsText, 3),
             value: preview.skillsText,
             placeholder: 'coding-skill',
@@ -1892,6 +1932,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           title: standalone ? '管家' : '按住这里拖',
         },
           h('span', {
+            'aria-hidden': true,
             style: {
               color: theme.muted, fontSize: 12, letterSpacing: 1, lineHeight: 1,
               marginRight: -2,
@@ -1899,6 +1940,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           }, '⠿'),
           // 品牌点：整块面板只有这里和「选中态」用饱和 accent，别的地方一律不抢。
           h('span', {
+            'aria-hidden': true,
             style: {
               width: 6, height: 6, borderRadius: 1, flex: '0 0 auto',
               background: theme.accent, boxShadow: '0 0 8px ' + alphaVar(theme.accent, '99'),
@@ -1914,6 +1956,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           // 「弹出」和「收起」只对内嵌小窗有意义：独立窗口自己就是一个窗口，
           // 没有可弹出去的地方，也不该能把自己收成一个胶囊（收起来就再也点不到了）。
           standalone ? null : h('button', {
+            'aria-label': '弹成独立窗口',
             style: {
               marginLeft: 'auto', padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
               background: 'transparent', color: theme.muted, fontSize: 12,
@@ -1924,6 +1967,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             onClick: popOut,
           }, '弹出'),
           h('button', {
+            'aria-label': '切换配色，当前 ' + theme.name,
             style: {
               ...(standalone ? { marginLeft: 'auto' } : {}),
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
@@ -1937,6 +1981,8 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           // 外观（c76）：大小 / 透明度 / 配色全收进这颗按钮。顶栏只留一个入口，
           // 不再往顶栏上一路加开关——那排已经够挤了。
           h('button', {
+            'aria-label': '外观设置',
+            'aria-expanded': appearanceOpen ? 'true' : 'false',
             style: {
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
               background: appearanceOpen ? alphaVar(theme.accent, '22') : 'transparent',
@@ -1949,6 +1995,8 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           }, '外观'),
           // 说人话：整板在「原文 / 大白话」之间切。开关状态记在 localStorage。
           h('button', {
+            'aria-label': plainMode ? '切回原文' : '翻成大白话',
+            'aria-pressed': plainMode ? 'true' : 'false',
             style: {
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
               background: plainMode ? alphaVar(theme.accent, '22') : 'transparent',
@@ -1960,6 +2008,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             onClick: togglePlain,
           }, plainMode ? '人话' : '说人话'),
           standalone ? null : h('button', {
+            'aria-label': '收起面板',
             style: {
               padding: '1px 7px', borderRadius: 3, cursor: 'pointer',
               background: 'transparent', color: theme.muted, fontSize: 12,
@@ -1975,6 +2024,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         // Esc 也关：挡板同时带 onKeyDown，焦点在浮层里（拖滑杆时）按 Esc 也能收掉。
         appearanceOpen ? h('div', {
           key: '__appearanceBackdrop',
+          'aria-hidden': true,
           onClick: () => setAppearanceOpen(false),
           onKeyDown: (ev) => {
             if (ev?.key === 'Escape') {
@@ -1987,6 +2037,9 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
 
         appearanceOpen ? h('div', {
           key: '__appearancePop',
+          role: 'dialog',
+          'aria-modal': true,
+          'aria-label': '外观设置',
           // 浮层自己吃掉点击，别让它冒到挡板上又把自己关了。
           onClick: (ev) => ev.stopPropagation(),
           style: {
@@ -2007,6 +2060,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                 const on = embeddedW === clampWidth(width, DEFAULT_SIZE.embedded.w)
                 return h('button', {
                   key: 'emb' + width,
+                  'aria-label': '内嵌宽度 ' + width,
                   title: '内嵌宽度 ' + width,
                   onClick: () => pickSize('embedded', width),
                   style: {
@@ -2025,6 +2079,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                 const on = STANDALONE_MAX_W === clampWidth(width, DEFAULT_SIZE.standalone.w)
                 return h('button', {
                   key: 'solo' + width,
+                  'aria-label': '独立窗口宽度 ' + width,
                   title: '独立窗口宽度 ' + width,
                   onClick: () => pickSize('standalone', width),
                   style: {
@@ -2049,6 +2104,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
               h('input', {
                 type: 'range', min: MIN_OPACITY, max: 100, step: 1,
+                'aria-label': '面板透明度',
                 value: clampOpacity(opacity),
                 title: '拖动调透明度，最低 ' + MIN_OPACITY + '%',
                 onChange: (ev) => pickOpacity(ev.target.value),
@@ -2071,6 +2127,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                 const on = index === themeIndex
                 return h('button', {
                   key: 'theme' + item.id,
+                  'aria-label': '配色：' + item.name,
                   title: '配色：' + item.name,
                   onClick: () => applyTheme(index),
                   style: {
@@ -2084,6 +2141,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                 },
                   // 色块预览：三层底色叠一条，比只写名字好认。
                   h('span', {
+                    'aria-hidden': true,
                     style: {
                       width: 10, height: 10, borderRadius: 2, flex: '0 0 auto',
                       background: item.surface, border: '1px solid ' + item.alt,
@@ -2140,6 +2198,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           // 按钮贴着框底边（flex-end），不再居中浮着。
           return h('div', { style: { display: 'flex', gap: 5, alignItems: 'flex-end' } },
             h('textarea', {
+              'aria-label': '主线内容',
               value: mainlineDraft,
               rows: textareaRows(mainlineDraft),
               autoFocus: true,
@@ -2161,6 +2220,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             }),
             h('button', {
               title: '存下这句主线（Ctrl+Enter）',
+              'aria-label': '保存主线',
               onClick: saveMainline,
               style: { ...editBtnStyle(theme, theme.accent, false), flex: '0 0 auto', whiteSpace: 'nowrap' },
             }, '保存'),
@@ -2175,6 +2235,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             h('div', { style: { flex: '1 1 auto', lineHeight: 1.55 } }, mainlineText),
             h('button', {
               title: '改这句主线',
+              'aria-label': '修改主线',
               onClick: () => { setMainlineDraft(mainlineText); setMainlineEdit(true) },
               style: plainBtnStyle(theme, theme.muted),
             }, '改'),
@@ -2187,6 +2248,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           }, '还没写主线。点下面的“改主线”或者用 butler mainline <一句话> 填一句'),
           h('button', {
             title: '在这填一句主线',
+            'aria-label': '填写主线',
             onClick: () => { setMainlineDraft(''); setMainlineEdit(true) },
             style: plainBtnStyle(theme, theme.accent),
           }, '填主线'),
@@ -2229,12 +2291,14 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                   h('input', {
                     type: 'checkbox',
                     checked: note.done === true,
+                    'aria-label': (note.done === true ? '恢复这条短期目标：' : '完成这条短期目标：') + String(note.text ?? ''),
                     title: note.done === true ? '点一下恢复成没做完' : '做完就勾上',
                     onChange: () => toggleNote(index),
                     style: { marginTop: 2, cursor: 'pointer', WebkitAppRegion: 'no-drag' },
                   }),
                   editing
                     ? h('textarea', {
+                        'aria-label': '修改短期目标',
                         value: noteEdit.text,
                         rows: textareaRows(noteEdit.text),
                         autoFocus: true,
@@ -2257,18 +2321,29 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                     // 双击进编辑态（打错一个字不用删掉重打）。
                     : h('span', {
                         title: '双击改这条',
+                        role: 'button',
+                        tabIndex: 0,
+                        'aria-label': '编辑这条短期目标：' + String(note.text ?? ''),
                         onDoubleClick: () => setNoteEdit({ index, text: note.text }),
+                        onKeyDown: (event) => {
+                          if (event?.key === 'Enter' || event?.key === ' ') {
+                            event.preventDefault?.()
+                            setNoteEdit({ index, text: note.text })
+                          }
+                        },
                         style: { ...boxStyle, cursor: 'text' },
                       }, note.text),
                   editing
                     ? h('button', {
                         title: '存下这条（Ctrl+Enter）',
+                        'aria-label': '保存这条短期目标',
                         onClick: () => editNote(index, noteEdit.text),
                         style: { ...editBtnStyle(theme, theme.accent, false), flex: '0 0 auto', whiteSpace: 'nowrap' },
                       }, '保存')
                     : null,
                   h('button', {
                     title: '删掉这条',
+                    'aria-label': '删掉这条短期目标',
                     onClick: () => removeNote(index),
                     style: { ...plainBtnStyle(theme, theme.muted), flex: '0 0 auto' },
                   }, '✕'),
@@ -2281,6 +2356,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             style: { display: 'flex', gap: 5, alignItems: 'flex-end', marginTop: GAP_BLOCK },
           },
             h('textarea', {
+              'aria-label': '新的短期目标',
               value: noteDraft,
               rows: textareaRows(noteDraft),
               placeholder: '下一条短期目标',
@@ -2298,6 +2374,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             }),
             h('button', {
               title: '记下这条',
+              'aria-label': '记下这条短期目标',
               onClick: addNote,
               // 不叫「加」：卡片列表底下那颗加卡的按钮就是「加」，两颗同名的话
               // 测试里 buttonOf('加') 会先撞到这一颗，把加卡那条老断言带歪。
@@ -2355,6 +2432,8 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           const color = chip.key === 'all' ? theme.accent : (theme[chip.key] ?? theme.muted)
           return h('button', {
             key: chip.key,
+            'aria-label': '筛选：' + chip.label + '（' + chip.count + ' 张）',
+            'aria-pressed': on ? 'true' : 'false',
             title: on ? '再点一下取消筛选，回全部' : '只看「' + chip.label + '」的卡',
             onClick: () => pickStatus(chip.key),
             style: {
@@ -2383,6 +2462,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         adding
           ? h('div', { key: '__adding', style: { display: 'flex', gap: 5, marginTop: 2 } },
               h('input', {
+                'aria-label': '新卡标题',
                 value: newTitle,
                 autoFocus: true,
                 placeholder: '新卡标题',
@@ -2401,17 +2481,20 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
               }),
               h('button', {
                 title: '存下这张卡',
+                'aria-label': '保存新卡',
                 onClick: addCard,
                 style: editBtnStyle(theme, theme.accent, false),
               }, '加'),
               h('button', {
                 title: '不加了',
+                'aria-label': '取消加卡',
                 onClick: () => { setAdding(false); setNewTitle('') },
                 style: plainBtnStyle(theme, theme.muted),
               }, '算了'),
             )
           : h('button', {
               key: '__add',
+              'aria-label': '加一张卡',
               title: '加一张卡（默认未开）',
               onClick: () => {
                 setEditing(null)
@@ -2438,6 +2521,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           }, proposal.why),
           h('div', { style: { marginTop: 5, display: 'flex', gap: 6 } },
             h('button', {
+              'aria-label': '派出提议：' + String(proposal.title ?? ''),
               style: {
                 padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
                 background: theme.btn, color: theme.text,
@@ -2446,6 +2530,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
               onClick: () => post('dispatch', { cardId: proposal.id }),
             }, '派卡'),
             h('button', {
+              'aria-label': '划掉提议：' + String(proposal.title ?? ''),
               style: {
                 padding: '2px 9px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
                 background: 'transparent', color: theme.muted,
@@ -2469,6 +2554,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         // 这个按钮留给「想把开机词给别人 / 想自己改两句再发」的场合。
         h('button', {
           key: 'bootword',
+          'aria-label': '复制开机词到剪贴板',
           title: '把 管家开机词.md 的全文复制到剪贴板（开张时会自动推进会话，这个按钮是手动备份用）',
           disabled: busy === 'bootword',
           onClick: copyBootword,
@@ -2534,6 +2620,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
                 // 误点一下把管家清掉，代价比多看一眼大）。
                 h('button', {
                   key: 'appoint',
+                  'aria-label': isButler ? '这个会话已经是管家' : '让这个会话开张当管家',
                   title: isButler
                     ? '这个会话已经是管家了'
                     : '开张：让这个会话当管家（写进 board.json），并把开机词直接推进去',
@@ -2578,6 +2665,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         // 折叠提示：还有几个会话没摆出来。点一下展开（按 mtime 倒序，新的在前）。
         (hiddenSessions > 0 || showAllSessions && sessions.length > SESSION_LIMIT) && h('button', {
           key: 'more',
+          'aria-label': showAllSessions ? '收起会话列表' : '展开全部会话',
           onClick: () => setShowAllSessions((prev) => !prev),
           style: {
             marginTop: 2, padding: '1px 7px', borderRadius: 5, fontSize: 12,
@@ -2599,6 +2687,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           }, '开机词全文（全选复制）：'),
           h('textarea', {
             readOnly: true,
+            'aria-label': '开机词全文',
             value: bootword,
             rows: 8,
             onFocus: (event) => event.target.select(),
@@ -3768,9 +3857,18 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           ? h('div', {
             key: 'homeAnchor',
             ref: anchorRef,
+            role: 'button',
+            tabIndex: 0,
+            'aria-label': '把管家胶囊放回原位',
             onPointerEnter: () => setAnchorHot(true),
             onPointerLeave: () => setAnchorHot(false),
             onClick: resetToHome,
+            onKeyDown: (event) => {
+              if (event?.key === 'Enter' || event?.key === ' ') {
+                event.preventDefault?.()
+                resetToHome()
+              }
+            },
             title: '点一下放回原位',
             style: {
               position: 'fixed', ...homeCorner(),
@@ -3786,6 +3884,9 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
           : null
         return h(react.Fragment, null, anchor, h('div', {
           ref: boxRef,
+          role: 'button',
+          tabIndex: 0,
+          'aria-label': (runningCount > 0 ? '打开管家看板（在跑 ' + runningCount + ' 个）' : '打开管家看板（空闲）'),
           style: {
             ...shell, ...placement,
             padding: '6px 12px', borderRadius: 999,
@@ -3800,11 +3901,17 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             if (movedRef.current) { movedRef.current = false; return }
             toggle()
           },
+          onKeyDown: (event) => {
+            if (event?.key === 'Enter' || event?.key === ' ') {
+              event.preventDefault?.()
+              toggle()
+            }
+          },
           title: runningCount > 0
             ? '有 ' + runningCount + ' 个工人在跑。点开看板'
             : '现在没有工人在跑。点开看板',
         },
-          h('span', { style: { color: theme.accent } }, '◆'),
+          h('span', { 'aria-hidden': true, style: { color: theme.accent } }, '◆'),
           '管家',
           // 0 也写出来，写「空闲」而不是留白：留白读不出是「没人跑」还是「面板没数据」。
           runningCount > 0
@@ -3998,6 +4105,25 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
     // 拦的是弹出菜单本身，Ctrl+C / Ctrl+V / Ctrl+A 这些快捷键不受影响。
     // 内嵌浮窗里只拦自己这块 DOM，不碰 DSH 主界面；独立窗口里整页都是它，
     // 连空白处的右键也一起拦掉。
+    // 键盘焦点看得见（c133）：走 CSS 变量 --butler-accent，不写死色值；
+    // 只加 outline，不动别的视觉属性。输入框自带的 outline: none 内联样式
+    // 优先级比普通样式表高，所以这里用 !important 把它盖回来。
+    const FOCUS_STYLE_ID = 'dsh-butler-focus-style'
+    function ensureFocusStyle() {
+      try {
+        if (typeof document === 'undefined' || typeof document.createElement !== 'function') return
+        if (typeof document.getElementById === 'function' && document.getElementById(FOCUS_STYLE_ID)) return
+        const style = document.createElement('style')
+        if (!style) return
+        style.id = FOCUS_STYLE_ID
+        style.textContent = 'button:focus-visible, [role="button"]:focus-visible, input:focus-visible, '
+          + 'textarea:focus-visible, select:focus-visible, [tabindex]:focus-visible { '
+          + 'outline: 2px solid var(--butler-accent) !important; outline-offset: 2px; }'
+        const parent = document.head || document.body
+        if (parent && typeof parent.appendChild === 'function') parent.appendChild(style)
+      } catch { /* ignore */ }
+    }
+
     function sealContextMenu(host) {
       const block = (event) => {
         try { event.preventDefault() } catch { /* 合成事件上偶尔没有这个方法 */ }
@@ -4012,6 +4138,7 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
       if (document.getElementById(MOUNT_ID)) return
       // 只存 ctx，工作区根交给 currentWorkspacePath() 每次现算（会话随时可能切走）。
       BTX = ctx
+      ensureFocusStyle()
       const host = document.createElement('div')
       host.id = MOUNT_ID
       sealContextMenu(host)
