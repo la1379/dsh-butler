@@ -3760,6 +3760,226 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
+   * settleDispatchedCards 的会话索引一段（c128 搬出，行为不变）：
+   * loadIndex 只跑一次、懒加载的语义照旧。
+   *
+   * 返回 { lookup, livenessIndex }：lookup 原样；livenessIndex 是读当前判活索引的
+   * 取值器（loadIndex 跑过之后才有值，主循环只在 lookup 之后读它）。
+   */
+  const createSessionLookup = (sessionsRoot, workspaceCwd) => {
+    let byId = null
+    let livenessIndex = null
+    const loadIndex = async () => {
+      if (byId) return
+      // collectSessions 只扫一个 cwd 目录，够用：派出去的会话就建在这个工作区下。
+      // 传 null 表示不过滤归档——归档只影响面板显示，不影响这张卡跑没跑完。
+      //
+      // known 单独探一次：collectSessions 把 readdir 的错吞了、返回空数组，
+      // 「目录读不到」和「目录里真没有会话」在它那里长得一模一样。
+      // 这两种情况必须分开——前者判不了（不许结算），后者是真没有（可以结算）。
+      let known = false
+      try {
+        await readdir(join(sessionsRoot, encodeCwd(workspaceCwd)))
+        known = true
+      } catch {
+        known = false
+      }
+      const list = known ? await collectSessions(sessionsRoot, workspaceCwd, null) : []
+      byId = new Map(list.map((item) => [item.id, item]))
+      // 判活索引：本插件拿不到宿主「正在跑 turn」的清单，running 只能是空集——
+      // 收敛在「日志 + 目录清单」上，宁可少结算，不猜它在跑。
+      const listed = new Set()
+      for (const item of list) {
+        listed.add(item.id)
+        listed.add('session-' + normalizeSessionId(item.id))
+        listed.add(normalizeSessionId(item.id))
+      }
+      livenessIndex = { known, running: new Set(), listed }
+    }
+    const lookup = async (sessionId) => {
+      await loadIndex()
+      // 目录名可能是裸 uuid，也可能是 session-<uuid>，两种写法都试。
+      return byId.get(sessionId) || byId.get('session-' + normalizeSessionId(sessionId)) || null
+    }
+    return { lookup, livenessIndex: () => livenessIndex }
+  }
+
+  /**
+   * settleDispatchedCards 的 running 分支（c128 搬出，行为不变）：
+   * 卡监督 buildCardWatch → 越界审计 → 「变没变才写」→ 盯卡提醒。
+   * 只写 card.watch / result.alerts / result.skipped，不改卡状态。
+   */
+  const applyCardWatch = async ({ card, verdict, result, nowMs, now, boardPath, dispatchedAtMs, workspaceCwd, sessionId }) => {
+    // —— 卡监督（t44）——
+    // 以前这里直接 continue：卡在 doing、会话还在跑，插件完全不看它在干什么。
+    // 现在顺手把「最近碰了哪些文件、有没有写、跟 scope 对不对得上」写进 card.watch。
+    //
+    // 只用已经解出来的 verdict.text，不再读一次日志：一轮最多 20 张卡，
+    // 每张再读 512KB 尾巴是白花的 IO（readSessionVerdict 已经把 text 带回来了）。
+    //
+    // 只写 card.watch：不改状态、不 abort、不动 note。检测和处置分开——
+    // 这里判断错了最坏是角标难看，不是把一张正在干活的卡掐掉。
+    //
+    // ageMs = 这张卡派出到现在多久，空转判定要用它挡掉「刚派出去就在连读」的误报。
+    // 老卡没记 dispatchedAt → 传 undefined，buildCardWatch 按「不报空转」处理。
+    const watch = buildCardWatch(readSessionActivity(verdict.text), card.scope, {
+      nowMs,
+      idleMs: verdict.idleMs,
+      workspaceCwd,
+      ageMs: Number.isFinite(dispatchedAtMs) ? nowMs - dispatchedAtMs : undefined,
+    })
+    // —— 越界审计（事后可回溯）——
+    // card.watch.outOfScope 只留最近 8 个、下一轮就覆盖，事后查不到。
+    // 这里把每一笔逐条追加进板目录下的 audit/<YYYY-MM>.jsonl，
+    // 同卡+同文件+同一天只记一条。
+    //
+    // 审计是副作用，不是板子的改动：这里绝不碰 result.changed。
+    // 写失败只 warn 一行、照常往下走——审计挂了不能拖垮结算，
+    // 也不能让越界「看起来没发生」（下面的 card.watch 照旧写）。
+    for (const file of watch?.outOfScope ?? []) {
+      try {
+        await appendOutOfScopeWriteOnce(
+          { ts: now, cardId: String(card.id ?? ''), file },
+          { boardPath },
+        )
+      } catch (error) {
+        console.warn('[butler] 越界审计写失败：' + String(error?.message ?? error))
+      }
+    }
+    if (watch) {
+      // 写不写：只看「实质内容」变没变，不看时间戳漂移。
+      //
+      // 2026-11-07 改。原来这里每轮都刷新，注释里估的代价是「一分钟多写一次板，
+      // 不算事」——估小了。c42 那张卡跑测试时抓到：「真实 board.json 没被改」
+      // 这条断言开始失败。原因是有 doing+带 scope 的卡在跑时，watch.at 每轮都变，
+      // 于是 board 永远处于「被改过」的状态，60 秒写一次盘。
+      // 后果不只是多一次 IO：任何「拿前后快照比有没有被改」的东西都会失效
+      // （测试、别的插件、手写对比脚本），而且 t29 那把锁每分钟被抢一次。
+      //
+      // 现在：level / outOfScope / recentTools 是实质内容，变了才写。
+      // at 和 idleMin 是「这次看一眼」的读数，随它漂——面板要准确时间，
+      // 从外面按 sessionId 读日志 mtime 现算，别指望板里这个字段是最新的。
+      const prev = card.watch
+      const same = Boolean(prev)
+        && prev.level === watch.level
+        && JSON.stringify(prev.outOfScope ?? []) === JSON.stringify(watch.outOfScope ?? [])
+        && JSON.stringify(prev.recentTools ?? []) === JSON.stringify(watch.recentTools ?? [])
+
+      // —— 盯卡提醒（t25）：异常不只在角标里躺着，要推给管家 ——
+      //
+      // 为什么在这里判、不另开一趟扫描：这一轮已经把日志尾巴读出来了、
+      // 已经把 watch 算出来了，再读一遍是白花 IO。
+      //
+      // alertedAt 跟着 watch 一起写进卡里，跟上面的「变没变才写」不冲突：
+      // 提醒本身就是要写盘的那件事（它改了 alertedAt），下一轮 same 又成立，
+      // 板不会因为提醒而过上每 60 秒一写的生活。
+      //
+      // 记账先于发送：这里只把「该提醒」写进 result.alerts，真正发消息在锁外
+      // （settleRound 里）。在锁里发 prompt 会把一次建会话+发消息的耗时
+      // 塞进锁里，别的写板要排队。代价是「标记了但发送失败会白等 30 分钟」——
+      // 认了：发送失败本来就少见，而每条提醒都不是命，下一张卡还会再提醒。
+      //
+      // alertedAt 必须三条分支都照顾到（2026-11-28 修）：buildCardWatch 返回的
+      // watch 不带 alertedAt，只有真发提醒那一支才该更新它。其它两支漏了它就等于
+      // 把节流记录冲掉——level 在 ok 和 stalled 之间振荡一次，下一轮
+      // prev?.alertedAt 为空、当成第一次，2 分钟后又报一条。
+      const keptAlertedAt = prev && typeof prev === 'object' ? prev.alertedAt : undefined
+      if (watch.level !== 'ok') {
+        const lastAlert = Date.parse(String(prev?.alertedAt ?? ''))
+        if (!Number.isFinite(lastAlert) || nowMs - lastAlert >= WATCH_ALERT_GAP_MS) {
+          card.watch = { ...watch, alertedAt: now }
+          result.changed = true
+          result.alerts.push({
+            id: String(card.id ?? ''),
+            title: String(card.title ?? ''),
+            level: watch.level,
+            outOfScope: watch.outOfScope ?? [],
+            idleMin: watch.idleMin,
+            sessionId,
+          })
+        } else if (!same) {
+          card.watch = { ...watch, alertedAt: keptAlertedAt }
+          result.changed = true
+        }
+      } else if (!same) {
+        card.watch = { ...watch, alertedAt: keptAlertedAt }
+        result.changed = true
+      }
+    }
+    result.skipped.push({ id: card.id, why: verdict.why ?? '还在跑' })
+  }
+
+  /**
+   * settleDispatchedCards 的非 running 分支（c128 搬出，行为不变）：
+   * 改卡结算 + 执行历史回填 + result.settled + 「活干完了」的 notices。
+   * 同步的：这一块里没有 await，别给它加 async。
+   */
+  const settleOneCard = ({ card, status, reason, now, sessionId, result }) => {
+    // 结算字段就这两个，不往 note 里塞：note 是用户自己写的地方，
+    // 系统结算再往里追加，用户改一次备注就把它冲没了。
+    card.status = status
+    card.settledAt = now
+    card.settleReason = reason
+    card.updatedAt = now
+    // 执行历史回填：按 sessionId 从后往前找最后一条（同一会话被派两次时认最近那条）。
+    // 老卡没有 executions / 找不到对应条目 → 什么都不补，绝不凭空建空数组。
+    if (Array.isArray(card.executions) && card.executions.length) {
+      for (let i = card.executions.length - 1; i >= 0; i -= 1) {
+        const entry = card.executions[i]
+        if (!entry || typeof entry !== 'object') continue
+        if (String(entry.sessionId ?? '') !== sessionId) continue
+        entry.result = status
+        entry.settledAt = now
+        entry.settleReason = reason
+        break
+      }
+    }
+    const title = clean(card.title ?? '')
+    result.settled.push({ id: card.id, status, reason, title })
+    result.changed = true
+    // —— 第 0 类：「活干完了」要主动说一声 ——
+    // 盯卡提醒只发异常，活正常干完时没有任何东西会告诉管家，它只能人肉轮询 board
+    // 或者等人来问（2026-12-02 因此漏看 c75 一小时二十二分）。
+    // settledNotifiedAt 不是节流而是「这条已经通知过」的记号：写在同一次写盘里，
+    // 所以发送失败也不会回滚、下一轮也不会重发。
+    if (!card.settledNotifiedAt) {
+      card.settledNotifiedAt = now
+      result.notices.settled.push({ id: card.id, title, status, reason })
+    }
+  }
+
+  /**
+   * settleDispatchedCards 的结算自纠一段（c128 搬出，行为不变）。
+   */
+  const correctSettledCards = (cards, now, result) => {
+    // —— 结算自纠：settleReason 和 status 对不上的卡 ——
+    // 实测矛盾（c40）：settleReason=interrupted、settledAt=06:17，但 status=review。
+    // 来路是「结算只处理 doing 卡」——工人拿到结果后自己 move 到 review，
+    // 结算那轮只写了 settleReason、没纠正 status；下一轮它已经不在 doing，被整段跳过，
+    // 于是「被中断」的卡永远挂着待验收。
+    //
+    // 只修这一种组合：有 settleReason、且 status === 'review'。
+    // 别的状态一概不碰，尤其：
+    //   - 人工设的 blocked（blocked 是报警态，不是结算能改的）
+    //   - completed 的 review（表里就是 review，算出来跟现状一样，不动）
+    //   - todo/done 上有 settleReason（重派清戳没跟上等，属别的问题，不在这里猜）
+    for (const card of cards) {
+      if (!card || typeof card !== 'object') continue
+      if (card.status !== 'review') continue
+      const reason = String(card.settleReason ?? '')
+      if (!reason) continue
+      if (!Object.prototype.hasOwnProperty.call(SETTLE_KIND_STATUS, reason)) continue
+      const want = SETTLE_KIND_STATUS[reason]
+      if (!want || want === card.status) continue
+      const from = card.status
+      card.status = want
+      card.updatedAt = now
+      result.corrected.push({ id: card.id, from, to: want })
+      result.changed = true
+    }
+  }
+
+  /**
    * 执行结算：把「派出去跑完的会话」对应的 doing 卡推到 review。
    *
    * 为什么要它：dispatch 之后卡停在 doing，用户必须自己去看会话列表、
@@ -3815,40 +4035,8 @@ export function apply(ctx, rawConfig = {}) {
       // 会话日志按 cwd 分目录，板所在目录就是派卡时的 cwd（dispatch 用 ws||workspaceCwd）。
       const workspaceCwd = options.workspaceCwd || dirname(boardPath)
       const sessionsRoot = options.sessionsRoot || config.sessionsRoot
-      let byId = null
-      let livenessIndex = null
-      const loadIndex = async () => {
-        if (byId) return
-        // collectSessions 只扫一个 cwd 目录，够用：派出去的会话就建在这个工作区下。
-        // 传 null 表示不过滤归档——归档只影响面板显示，不影响这张卡跑没跑完。
-        //
-        // known 单独探一次：collectSessions 把 readdir 的错吞了、返回空数组，
-        // 「目录读不到」和「目录里真没有会话」在它那里长得一模一样。
-        // 这两种情况必须分开——前者判不了（不许结算），后者是真没有（可以结算）。
-        let known = false
-        try {
-          await readdir(join(sessionsRoot, encodeCwd(workspaceCwd)))
-          known = true
-        } catch {
-          known = false
-        }
-        const list = known ? await collectSessions(sessionsRoot, workspaceCwd, null) : []
-        byId = new Map(list.map((item) => [item.id, item]))
-        // 判活索引：本插件拿不到宿主「正在跑 turn」的清单，running 只能是空集——
-        // 收敛在「日志 + 目录清单」上，宁可少结算，不猜它在跑。
-        const listed = new Set()
-        for (const item of list) {
-          listed.add(item.id)
-          listed.add('session-' + normalizeSessionId(item.id))
-          listed.add(normalizeSessionId(item.id))
-        }
-        livenessIndex = { known, running: new Set(), listed }
-      }
-      const lookup = async (sessionId) => {
-        await loadIndex()
-        // 目录名可能是裸 uuid，也可能是 session-<uuid>，两种写法都试。
-        return byId.get(sessionId) || byId.get('session-' + normalizeSessionId(sessionId)) || null
-      }
+      const sessionLookup = createSessionLookup(sessionsRoot, workspaceCwd)
+      const lookup = sessionLookup.lookup
 
       const now = new Date(nowMs).toISOString()
       let checked = 0
@@ -3867,6 +4055,7 @@ export function apply(ctx, rawConfig = {}) {
         if (!session || !session.file) {
           // 宿主清单读不到（known=false）：判不了，这轮一张都不结算。这是三档里的第二档——
           // 以前这里和「真没有这个会话」混在一起走，看不出区别。
+          const livenessIndex = sessionLookup.livenessIndex()
           if (livenessIndex && !livenessIndex.known) {
             result.skipped.push({ id: card.id, why: '会话清单读不到，判不了' })
             continue
@@ -3887,7 +4076,7 @@ export function apply(ctx, rawConfig = {}) {
             nowMs,
             staleMs: options.staleMs,
             startedAt: Number.isFinite(dispatchedAtMs) ? dispatchedAtMs : 0,
-            liveness: livenessIndex,
+            liveness: sessionLookup.livenessIndex(),
             sessionId,
           })
         } catch {
@@ -3895,103 +4084,7 @@ export function apply(ctx, rawConfig = {}) {
           continue
         }
         if (verdict.state === 'running') {
-          // —— 卡监督（t44）——
-          // 以前这里直接 continue：卡在 doing、会话还在跑，插件完全不看它在干什么。
-          // 现在顺手把「最近碰了哪些文件、有没有写、跟 scope 对不对得上」写进 card.watch。
-          //
-          // 只用已经解出来的 verdict.text，不再读一次日志：一轮最多 20 张卡，
-          // 每张再读 512KB 尾巴是白花的 IO（readSessionVerdict 已经把 text 带回来了）。
-          //
-          // 只写 card.watch：不改状态、不 abort、不动 note。检测和处置分开——
-          // 这里判断错了最坏是角标难看，不是把一张正在干活的卡掐掉。
-          //
-          // ageMs = 这张卡派出到现在多久，空转判定要用它挡掉「刚派出去就在连读」的误报。
-          // 老卡没记 dispatchedAt → 传 undefined，buildCardWatch 按「不报空转」处理。
-          const watch = buildCardWatch(readSessionActivity(verdict.text), card.scope, {
-            nowMs,
-            idleMs: verdict.idleMs,
-            workspaceCwd,
-            ageMs: Number.isFinite(dispatchedAtMs) ? nowMs - dispatchedAtMs : undefined,
-          })
-          // —— 越界审计（事后可回溯）——
-          // card.watch.outOfScope 只留最近 8 个、下一轮就覆盖，事后查不到。
-          // 这里把每一笔逐条追加进板目录下的 audit/<YYYY-MM>.jsonl，
-          // 同卡+同文件+同一天只记一条。
-          //
-          // 审计是副作用，不是板子的改动：这里绝不碰 result.changed。
-          // 写失败只 warn 一行、照常往下走——审计挂了不能拖垮结算，
-          // 也不能让越界「看起来没发生」（下面的 card.watch 照旧写）。
-          for (const file of watch?.outOfScope ?? []) {
-            try {
-              await appendOutOfScopeWriteOnce(
-                { ts: now, cardId: String(card.id ?? ''), file },
-                { boardPath },
-              )
-            } catch (error) {
-              console.warn('[butler] 越界审计写失败：' + String(error?.message ?? error))
-            }
-          }
-          if (watch) {
-            // 写不写：只看「实质内容」变没变，不看时间戳漂移。
-            //
-            // 2026-11-07 改。原来这里每轮都刷新，注释里估的代价是「一分钟多写一次板，
-            // 不算事」——估小了。c42 那张卡跑测试时抓到：「真实 board.json 没被改」
-            // 这条断言开始失败。原因是有 doing+带 scope 的卡在跑时，watch.at 每轮都变，
-            // 于是 board 永远处于「被改过」的状态，60 秒写一次盘。
-            // 后果不只是多一次 IO：任何「拿前后快照比有没有被改」的东西都会失效
-            // （测试、别的插件、手写对比脚本），而且 t29 那把锁每分钟被抢一次。
-            //
-            // 现在：level / outOfScope / recentTools 是实质内容，变了才写。
-            // at 和 idleMin 是「这次看一眼」的读数，随它漂——面板要准确时间，
-            // 从外面按 sessionId 读日志 mtime 现算，别指望板里这个字段是最新的。
-            const prev = card.watch
-            const same = Boolean(prev)
-              && prev.level === watch.level
-              && JSON.stringify(prev.outOfScope ?? []) === JSON.stringify(watch.outOfScope ?? [])
-              && JSON.stringify(prev.recentTools ?? []) === JSON.stringify(watch.recentTools ?? [])
-
-            // —— 盯卡提醒（t25）：异常不只在角标里躺着，要推给管家 ——
-            //
-            // 为什么在这里判、不另开一趟扫描：这一轮已经把日志尾巴读出来了、
-            // 已经把 watch 算出来了，再读一遍是白花 IO。
-            //
-            // alertedAt 跟着 watch 一起写进卡里，跟上面的「变没变才写」不冲突：
-            // 提醒本身就是要写盘的那件事（它改了 alertedAt），下一轮 same 又成立，
-            // 板不会因为提醒而过上每 60 秒一写的生活。
-            //
-            // 记账先于发送：这里只把「该提醒」写进 result.alerts，真正发消息在锁外
-            // （settleRound 里）。在锁里发 prompt 会把一次建会话+发消息的耗时
-            // 塞进锁里，别的写板要排队。代价是「标记了但发送失败会白等 30 分钟」——
-            // 认了：发送失败本来就少见，而每条提醒都不是命，下一张卡还会再提醒。
-            //
-            // alertedAt 必须三条分支都照顾到（2026-11-28 修）：buildCardWatch 返回的
-            // watch 不带 alertedAt，只有真发提醒那一支才该更新它。其它两支漏了它就等于
-            // 把节流记录冲掉——level 在 ok 和 stalled 之间振荡一次，下一轮
-            // prev?.alertedAt 为空、当成第一次，2 分钟后又报一条。
-            const keptAlertedAt = prev && typeof prev === 'object' ? prev.alertedAt : undefined
-            if (watch.level !== 'ok') {
-              const lastAlert = Date.parse(String(prev?.alertedAt ?? ''))
-              if (!Number.isFinite(lastAlert) || nowMs - lastAlert >= WATCH_ALERT_GAP_MS) {
-                card.watch = { ...watch, alertedAt: now }
-                result.changed = true
-                result.alerts.push({
-                  id: String(card.id ?? ''),
-                  title: String(card.title ?? ''),
-                  level: watch.level,
-                  outOfScope: watch.outOfScope ?? [],
-                  idleMin: watch.idleMin,
-                  sessionId,
-                })
-              } else if (!same) {
-                card.watch = { ...watch, alertedAt: keptAlertedAt }
-                result.changed = true
-              }
-            } else if (!same) {
-              card.watch = { ...watch, alertedAt: keptAlertedAt }
-              result.changed = true
-            }
-          }
-          result.skipped.push({ id: card.id, why: verdict.why ?? '还在跑' })
+          await applyCardWatch({ card, verdict, result, nowMs, now, boardPath, dispatchedAtMs, workspaceCwd, sessionId })
           continue
         }
 
@@ -4002,64 +4095,10 @@ export function apply(ctx, rawConfig = {}) {
           continue
         }
 
-        // 结算字段就这两个，不往 note 里塞：note 是用户自己写的地方，
-        // 系统结算再往里追加，用户改一次备注就把它冲没了。
-        card.status = status
-        card.settledAt = now
-        card.settleReason = reason
-        card.updatedAt = now
-        // 执行历史回填：按 sessionId 从后往前找最后一条（同一会话被派两次时认最近那条）。
-        // 老卡没有 executions / 找不到对应条目 → 什么都不补，绝不凭空建空数组。
-        if (Array.isArray(card.executions) && card.executions.length) {
-          for (let i = card.executions.length - 1; i >= 0; i -= 1) {
-            const entry = card.executions[i]
-            if (!entry || typeof entry !== 'object') continue
-            if (String(entry.sessionId ?? '') !== sessionId) continue
-            entry.result = status
-            entry.settledAt = now
-            entry.settleReason = reason
-            break
-          }
-        }
-        const title = clean(card.title ?? '')
-        result.settled.push({ id: card.id, status, reason, title })
-        result.changed = true
-        // —— 第 0 类：「活干完了」要主动说一声 ——
-        // 盯卡提醒只发异常，活正常干完时没有任何东西会告诉管家，它只能人肉轮询 board
-        // 或者等人来问（2026-12-02 因此漏看 c75 一小时二十二分）。
-        // settledNotifiedAt 不是节流而是「这条已经通知过」的记号：写在同一次写盘里，
-        // 所以发送失败也不会回滚、下一轮也不会重发。
-        if (!card.settledNotifiedAt) {
-          card.settledNotifiedAt = now
-          result.notices.settled.push({ id: card.id, title, status, reason })
-        }
+        settleOneCard({ card, status, reason, now, sessionId, result })
       }
 
-      // —— 结算自纠：settleReason 和 status 对不上的卡 ——
-      // 实测矛盾（c40）：settleReason=interrupted、settledAt=06:17，但 status=review。
-      // 来路是「结算只处理 doing 卡」——工人拿到结果后自己 move 到 review，
-      // 结算那轮只写了 settleReason、没纠正 status；下一轮它已经不在 doing，被整段跳过，
-      // 于是「被中断」的卡永远挂着待验收。
-      //
-      // 只修这一种组合：有 settleReason、且 status === 'review'。
-      // 别的状态一概不碰，尤其：
-      //   - 人工设的 blocked（blocked 是报警态，不是结算能改的）
-      //   - completed 的 review（表里就是 review，算出来跟现状一样，不动）
-      //   - todo/done 上有 settleReason（重派清戳没跟上等，属别的问题，不在这里猜）
-      for (const card of cards) {
-        if (!card || typeof card !== 'object') continue
-        if (card.status !== 'review') continue
-        const reason = String(card.settleReason ?? '')
-        if (!reason) continue
-        if (!Object.prototype.hasOwnProperty.call(SETTLE_KIND_STATUS, reason)) continue
-        const want = SETTLE_KIND_STATUS[reason]
-        if (!want || want === card.status) continue
-        const from = card.status
-        card.status = want
-        card.updatedAt = now
-        result.corrected.push({ id: card.id, from, to: want })
-        result.changed = true
-      }
+      correctSettledCards(cards, now, result)
 
       // —— 第 1/2/3 类：板上在等人的事（review 超期 / blocked 挂太久 / 该写交接档） ——
       // 放在 changed 判断之前：板上全是 review 卡时主循环一张都不碰、changed 恒为 false，
