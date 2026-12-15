@@ -2618,6 +2618,28 @@ export function apply(ctx, rawConfig = {}) {
     return Boolean(expected) && got === expected
   }
 
+  // c136：EventSource 不能带请求头（独立窗的 x-butler-token 递不进去），所以
+  // /butler/api/events 多收一道 query 里的 token。威胁模型不变：仍然要过
+  // loopback + Host 头 + 跟 .butler-token 文件一致的 token；只开在 events
+  // 这条只读长连接上，不扩散到写操作。内嵌窗走宿主 connection 的 fence，
+  // 不拼 token，照旧放行。
+  const queryToken = (req) => {
+    try {
+      return String(new URL(req.url ?? '/', 'http://dsh.internal').searchParams.get('token') ?? '').trim()
+    } catch {
+      return ''
+    }
+  }
+  const fencedEvents = async (req) => {
+    if (await fenced(req)) return true
+    if (!isLoopback(req)) return false
+    if (!localHostOk(req)) return false
+    const got = queryToken(req)
+    if (!got) return false
+    const expected = await expectedButlerToken(req)
+    return Boolean(expected) && got === expected
+  }
+
   // 统一 fence：先问宿主的 connection（浏览器里带着 DSH 自己的登录态）。
   // 被判定为拒绝时再给一条窄路：只收 loopback 来源 + 必须带对的 .butler-token。
   //
@@ -5714,20 +5736,19 @@ export function apply(ctx, rawConfig = {}) {
       kind: 'prefix',
       path: ROUTE,
       handler: async (req, res) => {
-        if (!(await fenced(req))) {
-          json(res, 403, { ok: false, error: 'forbidden' })
-          return
-        }
         const path = new URL(req.url ?? '/', 'http://dsh.internal').pathname
         const action = path.slice(ROUTE.length).replace(/^\/+/, '')
 
         try {
-          if (action === 'state' && req.method === 'GET') {
-            json(res, 200, await state(req))
-            return
-          }
+          // c136：/butler/api/events 的 EventSource 带不了请求头，独立窗只能把
+          // token 拼在 query 里，所以这条先单独过 fencedEvents（loopback +
+          // Host + query token）；其它路由照旧走 fenced 的 header token。
           if (action === 'events' && req.method === 'GET') {
-            // c136：SSE。先把响应头落下去（长连接不能走 json()，那个会 end()），
+            if (!(await fencedEvents(req))) {
+              json(res, 403, { ok: false, error: 'forbidden' })
+              return
+            }
+            // 先把响应头落下去（长连接不能走 json()，那个会 end()），
             // 连接登记进 eventClients，写板成功时 broadcastBoardWrite 往这里 write。
             res.statusCode = 200
             res.setHeader('content-type', 'text/event-stream; charset=utf-8')
@@ -5741,6 +5762,14 @@ export function apply(ctx, rawConfig = {}) {
             const cleanup = () => { eventClients.delete(client) }
             if (typeof req.on === 'function') req.on('close', cleanup)
             if (typeof res.on === 'function') res.on('close', cleanup)
+            return
+          }
+          if (!(await fenced(req))) {
+            json(res, 403, { ok: false, error: 'forbidden' })
+            return
+          }
+          if (action === 'state' && req.method === 'GET') {
+            json(res, 200, await state(req))
             return
           }
           if (action === 'board' && req.method === 'POST') {

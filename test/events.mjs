@@ -21,10 +21,14 @@ const tmpRoot = mkdtempSync(join(tmpdir(), 'butler-events-'))
 const boardPath = join(tmpRoot, 'board.json')
 writeFileSync(boardPath, JSON.stringify({ project: '事件测试', mainline: 'SSE', cards: [], proposals: [] }, null, 2) + '\n', 'utf8')
 
-// 假宿主：宿主 connection 直接放行（不走 token 窄路），并收集路由。
+// 假宿主：宿主 connection 默认放行；只有 c136 的 query token 用例会临时翻成拒绝
+// （独立窗没有 connection 上下文，EventSource 又带不了 header）。
 const routes = []
+let hostRejects = false
 const ctx = {
-  connection: { requestRejection: () => undefined },
+  connection: {
+    requestRejection: () => (hostRejects ? { code: 'fenced' } : undefined),
+  },
   effect: (fn) => fn(),
   webServer: {
     register: (route) => {
@@ -166,6 +170,85 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
   check('订阅另一块板的连接收不到本板的写', got === before, got.slice(before.length))
   conn.res.end()
   rmSync(otherDir, { recursive: true, force: true })
+}
+
+// ── 六、c136 query token：独立窗的 EventSource 带不了 header，只认 ?token= ──
+{
+  const TOKEN = 'sse123sse123sse123sse123sse123sse123'
+  writeFileSync(join(tmpRoot, '.butler-token'), TOKEN + '\n', 'utf8')
+  hostRejects = true
+  try {
+    // 1) 宿主拒绝 + 完全没有 token → 403
+    const noTok = openEvents('/butler/api/events')
+    await Promise.resolve(noTok.handler)
+    await settle()
+    check('query token：宿主拒绝且没带 token → 403', noTok.res.statusCode === 403, 'code=' + noTok.res.statusCode)
+
+    // 2) 宿主拒绝 + 错 token → 403
+    const badTok = openEvents('/butler/api/events?token=' + encodeURIComponent('wrong-token'))
+    await Promise.resolve(badTok.handler)
+    await settle()
+    check('query token：错 token → 403', badTok.res.statusCode === 403, 'code=' + badTok.res.statusCode)
+
+    // 3) 宿主拒绝 + 对 token + 本机 Host → 200，连上先收到注释
+    const good = openEvents('/butler/api/events?ws=' + encodeURIComponent(tmpRoot) + '&token=' + encodeURIComponent(TOKEN))
+    await Promise.resolve(good.handler)
+    await settle()
+    check('query token：独立窗走 ?token= 能连上 SSE',
+      good.res.statusCode === 200
+      && String(good.res.headers['content-type'] ?? '').includes('text/event-stream')
+      && good.chunks.join('').includes(': connected'),
+      'code=' + good.res.statusCode + ' body=' + good.chunks.join('').slice(0, 80))
+    good.res.end()
+
+    // 4) 宿主拒绝 + 对 token + Header 换头 → 403（反 DNS rebinding）
+    let forgedEnded = false
+    const forgedChunks = []
+    const forgedRes = {
+      statusCode: 200,
+      headers: {},
+      setHeader(key, value) { this.headers[key] = value },
+      flushHeaders() {},
+      write(chunk) { forgedChunks.push(String(chunk)); return true },
+      end() { forgedEnded = true },
+      on() {},
+    }
+    const forgedReq = Readable.from([])
+    forgedReq.method = 'GET'
+    forgedReq.headers = { host: 'evil.com:52648' }
+    forgedReq.url = '/butler/api/events?token=' + encodeURIComponent(TOKEN)
+    forgedReq.socket = { remoteAddress: '127.0.0.1' }
+    await apiRoute.handler(forgedReq, forgedRes)
+    await settle()
+    check('query token：伪造 Host 时即使 token 对也 403',
+      forgedRes.statusCode === 403 && !forgedChunks.join('').includes(': connected'),
+      'code=' + forgedRes.statusCode)
+    void forgedEnded
+
+    // 5) header token 仍照旧（query 那条路不取代 header）
+    const headerChunks = []
+    const headerRes = {
+      statusCode: 200,
+      headers: {},
+      setHeader(key, value) { this.headers[key] = value },
+      flushHeaders() {},
+      write(chunk) { headerChunks.push(String(chunk)); return true },
+      end() {},
+      on() {},
+    }
+    const headerReq = Readable.from([])
+    headerReq.method = 'GET'
+    headerReq.headers = { host: '127.0.0.1:52648', 'x-butler-token': TOKEN }
+    headerReq.url = '/butler/api/events'
+    headerReq.socket = { remoteAddress: '127.0.0.1' }
+    await apiRoute.handler(headerReq, headerRes)
+    await settle()
+    check('query token：header token 照旧可用（没被 query 路挤掉）',
+      headerRes.statusCode === 200 && headerChunks.join('').includes(': connected'),
+      'code=' + headerRes.statusCode)
+  } finally {
+    hostRejects = false
+  }
 }
 
 rmSync(tmpRoot, { recursive: true, force: true })

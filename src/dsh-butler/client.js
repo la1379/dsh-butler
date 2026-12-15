@@ -280,6 +280,17 @@ const settleText = (card) => {
       } catch { return '' }
     }
 
+    // c136：/butler/api/events 的 SSE 地址。EventSource 不能带 header（独立窗的
+    // token 走不了 x-butler-token），所以独立窗把 token 拼进 query；内嵌窗没有
+    // token，走宿主 connection 的 fence。ws 跟 call() 一样拼，订阅的是当前这块板。
+    function eventsUrl() {
+      const ws = currentWorkspacePath()
+      let url = apiUrl(API + 'events') + (ws ? '?ws=' + encodeURIComponent(ws) : '')
+      const token = authToken()
+      if (token) url += (ws ? '&' : '?') + 'token=' + encodeURIComponent(token)
+      return url
+    }
+
     // 独立窗口里整页都是它：不该再是右下角那个 330px 浮窗，也不该有「弹出」按钮。
     function isStandalone() {
       try {
@@ -2803,9 +2814,13 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
       // 主题色变量：每次渲染同步写到 document.documentElement（initial + 每次切主题都落到根节点）。
       applyThemeVars(themeRaw)
 
+      // c136：state 轮询 + SSE。写板成功时服务端往 /butler/api/events 推一条
+      // event: board，收到就立刻拉一次 state；10s 轮询原样保留当兜底（SSE 断了
+      // 或不支持 EventSource 时照旧），页面不可见时两条都停。
       react.useEffect(() => {
         let alive = true
         let timer = null
+        let source = null
         const tick = async () => {
           try {
             const next = await call('state')
@@ -2814,13 +2829,32 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
             if (alive) setData({ ok: false, error: String(error) })
           }
         }
-        // 页面不可见就停掉轮询（宿主那边的 state() 不便宜）；变回可见立刻补一次再重新起表。
+        const closeEvents = () => {
+          if (!source) return
+          try { source.close() } catch { /* 已断 */ }
+          source = null
+        }
+        const openEvents = () => {
+          if (typeof EventSource !== 'function') return
+          try {
+            source = new EventSource(eventsUrl())
+          } catch {
+            source = null
+            return
+          }
+          // 服务端发的是命名事件（event: board），onmessage 收不到，必须按名字挂。
+          source.addEventListener?.('board', () => {
+            if (alive) tick()
+          })
+        }
         const start = () => {
           if (timer) return
           tick()
           timer = setInterval(tick, 10000)
+          openEvents()
         }
         const stop = () => {
+          closeEvents()
           if (!timer) return
           clearInterval(timer)
           timer = null
