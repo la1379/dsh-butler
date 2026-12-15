@@ -6,6 +6,7 @@
 // 覆盖（卡上的验收项）：
 //   1. 并发写不丢卡        —— 8 个进程同时往同一块板加卡，最后一张都不许少
 //   2. 陈旧锁接管          —— 锁文件里写个已经死掉的 pid，要能接管，不能永久锁死
+//   2b. 陈旧锁并发接管      —— 8 个进程同时抢一把陈旧锁，不能互相把新锁接管走（CI cards=7/8 的回归）
 //   3. 嵌套加锁抛错        —— 持锁回调里再要同一个文件 → E_BOARD_LOCK_NESTED
 //   4. 锁超时              —— 别人持锁不放 → E_BOARD_LOCK_TIMEOUT，不死等
 //   5. 幂等 replay         —— 同一个 requestId 再来一次 → 不重复执行，还回上次结果
@@ -221,11 +222,94 @@ const readBoard = () => JSON.parse(readFileSync(boardPath, 'utf8'))
   } catch (error) {
     partialErr = error
   }
-  // 刚写的半截锁在 3 秒空窗内，2 秒超时会先抛超时（这是对的：可能真有进程正在写）。
+  // 半截锁：空窗期内不抢（报超时而不是接管）
   check('半截锁：空窗期内不抢（报超时而不是接管）',
     partialErr === null ? partialOk === true : codeOf(partialErr) === 'E_BOARD_LOCK_TIMEOUT',
     partialErr ? codeOf(partialErr) : 'ok')
   if (existsSync(lp)) unlinkSync(lp)
+}
+
+// ————————————————————————————————————————————————
+// 2b. 陈旧锁并发接管：8 个进程同时冲一把死 pid 的陈旧锁
+// ————————————————————————————————————————————————
+// 2026-12-15 CI 上 cards=7/8：多个等待者同时判同一把陈旧锁，先手拿掉旧锁并建好
+// 新锁之后，后手仍把这把新锁 rename 走 → 两个进程同时进临界区。这里用握手让
+// 8 个进程同一瞬间冲，断言最后一张卡不丢、锁不残留。
+{
+  writeBoard({ project: '陈旧锁并发', mainline: '', cards: [], proposals: [] })
+  const lp = lockPathFor(boardPath)
+  // 找真死掉的 pid
+  let deadPid = 0
+  for (let candidate = 900000; candidate < 900400; candidate += 4) {
+    try { process.kill(candidate, 0) } catch (error) {
+      if (error?.code === 'ESRCH') { deadPid = candidate; break }
+    }
+  }
+  const staleWorker = join(root, 'stale-worker.mjs')
+  writeFileSync(staleWorker, [
+    "import { readFile, writeFile, rename } from 'node:fs/promises'",
+    "import { existsSync, writeFileSync } from 'node:fs'",
+    "import { withFileLock } from " + JSON.stringify(new URL('../src/dsh-butler/board-lock.js', import.meta.url).href),
+    'const [boardPath, id, readyPath, releasePath] = process.argv.slice(2)',
+    'writeFileSync(readyPath, id, "utf8")',
+    'const deadline = Date.now() + 20000',
+    'while (!existsSync(releasePath)) {',
+    '  if (Date.now() > deadline) { process.exitCode = 2; throw new Error("等放行超时") }',
+    '  await new Promise((r) => setTimeout(r, 2))',
+    '}',
+    'await withFileLock(boardPath, {}, async () => {',
+    '  const board = JSON.parse(await readFile(boardPath, "utf8"))',
+    '  await new Promise((r) => setTimeout(r, 15))',
+    '  board.cards.push({ id })',
+    '  const tmp = boardPath + ".tmp-" + process.pid',
+    '  await writeFile(tmp, JSON.stringify(board), "utf8")',
+    '  await rename(tmp, boardPath)',
+    '})',
+  ].join('\n'), 'utf8')
+
+  const releaseFlag = join(root, 'stale-release.flag')
+  const readyFlags = []
+  const staleRuns = []
+  const STALE_N = 8
+  for (let iter = 0; iter < 3; iter += 1) {
+    writeBoard({ project: '陈旧锁并发', mainline: '', cards: [], proposals: [] })
+    writeFileSync(lp, JSON.stringify({ pid: deadPid, token: 'stale', host: 'x', startedAt: new Date().toISOString() }) + '\n', 'utf8')
+    const rel = releaseFlag + '-' + iter
+    const rs = []
+    for (let i = 0; i < STALE_N; i += 1) {
+      const rf = join(root, 'stale-ready-' + iter + '-' + i + '.flag')
+      readyFlags.push(rf)
+      const fo = openSync(join(root, 's' + iter + '-' + i + '.out'), 'w')
+      const fe = openSync(join(root, 's' + iter + '-' + i + '.err'), 'w')
+      rs.push(new Promise((resolve) => {
+        const child = spawn(process.execPath, [staleWorker, boardPath, 'st' + i, rf, rel], {
+          cwd: root, stdio: ['ignore', fo, fe],
+        })
+        child.on('exit', (code) => {
+          closeSync(fo); closeSync(fe)
+          resolve({ code, stderr: readFileSync(join(root, 's' + iter + '-' + i + '.err'), 'utf8') })
+        })
+      }))
+    }
+    const deadline = Date.now() + 20000
+    while (Date.now() < deadline) {
+      const n = rs.length === 0 ? 0 : readyFlags.filter((p) => existsSync(p)).length
+      if (n >= (iter + 1) * STALE_N) break
+      await new Promise((r) => setTimeout(r, 2))
+    }
+    writeFileSync(rel, 'go', 'utf8')
+    const results = await Promise.all(rs)
+    const after = readBoard()
+    const badExit = results.filter((r) => r.code !== 0)
+    if (badExit.length || after.cards.length !== STALE_N) {
+      staleRuns.push({ code: badExit[0]?.code, stderr: (badExit[0]?.stderr ?? '').trim().slice(0, 120), cards: after.cards.length })
+    }
+    if (existsSync(lp)) unlinkSync(lp)
+  }
+  check('陈旧锁并发：3 轮 × 8 进程接管，卡一张没丢', staleRuns.length === 0, JSON.stringify(staleRuns))
+  check('陈旧锁并发：锁文件与接管闸门都不残留',
+    !existsSync(lp) && !existsSync(lp + '.takeover'),
+    readdirSync(root).filter((n) => n.includes('.lock')).join(','))
 }
 
 // ————————————————————————————————————————————————

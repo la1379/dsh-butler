@@ -16,6 +16,7 @@ CLAUDE.local.md
 # board.json 的跨进程写锁 + 写请求幂等账本（运行时产物，见 src/dsh-butler/board-lock.js）
 *.lock
 *.lock.stale-*
+*.lock.takeover
 *.idem.json
 board.json.tmp-*
 # 板本身是本机数据：真实卡、真实会话 id 全在里面。

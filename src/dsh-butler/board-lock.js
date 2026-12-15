@@ -127,16 +127,58 @@ function isStaleLock(lock) {
 
 /** 把陈旧锁搬走再删。改名原子，抢输的那个进程拿到 ENOENT，继续等下一轮。 */
 async function takeOverStaleLock(lockPath) {
-  const tomb = lockPath + '.stale-' + process.pid + '-' + randomUUID().slice(0, 8)
+  // 多个等待者可能同时判定同一把陈旧锁：如果只做 rename(lockPath → tomb)，
+  // 先手拿掉旧锁、建好新锁之后，后手仍会把这把新锁 rename 走，于是两个进程
+  // 同时进临界区（CI 上 cards=7/8 就是这条路）。用一个独占的接管闸门把
+  // 「判定陈旧 → 搬走」串行化，并在拿到闸门后重新读锁确认它仍然陈旧。
+  const guardPath = lockPath + '.takeover'
+  let guard = null
   try {
-    await rename(lockPath, tomb)
-  } catch {
-    return false
+    guard = await open(guardPath, 'wx')
+    try {
+      await guard.writeFile(JSON.stringify({
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        file: lockPath,
+      }), 'utf8')
+    } finally {
+      await guard.close()
+    }
+  } catch (error) {
+    const code = error?.code
+    // 闸门也被占了：正常竞争直接让路；只剩崩溃留下的老闸门时清掉，别永久堵死。
+    if (code === 'EEXIST' || code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
+      const holder = await readLockFile(guardPath)
+      if (holder && isStaleLock(holder)) {
+        const tomb = guardPath + '.stale-' + process.pid + '-' + randomUUID().slice(0, 8)
+        try {
+          await rename(guardPath, tomb)
+          await unlink(tomb)
+        } catch { /* 让别人清 */ }
+      }
+      return false
+    }
+    throw error
   }
   try {
-    await unlink(tomb)
-  } catch { /* 搬走就算接管成功，删不掉留个残渣也不影响判活 */ }
-  return true
+    // 等待期间原来的陈旧锁可能已被别的进程接走并换成了活锁，必须重新判一次。
+    const current = await readLockFile(lockPath)
+    if (!current || !isStaleLock(current)) return false
+    const tomb = lockPath + '.stale-' + process.pid + '-' + randomUUID().slice(0, 8)
+    try {
+      await rename(lockPath, tomb)
+    } catch {
+      return false
+    }
+    try {
+      await unlink(tomb)
+    } catch { /* 搬走就算接管成功，删不掉留个残渣也不影响判活 */ }
+    return true
+  } finally {
+    try {
+      await unlink(guardPath)
+    } catch { /* 残留会在下次接管时按陈旧锁清掉 */ }
+  }
 }
 
 function lockTimeoutError(lockPath, timeoutMs, attempts, holder) {

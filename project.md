@@ -261,7 +261,7 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 
 | 验证项 | 结果 | 日期 |
 |---|---|---|
-| `node test/all.mjs` | **60 套全绿，3881 条断言**（跳过 1 条：`ci-workflow` 的「本地执行工作流命令」，外层就是它自己，会无限递归） | 2026-12-15 |
+| `node test/all.mjs` | **60 套全绿，3883 条断言**（跳过 1 条：`ci-workflow` 的「本地执行工作流命令」，外层就是它自己，会无限递归） | 2026-12-15 |
 | 干净 clone 后跑全量 | 45 套全绿 3111 条，跳过 6 条（都是本机才有的东西：真板、会话目录） | 2026-12-12 |
 | 真 Edge 主链路（`test/panel-e2e.mjs`） | 真浏览器里点完加卡 / 打回 / 通过，31 条断言，跑完 headless msedge 残留 0 | 2026-12-13 |
 | `npm pack` 后解包真跑 | 14 个文件、249975 字节，SHA256 `649B0E5F…979A8073`；解包后 `工人守则.md` / `管家开机词.md` 文件名正常（`tar -tzf` 在 PowerShell 控制台显示成乱码是控制台编码问题，不是包坏了） | 2026-12-12 |
@@ -579,6 +579,7 @@ published a month ago by GitHub Actions
 ## 更新记录
 
 - 2026-12-15：**外部评审第 6 位批量收口（c131–c137 全部落地）+ c104 面板提醒区**。全量 **60 套 3881 条断言**（跳过 1 条 `ci-workflow` 自递归）。`node --check` 全部通过。
+  - **CI 偶发 `board-lock.mjs` 并发丢卡（cards=7/8）修复**：根因是 `takeOverStaleLock` 在多进程同时判同一把陈旧锁时，先手拿掉旧锁建好新锁后，后手仍把**新锁** `rename` 走 → 两个进程同时进临界区。`state_tmp/_lock_repro.mjs`（先写死 pid 陈旧锁再放 8 个 worker 握手同冲）20 轮丢 8 轮稳定复现。修法：`takeOverStaleLock` 加独占接管闸门（`open(lockPath+'.takeover','wx')`，拿到后重读锁确认仍陈旧才 rename，`finally` 删闸门；闸门自身陈旧则清掉，否则让路），`.gitignore` 加 `*.lock.takeover`。`test/board-lock.mjs` 加第 2b 段「陈旧锁并发」（3 轮 × 8 进程）2 条断言（58→60 条）；修复后 `_lock_repro` 20 轮 lost=0、全量 **60 套 3883 条**；反向验证 `state_tmp/_rv_lock.mjs` 还原旧实现 → 红 1 条（`cards:7`）。
   - **c131 自动打包（`1829e05`）**：`.github/workflows/release.yml`（tag push `v*` → `release-check.mjs version` 版本校验 → `node test/all.mjs` → `npm pack` → `tar -tzf` 清单与 `files` 白名单逐项核对 → 发 GitHub Release）、`scripts/release-check.mjs`、`scripts/release-publish.mjs`、`test/release-workflow.mjs` 41 条。实测 `node scripts/release-check.mjs version v0.1.2` 通过。
   - **c132 错误日志补全（`f55a74a`）**：`audit-log.js` 增 `appendError`（`butler_error`，message 截 500 字）；`index.js` 加内存环形缓冲 `errorHealth`、`errorsHealthView()`、`recordError`，`state()` 固定带 `errorsHealth`；`test/error-audit.mjs` 51 条。
   - **c133 无障碍（`67fedc2`）**：`client.js` 加 `aria-label` 64 处 / `aria-expanded` 3 / `aria-hidden` 5 / `aria-pressed` 2 / `aria-modal` 1 / `role` 4 / `tabIndex` 4 / `onKeyDown`；`test/panel-html.mjs` +11 条。
