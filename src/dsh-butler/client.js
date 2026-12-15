@@ -331,6 +331,32 @@ const settleText = (card) => {
       return Math.floor(diff / 86_400_000) + ' 天前'
     }
 
+    // c104：提醒间隔 / 下次时间的人话显示。只在 factory 作用域里做纯转换，
+    // 不碰 react hook——helper 里调用 hook 会把 Panel 的 hook 顺序带歪。
+    function reminderEveryText(seconds) {
+      const n = Number(seconds)
+      if (!Number.isFinite(n) || n <= 0) return '间隔未知'
+      if (n >= 3600 && n % 3600 === 0) return (n / 3600) + ' 小时'
+      if (n >= 60 && n % 60 === 0) return (n / 60) + ' 分钟'
+      return n + ' 秒'
+    }
+
+    function reminderMinutesText(seconds) {
+      const n = Number(seconds)
+      if (!Number.isFinite(n) || n <= 0) return ''
+      return String(n / 60)
+    }
+
+    function reminderTimeText(nextAt) {
+      const raw = String(nextAt ?? '').trim()
+      if (!raw) return ''
+      const date = new Date(raw)
+      if (Number.isNaN(date.getTime())) return raw
+      const pad = (value) => String(value).padStart(2, '0')
+      return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+        + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
+    }
+
     // —— 复制开机词的失败文案（t43）——
     // 后端 ok:false 时原来直接把 error 甩出来，403 就只有一个 forbidden，
     // 用户看不出是「没开机词」还是「环境不让调接口」。分档成一句人话。
@@ -2177,6 +2203,8 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
 
           panelSessionsView(env),
 
+          panelRemindersView(env),
+
           toast && h('div', { style: { padding: '6px 13px', color: theme.doing } }, toast),
         ),
       )
@@ -2557,6 +2585,107 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
       )
     }
 
+    // c104：巡卡提醒区。默认收起，点「巡卡提醒」才 GET 清单（挂载不自动发请求）。
+    // 列表状态 / 间隔草稿 / 上次保存的提示都放在 Panel 的 state 里，通过 env 传进来；
+    // 这里只做渲染，不调 react hook，以免打乱 Panel 的 hook 顺序。
+    function panelRemindersView(env) {
+      const {
+        reminderDrafts, remindersData, remindersLoading, remindersOpen,
+        reminderToggle, refreshReminders, removeReminder, saveReminder,
+        section, theme,
+      } = env
+      const list = Array.isArray(remindersData?.reminders) ? remindersData.reminders : []
+      const rows = list.length === 0
+        ? h('div', { key: 'empty', style: { color: theme.muted } }, '还没有巡卡提醒')
+        : list.map((item) => {
+          const id = String(item?.id ?? '')
+          const draft = reminderDrafts?.[id] ?? reminderMinutesText(item?.everySeconds)
+          const title = String(item?.title ?? '未命名提醒')
+          const every = reminderEveryText(item?.everySeconds)
+          const next = reminderTimeText(item?.nextAt)
+          const card = item?.patrol
+            ? String(item.cardTitle ?? item.cardId ?? '未知卡')
+            : ''
+          return h('div', {
+            key: 'rem-' + id,
+            style: {
+              padding: '5px 0', borderTop: '1px solid ' + theme.border,
+              display: 'flex', flexDirection: 'column', gap: 4,
+            },
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 } },
+              h('span', { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, title),
+              h('span', { style: { color: theme.muted, fontSize: 12 } }, '每隔 ' + every),
+              next && h('span', { style: { color: theme.muted, fontSize: 12 } }, '下次 ' + next),
+            ),
+            item?.patrol && h('div', { style: { color: theme.muted, fontSize: 12 } },
+              '巡卡 · ' + card + (item.cardId ? '（' + String(item.cardId) + '）' : '')),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' } },
+              h('input', {
+                'aria-label': '提醒间隔（分钟）：' + title,
+                type: 'number',
+                min: 1,
+                step: 1,
+                value: draft,
+                onChange: (event) => env.setReminderDraft?.(id, event.target.value),
+                style: { ...editInputStyle(theme), width: 76, flex: '0 0 auto' },
+              }),
+              h('span', { style: { color: theme.muted, fontSize: 12 } }, '分钟'),
+              h('button', {
+                'aria-label': '保存提醒间隔：' + title,
+                onClick: () => saveReminder(item),
+                style: { ...plainBtnStyle(theme, theme.accent), flex: '0 0 auto' },
+              }, '保存间隔'),
+              h('button', {
+                'aria-label': '删除提醒：' + title,
+                onClick: () => removeReminder(item),
+                style: { ...plainBtnStyle(theme, theme.blocked), flex: '0 0 auto' },
+              }, '删提醒'),
+            ),
+          )
+        })
+      return section([
+        h('span', { key: 'label' }, '提醒'),
+        h('button', {
+          key: 'toggle',
+          'aria-label': remindersOpen ? '收起巡卡提醒' : '展开巡卡提醒',
+          'aria-expanded': remindersOpen ? 'true' : 'false',
+          onClick: reminderToggle,
+          style: {
+            marginLeft: 'auto', padding: '1px 7px', borderRadius: 6, fontSize: 12,
+            cursor: 'pointer', fontFamily: SANS, WebkitAppRegion: 'no-drag',
+            background: 'transparent', color: theme.accent,
+            border: '1px dashed ' + alphaVar(theme.accent, '88'),
+          },
+        }, remindersOpen ? '收起提醒' : '巡卡提醒'),
+      ], [
+        remindersOpen && h('div', { key: 'body' },
+          remindersLoading
+            ? h('div', { style: { color: theme.muted } }, '取提醒中…')
+            : (() => {
+              const res = env.remindersData
+              const state = res && res.available === false
+                ? h('div', { style: { color: theme.muted } }, '这台宿主没有提醒服务')
+                : (res && res.error
+                  ? h('div', { style: { color: theme.blocked } }, String(res.error))
+                  : (res && res.why
+                    ? h('div', { style: { color: theme.muted } }, String(res.why))
+                    : null))
+              return h('div', null,
+                state,
+                state ? null : rows,
+                h('button', {
+                  key: 'refresh',
+                  'aria-label': '刷新提醒列表',
+                  onClick: refreshReminders,
+                  style: { ...plainBtnStyle(theme, theme.muted), marginTop: 5 },
+                }, '刷新提醒'),
+              )
+            })(),
+        ),
+      ])
+    }
+
     function panelSessionsView(env) {
       const { bootword, busy, butlerClaimedAt, butlerId, copyBootword, hiddenSessions, openWorkspace, opening, ownedBytes, ownedIds, section, sessions, setShowAllSessions, showAllSessions, shownSessions, theme } = env
       return section([
@@ -2794,6 +2923,13 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
       const [appearanceOpen, setAppearanceOpen] = react.useState(false)
       const [size, setSize] = react.useState(readSize)
       const [opacity, setOpacity] = react.useState(readOpacity)
+
+      // c104：巡卡提醒。默认收起、数据为空——挂载时不自动 GET（避免打断
+      // 各处「不打请求」的断言）。点开入口时才 load；改完 / 删完再 GET 一次。
+      const [remindersOpen, setRemindersOpen] = react.useState(false)
+      const [remindersData, setRemindersData] = react.useState(null)
+      const [remindersLoading, setRemindersLoading] = react.useState(false)
+      const [reminderDrafts, setReminderDrafts] = react.useState({})
 
       const boxRef = react.useRef(null)
       const headerRef = react.useRef(null)
@@ -3165,6 +3301,95 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         document.addEventListener('pointermove', move, true)
         document.addEventListener('pointerup', up, true)
         document.addEventListener('pointercancel', up, true)
+      }
+
+      // c104：巡卡提醒。入口默认收起；点开才 GET，改/删成功后重新 GET。
+      const loadReminders = async () => {
+        setRemindersLoading(true)
+        try {
+          const res = await call('reminders')
+          if (res?.ok === false) {
+            // 失败只报错，不清空上一次拿到的清单：用户还在看的那几行别突然消失。
+            setToast(res?.error || '提醒列表读不到')
+            return
+          }
+          setRemindersData(res ?? null)
+        } catch (error) {
+          setToast(String(error))
+        } finally {
+          setRemindersLoading(false)
+        }
+      }
+      const reminderToggle = () => {
+        const next = !remindersOpen
+        setRemindersOpen(next)
+        if (next) loadReminders()
+      }
+      const refreshReminders = () => loadReminders()
+      const setReminderDraft = (id, value) => {
+        setReminderDrafts((prev) => ({ ...(prev ?? {}), [id]: value }))
+      }
+      const saveReminder = async (item) => {
+        const id = String(item?.id ?? '')
+        const raw = reminderDrafts?.[id] ?? reminderMinutesText(item?.everySeconds)
+        const minutes = Number(raw)
+        if (!Number.isFinite(minutes) || minutes <= 0 || !Number.isInteger(minutes) || minutes * 60 < 60) {
+          setToast('间隔必须是不小于 1 的整数分钟（60 秒）')
+          return false
+        }
+        const everySeconds = minutes * 60
+        setToast('')
+        try {
+          const res = await call('reminders', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'update', id, everySeconds }),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '改间隔失败')
+            return false
+          }
+          setToast('间隔已更新')
+          setReminderDrafts((prev) => {
+            const copy = { ...(prev ?? {}) }
+            delete copy[id]
+            return copy
+          })
+          await loadReminders()
+          return true
+        } catch (error) {
+          setToast(String(error))
+          return false
+        }
+      }
+      const removeReminder = async (item) => {
+        const id = String(item?.id ?? '')
+        let yes = false
+        try {
+          yes = window.confirm('删掉这条提醒？\n' + String(item?.title ?? id))
+        } catch {
+          setToast('这儿弹不出确认框，没删成')
+          return false
+        }
+        if (!yes) return false
+        setToast('')
+        try {
+          const res = await call('reminders', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'delete', id }),
+          })
+          if (!res?.ok) {
+            setToast(res?.error || '删提醒失败')
+            return false
+          }
+          setToast('提醒删了')
+          await loadReminders()
+          return true
+        } catch (error) {
+          setToast(String(error))
+          return false
+        }
       }
 
       const post = async (action, body) => {
@@ -4121,6 +4346,8 @@ return h('div', { key: 'expanded', style: expandWrapStyle(theme) },
         opening, ownedBytes, ownedIds, pickOpacity,
         pickSize, pickStatus, placement, plainMode,
         popOut, post, proposals, removeNote,
+        refreshReminders, removeReminder, reminderToggle, saveReminder,
+        remindersData, remindersLoading, remindersOpen, reminderDrafts, setReminderDraft,
         runningModelText, runningTotal, saveMainline, section,
         sessions, setAdding, setAppearanceOpen, setEditing,
         setMainlineDraft, setMainlineEdit, setNewTitle, setNoteDraft,

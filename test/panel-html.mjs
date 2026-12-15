@@ -304,6 +304,8 @@ let stateStub = null
 // 缺陷 1 的前端那半要喂一份 /butler/local/popout 的返回体：默认 ok:true 且**没有**
 // alreadyOpen。用 popoutStub 临时换（跟 stateStub 一个路子）。
 let popoutStub = null
+// c104：提醒接口的假返回。default 桩没有 reminders 字段——这里临时换一个。
+let remindersStub = null
 globalThis.fetch = async (url, init) => {
   const target = String(url)
   const method = init?.method ?? 'GET'
@@ -311,6 +313,9 @@ globalThis.fetch = async (url, init) => {
   requests.push({ url: target, method, body })
   if (method === 'POST' && target.includes('butler/api/preview')) {
     return { json: async () => previewPayload(String(body?.cardId ?? '')) }
+  }
+  if (remindersStub && target.includes('butler/api/reminders')) {
+    return { json: async () => remindersStub }
   }
   if (popoutStub && target.includes('butler/local/popout')) {
     return { json: async () => popoutStub }
@@ -3464,6 +3469,117 @@ check('c133：收起态胶囊绑了 onKeyDown（回车/空格能点开）', type
 // 收尾还原
 globalThis.window.__BUTLER_STANDALONE__ = true
 storage.delete('dsh-butler:open')
+states.length = 0
+effectsRun.clear()
+await paint()
+
+// ————————————————————————————————————————————————
+// 二十一点六、巡卡提醒（c104）
+// ————————————————————————————————————————————————
+// 提醒区的请求只在点开入口 / 点刷新 / 改删成功后发；挂载时一个都不发。
+requests.length = 0
+states.length = 0
+effectsRun.clear()
+await paint()
+check('c104：挂载时提醒区默认收起、不发提醒请求',
+  buttonCount('巡卡提醒') === 1 && requests.every((r) => !String(r.url).includes('reminders')),
+  JSON.stringify(requests.map((r) => r.method + ' ' + r.url)))
+
+const FAKE_REMINDERS = {
+  ok: true,
+  available: true,
+  sessionId: 'sess-1',
+  reminders: [
+    {
+      id: 'rem-1',
+      title: '巡卡 · 收拾房间',
+      kind: 'every',
+      everySeconds: 1800,
+      nextAt: '2026-12-15T12:30:00.000Z',
+      cardId: 'c1',
+      cardTitle: '收拾房间',
+      patrol: true,
+    },
+  ],
+}
+remindersStub = FAKE_REMINDERS
+requests.length = 0
+await act(() => buttonOf('巡卡提醒').props.onClick())
+check('c104：点入口后发出 GET butler/api/reminders',
+  requests.some((r) => r.method === 'GET' && String(r.url).includes('butler/api/reminders')),
+  JSON.stringify(requests.map((r) => r.method + ' ' + r.url)))
+check('c104：正常清单渲染出标题 / 间隔 / 下次时间 / 卡号',
+  text(tree).includes('巡卡 · 收拾房间')
+  && text(tree).includes('每隔 30 分钟')
+  && text(tree).includes('下次 ')
+  && text(tree).includes('c1'),
+  text(tree).slice(0, 220))
+
+const reminderInput = () => nodes().find((n) => n.type === 'input' && String(n.props?.['aria-label'] ?? '').startsWith('提醒间隔'))
+await act(() => reminderInput().props.onChange({ target: { value: '45' } }))
+requests.length = 0
+await act(() => buttonOf('保存间隔').props.onClick())
+const updPost = lastPost('reminders')
+check('c104：改间隔提交 body 是 {action:update,id,everySeconds}（≥60 整数），成功后重新 GET',
+  updPost?.body?.action === 'update' && updPost?.body?.id === 'rem-1'
+  && updPost?.body?.everySeconds === 2700 && Number.isInteger(updPost?.body?.everySeconds)
+  && updPost.body.everySeconds >= 60
+  && requests.filter((r) => r.method === 'GET' && String(r.url).includes('butler/api/reminders')).length === 1,
+  JSON.stringify({ post: updPost?.body, req: requests.map((r) => r.method + ' ' + r.url) }))
+
+remindersStub = FAKE_REMINDERS
+requests.length = 0
+await act(() => reminderInput().props.onChange({ target: { value: '0.5' } }))
+await act(() => buttonOf('保存间隔').props.onClick())
+check('c104：小于 60 秒的间隔在前端就被拦住（中文报错，不发 POST）',
+  requests.every((r) => !(r.method === 'POST' && String(r.url).includes('butler/api/reminders')))
+  && text(tree).includes('间隔必须'),
+  JSON.stringify({ req: requests.map((r) => r.method + ' ' + r.url), tail: text(tree).slice(-130) }))
+
+remindersStub = FAKE_REMINDERS
+const confirmBefore = confirmCalls.length
+confirmReply = false
+requests.length = 0
+await act(() => buttonOf('删提醒').props.onClick())
+check('c104：删提醒先 confirm，confirm 回 false 不发 POST',
+  confirmCalls.length === confirmBefore + 1
+  && requests.every((r) => !(r.method === 'POST' && String(r.url).includes('butler/api/reminders'))),
+  JSON.stringify({ confirm: confirmCalls.length - confirmBefore, req: requests.map((r) => r.method + ' ' + r.url) }))
+
+confirmReply = true
+requests.length = 0
+await act(() => buttonOf('删提醒').props.onClick())
+const delPost = lastPost('reminders')
+check('c104：确认后删成功 POST {action:delete,id} 且重新 GET',
+  delPost?.body?.action === 'delete' && delPost?.body?.id === 'rem-1'
+  && requests.filter((r) => r.method === 'GET' && String(r.url).includes('butler/api/reminders')).length === 1,
+  JSON.stringify({ post: delPost?.body, req: requests.map((r) => r.method + ' ' + r.url) }))
+
+remindersStub = { ok: true, available: false, reminders: [], sessionId: 'sess-1' }
+requests.length = 0
+await act(() => buttonOf('刷新提醒').props.onClick())
+check('c104：available:false 显示「这台宿主没有提醒服务」',
+  text(tree).includes('这台宿主没有提醒服务'), text(tree).slice(0, 200))
+
+remindersStub = { ok: true, available: true, reminders: [], sessionId: '', why: '这个工作区还没有管家会话' }
+requests.length = 0
+await act(() => buttonOf('刷新提醒').props.onClick())
+check('c104：why 有值时显示 why',
+  text(tree).includes('这个工作区还没有管家会话'), text(tree).slice(0, 200))
+
+remindersStub = FAKE_REMINDERS
+requests.length = 0
+await act(() => buttonOf('刷新提醒').props.onClick())
+remindersStub = { ok: false, error: '列提醒失败：boom' }
+requests.length = 0
+await act(() => buttonOf('刷新提醒').props.onClick())
+check('c104：ok:false 把 error 写进 toast，列表不清空',
+  text(tree).includes('列提醒失败：boom') && text(tree).includes('巡卡 · 收拾房间'),
+  text(tree).slice(0, 260))
+
+// 还原
+confirmReply = true
+remindersStub = null
 states.length = 0
 effectsRun.clear()
 await paint()
