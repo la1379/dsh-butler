@@ -9,6 +9,7 @@
 - **面板顶部计数行拆两行**（c122）：卡数 / 在跑数 / 间隔点留在第一行，模型串（`c119 deepseek-… / c120 qwen…`）下沉成第二行，`whiteSpace:'normal'` 折行完整显示，不再被 ellipsis 截断。
 - **审阅区「预设」「模型」默认折叠**（c123）：收起时整块不渲染进树，只留三条警告；真浏览器实测收起省 75px。
 - **收起态胶囊能拖走、原位留虚线框**（c124）：拖走后原位渲染 `1px dashed` 锚点，点锚点归位；位置存 `localStorage`，`movedRef` 门闩区分点击开合与拖动。
+- **面板提醒区**（c104）：巡卡提醒在面板上能看能改；默认收起、点开才 GET；改间隔 POST `{action:"update",id,everySeconds}`、删提醒 POST `{action:"delete",id}`，成功后重新 GET；<60 秒在前端就拦。
 - **主线可改 + 短期目标便签**（c119），后补**多行可编辑**（c121）：主线非空时右侧多一颗「改」；便签读写 `board.notes`（数组 `[{text, at}]`），主线/便签/新增便签三处都是 `textarea`。
 - **派卡时看得见、可指定模型**（c115）：`--model` 在建会话之前校验，顺序 `create → selectModel → 还原全局默认 → prompt`。
 - **结算失败留痕**（c113）：`state().settleHealth = {consecutiveFailures, lastError, recent[]}`。
@@ -18,7 +19,7 @@
 - **主题变量**（c134）：`THEMES` 六套配色映射成 `--butler-*` CSS 变量（含 alpha 后缀变量），原 hex 与字段名不变。
 - **自动打包**（c131）：`.github/workflows/release.yml`，tag push（`v*`）触发 → `release-check.mjs` 校验版本 → 全量测试 → `npm pack` → tar 清单与 `files` 白名单逐项核对 → 发 GitHub Release。
 - **插件自带 skill `butler-workflow`**（c137）：聊天入口工作流随插件发布，`src/dsh-butler/butler-workflow.md`。
-- **事件推送（服务端半）**（c136）：`/butler/api/events` SSE，写板成功广播 `event: board`，按 `boardPath` 过滤；客户端订阅半待补。
+- **事件推送**（c136）：`/butler/api/events` SSE，写板成功广播 `event: board`，按 `boardPath` 过滤；客户端 `eventsUrl()` + `EventSource` 订阅（独立窗 token 拼 query），10 秒轮询保留兜底。
 
 ### 修复
 

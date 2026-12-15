@@ -261,7 +261,7 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 
 | 验证项 | 结果 | 日期 |
 |---|---|---|
-| `node test/all.mjs` | **60 套全绿，3871 条断言**（跳过 1 条：`ci-workflow` 的「本地执行工作流命令」，外层就是它自己，会无限递归） | 2026-12-15 |
+| `node test/all.mjs` | **60 套全绿，3881 条断言**（跳过 1 条：`ci-workflow` 的「本地执行工作流命令」，外层就是它自己，会无限递归） | 2026-12-15 |
 | 干净 clone 后跑全量 | 45 套全绿 3111 条，跳过 6 条（都是本机才有的东西：真板、会话目录） | 2026-12-12 |
 | 真 Edge 主链路（`test/panel-e2e.mjs`） | 真浏览器里点完加卡 / 打回 / 通过，31 条断言，跑完 headless msedge 残留 0 | 2026-12-13 |
 | `npm pack` 后解包真跑 | 14 个文件、249975 字节，SHA256 `649B0E5F…979A8073`；解包后 `工人守则.md` / `管家开机词.md` 文件名正常（`tar -tzf` 在 PowerShell 控制台显示成乱码是控制台编码问题，不是包坏了） | 2026-12-12 |
@@ -578,7 +578,7 @@ published a month ago by GitHub Actions
 
 ## 更新记录
 
-- 2026-12-15：**外部评审第 6 位批量收口（c131–c137 全部落地）**。全量 **60 套 3871 条断言**（跳过 1 条 `ci-workflow` 自递归）。`node --check` 全部通过。
+- 2026-12-15：**外部评审第 6 位批量收口（c131–c137 全部落地）+ c104 面板提醒区**。全量 **60 套 3881 条断言**（跳过 1 条 `ci-workflow` 自递归）。`node --check` 全部通过。
   - **c131 自动打包（`1829e05`）**：`.github/workflows/release.yml`（tag push `v*` → `release-check.mjs version` 版本校验 → `node test/all.mjs` → `npm pack` → `tar -tzf` 清单与 `files` 白名单逐项核对 → 发 GitHub Release）、`scripts/release-check.mjs`、`scripts/release-publish.mjs`、`test/release-workflow.mjs` 41 条。实测 `node scripts/release-check.mjs version v0.1.2` 通过。
   - **c132 错误日志补全（`f55a74a`）**：`audit-log.js` 增 `appendError`（`butler_error`，message 截 500 字）；`index.js` 加内存环形缓冲 `errorHealth`、`errorsHealthView()`、`recordError`，`state()` 固定带 `errorsHealth`；`test/error-audit.mjs` 51 条。
   - **c133 无障碍（`67fedc2`）**：`client.js` 加 `aria-label` 64 处 / `aria-expanded` 3 / `aria-hidden` 5 / `aria-pressed` 2 / `aria-modal` 1 / `role` 4 / `tabIndex` 4 / `onKeyDown`；`test/panel-html.mjs` +11 条。
@@ -586,7 +586,8 @@ published a month ago by GitHub Actions
   - **c135 schema 版本（`8b03c5a`）**：`schemaVersion: 1`、`BOARD_SCHEMA_VERSION`、`migrateBoard`；旧板补版本标 `migrated`，未来版 `corrupt` 拒读且不写盘。
   - **c137 插件自带 skill `butler-workflow`（`ad3f0e1`）**：`src/dsh-butler/butler-workflow.md`（49 行），`index.js` 用 `ctx.inject(['skills'], cb)` 软订阅注册 provider（rank 600）。
   - **c136 事件推送（`3a317e6` 服务端半 + `17b4b38` 客户端半）**：`/butler/api/events` SSE、`eventClients`、`writeJsonAtomic` 成功后 `broadcastBoardWrite`（按 `boardPath` 过滤）；客户端 `eventsUrl()` + `EventSource`（独立窗 token 拼 query）、按命名事件 `board` 订阅、10s 轮询保留兜底；`test/events.mjs` 17 条 + `test/events-client.mjs` 26 条；真 Edge 探针改板后 68ms 页面出现新卡、state +1。全量 60 套 3871 条。
-  - **文档**：`CHANGELOG.md` `[Unreleased]` 段补上 c109–c137 共 36 个提交（`fb9656d`）；`project.md` 验证记录更新到 59 套 3840 条，短板 5/6/7/9/10、阶段表 8 行、优先级表第 6 位同步改口径。
+  - **c104 面板提醒区（`33169fa`）**：`client.js` 4189 → 4416 行（+227 全新增）：factory 纯 helper `reminderEveryText`/`reminderMinutesText`/`reminderTimeText`（`:334-358`）、`panelRemindersView(env)`（`:2588-2687`，挂在 `panelSessionsView` 之后 toast 之前）、Panel 新增 `remindersOpen/remindersData/remindersLoading/reminderDrafts`（挂载不 GET）、`loadReminders/reminderToggle/refreshReminders/setReminderDraft/saveReminder/removeReminder`（改间隔 POST `{action:'update',id,everySeconds}`、删提醒 POST `{action:'delete',id}`、成功重新 GET）；`test/panel-html.mjs` 706 → 716 条。我复核：全量 60 套 **3881** 条、`state_tmp/_c104_probe.mjs` 真 Edge 14 条全 PASS、独立反向验证 `_rv_c104.mjs` 三组均红（ok:false 分支 / confirm / 改后重新 GET）。**口径**：提醒区默认收起，点开才发 GET；<60 秒前端就拦，不发 POST。
+  - **文档**：`CHANGELOG.md` `[Unreleased]` 段补上 c109–c137 共 36 个提交（`fb9656d`）；`project.md` 验证记录更新到 60 套 3881 条，短板 5/6/7/9/10、阶段表 8 行、优先级表第 6 位同步改口径。
 - 2026-12-14：**c119–c126 九张卡连着落地：便签、多行编辑、审阅区折叠、胶囊拖动，最后把 `Panel()` 与 `main()` 也拆了**。全量 **54 套 3608 条断言**（跳过 1 条 `ci-workflow` 自递归）。
   - **c119 主线可改 + 短期目标便签（`26e98c5`）**：主线非空时右侧多一颗「改」，保存走原来的 `saveMainline`；便签读写 `board.notes`（数组 `[{text, at}]`），勾选/删除/新增发完整数组，后端零改动。板级字段跟卡生命周期无关，归档卡不影响便签。
   - **c120 README 对外化（`e2c169b` / `8756399`）**：六段结构 + 可点击目录导航 + GitHub Actions / license / Node 徽章 + 4 张真截图（`docs/shots/`），新增 `test/readme-nav.mjs` 12 条断言。
