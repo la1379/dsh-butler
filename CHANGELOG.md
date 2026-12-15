@@ -4,7 +4,36 @@
 
 ## [Unreleased]
 
-（以后的新改动写这里，发布时整段搬到按版本号命名的小节下。）
+### 新增
+
+- **面板顶部计数行拆两行**（c122）：卡数 / 在跑数 / 间隔点留在第一行，模型串（`c119 deepseek-… / c120 qwen…`）下沉成第二行，`whiteSpace:'normal'` 折行完整显示，不再被 ellipsis 截断。
+- **审阅区「预设」「模型」默认折叠**（c123）：收起时整块不渲染进树，只留三条警告；真浏览器实测收起省 75px。
+- **收起态胶囊能拖走、原位留虚线框**（c124）：拖走后原位渲染 `1px dashed` 锚点，点锚点归位；位置存 `localStorage`，`movedRef` 门闩区分点击开合与拖动。
+- **主线可改 + 短期目标便签**（c119），后补**多行可编辑**（c121）：主线非空时右侧多一颗「改」；便签读写 `board.notes`（数组 `[{text, at}]`），主线/便签/新增便签三处都是 `textarea`。
+- **派卡时看得见、可指定模型**（c115）：`--model` 在建会话之前校验，顺序 `create → selectModel → 还原全局默认 → prompt`。
+- **结算失败留痕**（c113）：`state().settleHealth = {consecutiveFailures, lastError, recent[]}`。
+- **错误日志补全**（c132）：`audit/<YYYY-MM>.jsonl` 记 `butler_error`（`where/message/cardId/sessionId`，message 截 500 字），`state()` 固定带 `errorsHealth`；写审计失败只 `console.warn` 不抛。
+- **board.json schema 版本**（c135）：`schemaVersion: 1`，旧板自动补版本并标 `migrated`，未来版本拒读且不写盘。
+- **面板无障碍**（c133）：`aria-label` / `aria-expanded` / `aria-pressed` / `aria-modal` / `role` / `tabIndex` / `onKeyDown`，收起态胶囊可键盘操作。
+- **主题变量**（c134）：`THEMES` 六套配色映射成 `--butler-*` CSS 变量（含 alpha 后缀变量），原 hex 与字段名不变。
+- **自动打包**（c131）：`.github/workflows/release.yml`，tag push（`v*`）触发 → `release-check.mjs` 校验版本 → 全量测试 → `npm pack` → tar 清单与 `files` 白名单逐项核对 → 发 GitHub Release。
+- **插件自带 skill `butler-workflow`**（c137）：聊天入口工作流随插件发布，`src/dsh-butler/butler-workflow.md`。
+- **事件推送（服务端半）**（c136）：`/butler/api/events` SSE，写板成功广播 `event: board`，按 `boardPath` 过滤；客户端订阅半待补。
+
+### 修复
+
+- **打回 / 发消息改内联输入条**（c109/c117）：移除 `window.prompt`（Electron 里必抛），空原因/空消息弹 toast。
+- **空正文的卡不许派**（c106/c117）：`canDispatch` 透给面板，空卡上禁用派卡按钮。
+- **面板视觉重构**（c116）：四层字号、标签挪到框上方；**审阅区七个可用性缺陷**（c117）。
+- **越界写盘记进审计流水**（c112）：`audit/` 记 `out_of_scope_write`。
+- **CLI 原子写 rename 重试**（c118 后）：并发 `add` 撞 EPERM 不再丢卡。
+- **真浏览器主链路测试**（c111）：`test/panel-e2e.mjs` 真 Edge + CDP 跑加卡 / 打回 / 通过；**prompt 桩改抛错**（c109）。
+- **CI**（c110）：`.github/workflows/test.yml`。
+
+### 变更
+
+- **拆 `apply` / `Panel` / `main`**（c118/c125/c126）：`index.js` 九组纯函数搬成九个模块；`Panel()` 抽出 `cardNodeView`/`panelView`；`main()` 612 行拆成 21 个 `cmdXxx`。后续 c127–c130 继续拆 `dispatch`（418→153）、`settleDispatchedCards`（315→134）、`cardNodeView`（821→396）、`panelView`（742→270）。
+- **README 对外化**（c120）：六段结构 + 目录导航 + 3 徽章 + 4 张真截图（`docs/shots/`）。
 
 ## [0.1.2] - 2026-12-12
 
