@@ -982,6 +982,8 @@ function redactLines(text) {
 //
 // 审计是「板子的账」，属于插件的运行数据：跟着插件走（~/.dsh/butler/workspaces/<编码>/），
 // 不跟 board.json 的位置走。传进来的 root 仍是「哪个工作区」，这里自己换成它的数据目录。
+// 写盘失败只提示、不抛：数据目录在 ~/.dsh 下，工作区的 workspace-write 沙箱会把它拦掉；
+// 审计是旁路记录，不能反过来挡住写备注、认领、交接这些主操作。
 export function dataDirFor(root = ROOT) {
   return resolveDataDir(root, {})
 }
@@ -1001,9 +1003,15 @@ export async function appendAudit(record, root = ROOT) {
     ok: record.ok ?? null,
     reason: record.reason ?? null,
   })
-  await mkdir(join(dataDirFor(root), 'audit'), { recursive: true })
-  await appendFile(auditPath(new Date(), root), line + '\n', 'utf8')
-  return line
+  try {
+    await mkdir(join(dataDirFor(root), 'audit'), { recursive: true })
+    await appendFile(auditPath(new Date(), root), line + '\n', 'utf8')
+    return line
+  } catch (error) {
+    // 走 stdout 不走 stderr：PowerShell 会把 stderr 当成错误输出。
+    console.log('（审计流水写不进去：' + (error?.message ?? error) + '；本次操作照常执行，这次审计缺一条）')
+    return null
+  }
 }
 
 /** 读审计：给一个年月串（YYYY-MM）读当月；不传则合并当月+上月。返回数组。 */
