@@ -32,10 +32,10 @@ const REPO_PKG_FILE = join(REPO, 'src', 'dsh-butler', 'package.json')
 const REPO_PATCH_FILE = join(REPO, 'src', 'dsh-butler', 'cordis.patch.yml')
 const REPO_PLUGIN_DIR = join(REPO, 'src', 'dsh-butler')
 
-// 本插件的两个已知包名/目录名：dsh-butler（现状，2026-12-07 起）
-// 和 dsh-butler-board（2026-12-03~12-07 的过渡名，已废弃）。
-// 只认这两个，不写 /^dsh-butler/：别的插件叫 dsh-butler-xxx 不该被当成本插件。
-const PLUGIN_NAME_RE = /^dsh-butler(-board)?$/i
+// 本插件的已知包名/目录名：@la1379/dsh-butler（现状，2026-12-16 起）、
+// dsh-butler（旧名）和 dsh-butler-board（2026-12-03~12-07 的过渡名，已废弃）。
+// 只认这几个，不写 /^dsh-butler/：别的插件叫 dsh-butler-xxx 不该被当成本插件。
+const PLUGIN_NAME_RE = /^(?:@la1379\/dsh-butler|dsh-butler(-board)?)$/i
 
 const out = (line = '') => process.stdout.write(line + '\n')
 
@@ -95,13 +95,27 @@ function insertMeta(patchText) {
   return meta
 }
 
-// node_modules 下直接子目录（跟随链接/联接：`file:` 和 pnpm 都可能建链接）。
+// node_modules 下的包/目录名（跟随链接/联接：`file:` 和 pnpm 都可能建链接）。
+// scoped 包是两层目录（node_modules/@scope/name），展开成 `@scope/name` 返回，
+// 这样它和普通包名（`dsh-butler`）走同一条比较逻辑。
 function listDirNames(dir) {
   if (!existsSync(dir)) return []
   const names = []
   for (const entry of readdirSync(dir)) {
+    const abs = join(dir, entry)
     try {
-      if (statSync(join(dir, entry)).isDirectory()) names.push(entry)
+      if (!statSync(abs).isDirectory()) continue
+      if (entry.startsWith('@')) {
+        for (const child of readdirSync(abs)) {
+          try {
+            if (statSync(join(abs, child)).isDirectory()) names.push(entry + '/' + child)
+          } catch {
+            // 读不到的条目跳过：检查脚本不能因为一个坏链接就整体失败。
+          }
+        }
+      } else {
+        names.push(entry)
+      }
     } catch {
       // 读不到的条目跳过：检查脚本不能因为一个坏链接就整体失败。
     }
@@ -171,7 +185,7 @@ function main() {
     .filter((entry) => typeof entry === 'string')
     .filter((entry) => PLUGIN_NAME_RE.test(entry))
 
-  // ② node_modules 里实际存在的本插件目录。只看直接子目录。
+  // ② node_modules 里实际存在的本插件目录（scoped 包按 @scope/name 展开）。
   const pluginDirs = listDirNames(nodeModulesDir).filter((entry) => PLUGIN_NAME_RE.test(entry))
 
   out('dsh home：' + dshHome)

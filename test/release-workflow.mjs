@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url'
 
 import { createReporter } from './_lib/assert.mjs'
 import {
-  checkVersion, compareTarEntries, expectedFromWhitelist, normalizeRelPath,
+  checkVersion, compareTarEntries, defaultTgzPath, expectedFromWhitelist, normalizeRelPath, packFileName,
 } from '../scripts/release-check.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -174,6 +174,18 @@ if (!pkg) {
     compareTarEntries([...goodEntries, 'package/vendor/'], expected).ok === true, '')
   check('expectedFromWhitelist 自动把 package.json 算进去（npm pack 自动带）',
     expected.has('package.json') && Array.isArray(pkg.files) && pkg.files.length > 0, String(expected.size))
+
+  // 8b2. tgz 名按 scoped 包名推导（c138）：@la1379/dsh-butler → la1379-dsh-butler-<version>.tgz
+  check('packFileName 对 scoped 包去掉 @、/ 换成 -',
+    packFileName({ name: '@la1379/dsh-butler', version: '0.1.2' }) === 'la1379-dsh-butler-0.1.2.tgz',
+    packFileName({ name: '@la1379/dsh-butler', version: '0.1.2' }))
+  check('packFileName 对非 scoped 包仍按 包名-版本.tgz',
+    packFileName({ name: 'x', version: '1.2.3' }) === 'x-1.2.3.tgz',
+    packFileName({ name: 'x', version: '1.2.3' }))
+  check('默认 tgz 名与包名推导一致（release-check / release-publish 不再写死旧名）',
+    defaultTgzPath(pkg).endsWith(join('dist', 'la1379-dsh-butler-' + pkg.version + '.tgz'))
+      && readFileSync(PUBLISH_SCRIPT, 'utf8').includes("replace(/^@/, '')"),
+    defaultTgzPath(pkg))
 
   // 8c. 真跑 CLI：对得上的 tag exit 0；写错版本的 tag exit 1（干跑，不碰网络）
   const cli = (args) => {

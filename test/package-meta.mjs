@@ -57,10 +57,13 @@ if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
 } else {
   check('package.json 能被 JSON.parse', true, '')
   // 包名历史：2026-12-03 曾改成 dsh-butler-board（当时为了避开 npm 上被占用的
-  // fegnze/dsh-butler 0.10.4），2026-12-07 统一回 dsh-butler —— 本插件从没发过 npm，
-  // 那次改名只换来「目录名与包名不一致」的坑（doctor 报高危、升级会崩），不划算。
+  // fegnze/dsh-butler 0.10.4），2026-12-07 统一回 dsh-butler，2026-12-16 改成 scope
+  // 形式 @la1379/dsh-butler —— 本插件从没发过 npm，改名只换来「目录名与包名不一致」
+  // 的坑（doctor 报高危、升级会崩），所以四处必须同步。
   // 注意 cordis.patch.yml 里 insert 的 name 也是包名，两处必须逐字一致。
-  check('name 是 dsh-butler', pkg.name === 'dsh-butler', String(pkg.name))
+  check('name 是 @la1379/dsh-butler', pkg.name === '@la1379/dsh-butler', String(pkg.name))
+  check('publishConfig.access 是 public（scoped 包公开发布必须）',
+    pkg.publishConfig?.access === 'public', JSON.stringify(pkg.publishConfig))
   check('version 是 x.y.z', /^\d+\.\d+\.\d+$/.test(String(pkg.version ?? '')), String(pkg.version))
   check('license 声明为 MIT', pkg.license === 'MIT', String(pkg.license))
 
@@ -501,6 +504,7 @@ if (existsSync(pkgLicense)) {
       )
       const exportCount = loaded ? Object.keys(loaded).filter((key) => key !== 'default').length : 0
       check('装出来的包有导出', exportCount > 0, exportCount + ' 个导出')
+      // 导出 name（运行期身份）刻意保持 dsh-butler，不与包名 @la1379/dsh-butler 同值。
       check(
         '装出来的包能拿到 apply，name 报 dsh-butler',
         typeof loaded?.apply === 'function' && loaded?.name === 'dsh-butler',

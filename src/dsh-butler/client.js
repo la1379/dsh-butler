@@ -1,11 +1,12 @@
 window.__ModuleLoader__.load({
-  // 必须是**包名**（dsh-butler），不是 loader 里的 insert.id。
-  // 宿主按包名给客户端模块建行（/plugins/??dsh-butler/client.js），
+  // 必须是**包名**（@la1379/dsh-butler），不是 loader 里的 insert.id。
+  // 宿主按包名给客户端模块建行（/plugins/??@la1379/dsh-butler/client.js），
   // 注册的 id 对不上就判「loaded without registering」，整个插件在浏览器端静默不挂载
   // ——宿主半边照常（接口、CLI 都好），只有侧边栏图标和面板消失。
   // 2026-12-06 修过一次（当时包名是 dsh-butler-board，改包名没跟着改这里就白屏）；
-  // 2026-12-07 包名统一回 dsh-butler，这里同步跟上。
-  id: 'dsh-butler',
+  // 2026-12-07 包名统一回 dsh-butler；
+  // 2026-12-16 改到 scope 形式 @la1379/dsh-butler，这里同步跟上。
+  id: '@la1379/dsh-butler',
   factory: (require) => {
     var module = { exports: {} }
     var exports = module.exports

@@ -82,9 +82,9 @@ check(
   Boolean(patchName) && Boolean(pkg) && patchName === pkg.name,
   `patch: ${patchName || '（空）'} / package.json: ${String(pkg?.name)}`,
 )
-// 2026-12-07 包名统一回 dsh-butler 后，id 与 name 同值。仍然分别断言：
-// 它们语义不同（id 是补丁标签，name 是宿主解析模块用的包名），将来任一方变动都要显式改。
-check('insert.name 是 dsh-butler', patchName === 'dsh-butler', patchName || '（空）')
+// 2026-12-16 包名改成 scope 形式 @la1379/dsh-butler 后，id 仍是标签 dsh-butler，与 name 不同值。
+// 仍然分别断言：它们语义不同（id 是补丁标签，name 是宿主解析模块用的包名），将来任一方变动都要显式改。
+check('insert.name 是 @la1379/dsh-butler', patchName === '@la1379/dsh-butler', patchName || '（空）')
 check('insert.id 是 dsh-butler', patchId === 'dsh-butler', patchId || '（空）')
 
 // ————————————————————————————————————————————————
@@ -147,8 +147,8 @@ check(
   `client.js: ${clientId || '（空）'} / package.json: ${String(pkg?.name)}`,
 )
 check(
-  '反证：client.js 的 id 不能是已废弃的 dsh-butler-board（改回包名忘改这里就是它）',
-  clientId !== 'dsh-butler-board',
+  '反证：client.js 的 id 不能是已废弃的 dsh-butler-board 或旧包名 dsh-butler（改回包名忘改这里就是它）',
+  clientId !== 'dsh-butler-board' && clientId !== 'dsh-butler',
   clientId === 'dsh-butler-board' ? '还是废弃的旧 id，浏览器半边挂不上' : '',
 )
 
@@ -227,7 +227,7 @@ try {
   rmSync(badHome, { recursive: true, force: true })
 }
 
-// 4b. 一致：bundles 和 node_modules 都是包名
+// 4b. 一致：bundles 和 node_modules 都是包名（scoped 包在 node_modules/@scope/name）
 const goodHome = makeFakeProfile([pkg?.name], pkg?.name)
 try {
   const good = runCheck(goodHome, 'test')
@@ -235,6 +235,22 @@ try {
   check('一致场景：输出里有「一致」', good.stdout.includes('一致'), good.stdout.split('\n').find((line) => line.startsWith('结论')) ?? '')
 } finally {
   rmSync(goodHome, { recursive: true, force: true })
+}
+
+// 4c. 不一致：bundles 里写对了包名，但 node_modules 里还留着迁移前的老目录 dsh-butler
+//     —— c138 改名到 @la1379/dsh-butler 后的真实形态。
+const oldHome = makeFakeProfile([pkg?.name], 'dsh-butler')
+try {
+  const old = runCheck(oldHome, 'test')
+  check('旧目录场景（只留 node_modules/dsh-butler）：退出码是 1', old.status === 1, '退出码 ' + String(old.status))
+  check('旧目录场景：输出里有「不一致」', old.stdout.includes('不一致'), old.stdout.split('\n').find((line) => line.startsWith('结论')) ?? '')
+  check(
+    '旧目录场景：给出了删旧目录的命令（Remove-Item … dsh-butler）',
+    /Remove-Item[^\n]*dsh-butler/.test(old.stdout),
+    old.stdout.split('\n').find((line) => line.includes('Remove-Item')) ?? '（没打印命令）',
+  )
+} finally {
+  rmSync(oldHome, { recursive: true, force: true })
 }
 
 finish()

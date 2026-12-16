@@ -16,5 +16,5 @@
 #     boardPath: '/path/to/your/project/board.json'
 - insert:
     - id: dsh-butler
-      name: dsh-butler
+      name: @la1379/dsh-butler
       config: {}

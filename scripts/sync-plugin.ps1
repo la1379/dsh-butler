@@ -43,9 +43,10 @@ foreach ($name in $Profile) {
   #
   # 前提：宿主按包名解析模块（cordis.patch.yml 的 insert.name 必须与 package.json 的
   # name 逐字一致），所以 profile 下 node_modules/<包名> 就是正确目标。
+  # scoped 包（@la1379/dsh-butler）带一级目录，Split-Path + Join-Path 会铺出两级。
   $pkgName = (Get-Content (Join-Path $src 'package.json') -Raw | ConvertFrom-Json).name
   if (-not $pkgName) { throw "读不到 package.json 的 name：$src\package.json" }
-  $dst = Join-Path $env:USERPROFILE ".dsh\profiles\$name\node_modules\$pkgName"
+  $dst = [IO.Path]::Combine((Join-Path $env:USERPROFILE ".dsh\profiles\$name\node_modules"), $pkgName)
   if (-not (Test-Path $dst)) {
     Write-Host "[skip] $name 没装 $pkgName"
     continue

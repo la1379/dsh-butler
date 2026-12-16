@@ -2,7 +2,7 @@
 // release-publish.mjs —— 计算 tgz 的 SHA256，并建 GitHub Release 上传附件（c131）。
 //
 // 用法：
-//   node scripts/release-publish.mjs --tag v0.1.2 [--tgz dist/dsh-butler-0.1.2.tgz] [--dry-run]
+//   node scripts/release-publish.mjs --tag v0.1.2 [--tgz dist/la1379-dsh-butler-0.1.2.tgz] [--dry-run]
 //
 // 依赖 GitHub runner 自带的 gh CLI 和它的 GH_TOKEN 环境变量；不联网校验之外的逻辑
 // 全走 node: 内建。只设 process.exitCode，绝不用 process.exit()。
@@ -31,6 +31,12 @@ export function sha256File(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex')
 }
 
+/** 默认 tgz 路径：<仓库根>/dist/<npm pack 产物名>（scoped 包去 @、/ 换 -）。 */
+export function defaultTgzPath(pkg, root = ROOT) {
+  const name = String(pkg?.name ?? '').replace(/^@/, '').replace(/\//g, '-')
+  return join(root, 'dist', name + '-' + String(pkg?.version ?? '') + '.tgz')
+}
+
 function main(argv) {
   const args = parseArgs(argv)
   if (!args.tag) {
@@ -41,7 +47,7 @@ function main(argv) {
   const pkg = JSON.parse(readFileSync(PACKAGE_FILE, 'utf8'))
   const tgz = args.tgz
     ? resolve(process.cwd(), args.tgz)
-    : join(ROOT, 'dist', 'dsh-butler-' + pkg.version + '.tgz')
+    : defaultTgzPath(pkg)
   if (!existsSync(tgz)) {
     console.error('找不到 tgz：' + tgz)
     process.exitCode = 1

@@ -27,6 +27,20 @@ export function readPackageJson(packageDir = PACKAGE_DIR) {
 }
 
 /**
+ * npm pack 产物文件名：scoped 包 `@la1379/dsh-butler` 的产物是
+ * `la1379-dsh-butler-<version>.tgz`（去掉 @，/ 换成 -）。
+ */
+export function packFileName(pkg) {
+  const name = String(pkg?.name ?? '').replace(/^@/, '').replace(/\//g, '-')
+  return name + '-' + String(pkg?.version ?? '') + '.tgz'
+}
+
+/** 默认 tgz 路径：<仓库根>/dist/<npm pack 产物名>。 */
+export function defaultTgzPath(pkg, root = ROOT) {
+  return join(root, 'dist', packFileName(pkg))
+}
+
+/**
  * 版本校验：tag 必须形如 v<version>，去掉 v 后与 package.json version 逐字相同。
  * 返回结构供测试和 CLI 共用，不在这里改退出码。
  */
@@ -180,7 +194,7 @@ function main(argv) {
     const pkg = readPackageJson()
     const tgz = rest[0]
       ? resolve(process.cwd(), rest[0])
-      : join(ROOT, 'dist', 'dsh-butler-' + pkg.version + '.tgz')
+      : defaultTgzPath(pkg)
     if (!existsSync(tgz)) {
       fail('找不到 tgz：' + tgz)
       return
