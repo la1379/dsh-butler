@@ -5,15 +5,15 @@
 //   node scripts/release-check.mjs version <tag>
 //     tag 去掉前导 v 后，必须与 src/dsh-butler/package.json 的 version 逐字相同。
 //   node scripts/release-check.mjs tar [tgz]
-//     tgz 的 `tar -tzf` 清单必须与 package.json 的 files 白名单严格一致：
+//     tgz 的条目清单必须与 package.json 的 files 白名单严格一致：
 //     - tar 条目去掉 npm pack 自动带的 `package/` 前缀；
 //     - npm pack 自动塞进去的 package.json 算白名单的一部分；
 //     - files 里的目录项（如 vendor/）按磁盘上的文件递归展开；
 //     - 多一个、少一个、重复、或条目没带 package/ 前缀都算不一致。
 //
 // 只读检查，不联网、不发布。只设 process.exitCode，绝不用 process.exit()。
-import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -93,38 +93,62 @@ export function expectedFromWhitelist(packageDir, files) {
   return out
 }
 
-/** 真实跑 `tar -tzf`，返回原始条目文本。 */
-export function listTarEntries(tgzPath) {
-  const result = spawnSync('tar', ['-tzf', tgzPath], {
-    windowsHide: true,
-    maxBuffer: 64 * 1024 * 1024,
-  })
-  // 解码要小心：Windows 自带 bsdtar 会把中文文件名按控制台代码页（本机 CP936 / GBK）
-  // 写进 stdout，直接按 UTF-8 读会把「工人守则.md」读成乱码，比对就成了假红。
-  // 所以先按严格 UTF-8 解，失败再退 GBK；Linux 的 GNU tar 直接输出 UTF-8，走第一条路。
-  const buffer = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(String(result.stdout ?? ''), 'utf8')
-  let stdout = ''
-  try {
-    stdout = new TextDecoder('utf-8', { fatal: true }).decode(buffer)
-  } catch {
-    try {
-      stdout = new TextDecoder('gbk').decode(buffer)
-    } catch {
-      stdout = buffer.toString('utf8')
+/** 真实读 tgz 的条目清单（纯 Node 解 gzip + 解析 tar 头，不依赖外部 tar）。 */
+export function parseTarEntries(buffer) {
+  const entries = []
+  let offset = 0
+  let paxPath = ''
+  let longName = ''
+  while (offset + 512 <= buffer.length) {
+    const head = buffer.subarray(offset, offset + 512)
+    if (head.every((b) => b === 0)) break
+    const rawName = head.subarray(0, 100).toString('utf8').replace(/\0.*$/, '')
+    const sizeText = head.subarray(124, 136).toString('utf8').replace(/\0/g, '').trim()
+    const size = sizeText ? parseInt(sizeText, 8) : 0
+    if (!Number.isFinite(size) || size < 0) break
+    const type = String.fromCharCode(head[156] || 48)
+    const dataStart = offset + 512
+    const dataEnd = dataStart + size
+    const data = buffer.subarray(dataStart, Math.min(dataEnd, buffer.length))
+    if (type === 'x' || type === 'g') {
+      // PAX 扩展头：每条记录 "<字节长> key=value\n"，path= 覆盖真实文件名（中文名走这里）。
+      // 长度按字节算，不能按字符串下标切（UTF-8 中文 1 字 3 字节）。
+      let p = 0
+      while (p < data.length) {
+        let sp = p
+        while (sp < data.length && data[sp] !== 0x20) sp += 1
+        if (sp >= data.length) break
+        const len = parseInt(data.subarray(p, sp).toString('ascii'), 10)
+        if (!Number.isFinite(len) || len <= 0 || p + len > data.length) break
+        const rec = data.subarray(sp + 1, p + len - 1)
+        const eq = rec.indexOf(0x3d)
+        if (eq > 0 && rec.subarray(0, eq).toString('utf8') === 'path') {
+          paxPath = rec.subarray(eq + 1).toString('utf8')
+        }
+        p += len
+      }
+    } else if (type === 'L') {
+      longName = data.toString('utf8').replace(/\0.*$/, '')
+    } else {
+      const name = paxPath || longName || rawName
+      if (type === '5' && !name.endsWith('/')) entries.push(name + '/')
+      else entries.push(name)
+      paxPath = ''
+      longName = ''
     }
+    offset = dataStart + Math.ceil(size / 512) * 512
   }
-  if (result.error) {
-    return { ok: false, reason: '起不来 tar：' + result.error.message, entries: [] }
+  return entries
+}
+
+export function listTarEntries(tgzPath) {
+  let buffer = null
+  try {
+    buffer = gunzipSync(readFileSync(tgzPath))
+  } catch (err) {
+    return { ok: false, reason: '解不开 tgz：' + String(err?.message ?? err), entries: [] }
   }
-  if (result.status !== 0) {
-    const detail = String(result.stderr ?? '').trim().split(/\r?\n/).slice(-2).join(' | ')
-    return { ok: false, reason: 'tar -tzf 退出码 ' + String(result.status) + (detail ? '：' + detail : ''), entries: [] }
-  }
-  const entries = String(stdout ?? '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-  return { ok: true, entries }
+  return { ok: true, entries: parseTarEntries(buffer) }
 }
 
 /**

@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url'
 
 import { createReporter } from './_lib/assert.mjs'
 import {
-  checkVersion, compareTarEntries, defaultTgzPath, expectedFromWhitelist, normalizeRelPath, packFileName,
+  checkVersion, compareTarEntries, defaultTgzPath, expectedFromWhitelist, normalizeRelPath, packFileName, parseTarEntries,
 } from '../scripts/release-check.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -192,6 +192,27 @@ if (!pkg) {
     defaultTgzPath(pkg).endsWith(join('dist', 'la1379-dsh-butler-' + pkg.version + '.tgz'))
       && readFileSync(PUBLISH_SCRIPT, 'utf8').includes("replace(/^@/, '')"),
     defaultTgzPath(pkg))
+
+  // 8b3. PAX 扩展头里的中文 path 必须按字节长解析（GitHub runner 的 tar 读中文名会报
+  // 「Archive entry has empty or unreadable filename」，所以 release-check 自己解 tgz）。
+  // 造一个最小 tar：一条 PAX 头（path=package/工人守则.md）+ 一条文件。
+  const paxBody = Buffer.from('32 path=package/工人守则.md\n', 'utf8')
+  const paxHeader = Buffer.alloc(512)
+  paxHeader.write('PaxHeader/worker.md', 0, 'utf8')
+  paxHeader.write('0000644\0', 100, 'ascii')
+  paxHeader.write(paxBody.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii')
+  paxHeader.write('x', 156, 'ascii')
+  const fileHeader = Buffer.alloc(512)
+  fileHeader.write('package/worker.md', 0, 'utf8')
+  fileHeader.write('0000644\0', 100, 'ascii')
+  fileHeader.write('00000000000\0', 124, 'ascii')
+  fileHeader.write('0', 156, 'ascii')
+  const parsedPax = parseTarEntries(Buffer.concat([
+    paxHeader, paxBody, Buffer.alloc(512 - (paxBody.length % 512)),
+    fileHeader, Buffer.alloc(1024),
+  ]))
+  check('parseTarEntries 按字节解析 PAX path（中文文件名）',
+    parsedPax.length === 1 && parsedPax[0] === 'package/工人守则.md', JSON.stringify(parsedPax))
 
   // 8c. 真跑 CLI：对得上的 tag exit 0；写错版本的 tag exit 1（干跑，不碰网络）
   const cli = (args) => {
