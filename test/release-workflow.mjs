@@ -81,6 +81,10 @@ const order = [
 check('步骤顺序：版本校验 → 全量测试 → pack → tar 核对 → 发 Release',
   order.every((idx) => idx >= 0) && order.every((idx, i) => i === 0 || idx > order[i - 1]),
   JSON.stringify(order))
+const mkdirIdx = runCommands.findIndex((cmd) => /mkdirSync\(['"]dist['"]/.test(cmd))
+const packIdx = runCommands.findIndex((cmd) => cmd.includes('npm pack'))
+check('pack 之前有一步创建 dist/ 目录（npm pack 不自己建目标目录）',
+  mkdirIdx >= 0 && packIdx > mkdirIdx, JSON.stringify({ mkdirIdx, packIdx }))
 
 // —— 3. 两个分支在源码里真实存在（光有 run: 行不够） ——
 const checkSource = existsSync(CHECK_SCRIPT) ? readFileSync(CHECK_SCRIPT, 'utf8') : ''

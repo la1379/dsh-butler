@@ -229,9 +229,17 @@ if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
     check('cordis.patch.yml 读得到', false, String(error?.message ?? error))
   }
   const patchLines = patchText.split('\n')
-  const patchName = patchLines
-    .map((line) => line.match(/^\s*name:\s*(\S+)\s*$/))
-    .find(Boolean)?.[1] ?? ''
+  // YAML 里 @ 开头的标量必须带引号，解析时剥掉成对引号再比。
+  const unquote = (raw) => {
+    const text = String(raw ?? '').trim()
+    const q = text[0]
+    return (q === '\'' || q === '"') && text.length >= 2 && text[text.length - 1] === q
+      ? text.slice(1, -1)
+      : text
+  }
+  const patchName = unquote(patchLines
+    .map((line) => line.match(/^\s*name:\s*(.+?)\s*$/))
+    .find(Boolean)?.[1] ?? '')
   check(
     'cordis.patch.yml 的 insert.name 与 package.json 的 name 逐字一致',
     Boolean(patchName) && patchName === pkg.name,

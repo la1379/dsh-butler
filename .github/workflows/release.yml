@@ -32,6 +32,9 @@ jobs:
         run: node scripts/release-check.mjs version "${{ github.ref_name }}"
       - name: Run tests
         run: node test/all.mjs
+      - name: Prepare dist directory
+        # npm pack 不会自己建 --pack-destination 目录，干净 checkout 上必须先生成。
+        run: node -e "require('fs').mkdirSync('dist',{recursive:true})"
       - name: Pack package
         # 必须写 ./：npm 会把裸的 src/dsh-butler 当成 GitHub 的 owner/repo 去 ls-remote。
         run: npm pack ./src/dsh-butler --pack-destination dist
