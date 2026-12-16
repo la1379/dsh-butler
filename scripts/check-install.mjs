@@ -77,6 +77,18 @@ function readJsonIf(file) {
   }
 }
 
+// YAML 标量去掉成对引号：`name: '@scope/pkg'` 与 `name: @scope/pkg` 不是一回事——
+// @ 开头的裸标量在 YAML 里非法（安装时实测报「bad indentation of a mapping entry (19:13)」），
+// 所以 patch 里必须带引号；这里解析时把引号剥掉再和 package.json 的 name 比。
+function unquoteYamlScalar(value) {
+  const text = String(value).trim()
+  const quote = text[0]
+  if ((quote === '\'' || quote === '"') && text.length >= 2 && text[text.length - 1] === quote) {
+    return text.slice(1, -1)
+  }
+  return text
+}
+
 // 行级解析 cordis.patch.yml 的 insert 段，不引 yaml 依赖（插件零依赖）。
 // 只看 `- insert:` 之后、缩进结束之前的部分，取 `id:` 和 `name:` 各第一条。
 function insertMeta(patchText) {
@@ -87,10 +99,10 @@ function insertMeta(patchText) {
   for (let i = start + 1; i < lines.length; i += 1) {
     const line = lines[i]
     if (line.trim() && !/^\s/.test(line)) break // 回到顶层，insert 段结束
-    const idMatch = line.match(/^\s*-\s*id:\s*(\S+)\s*$/)
-    if (idMatch && !meta.id) meta.id = idMatch[1]
-    const nameMatch = line.match(/^\s*name:\s*(\S+)\s*$/)
-    if (nameMatch && !meta.name) meta.name = nameMatch[1]
+    const idMatch = line.match(/^\s*-\s*id:\s*(.+?)\s*$/)
+    if (idMatch && !meta.id) meta.id = unquoteYamlScalar(idMatch[1])
+    const nameMatch = line.match(/^\s*name:\s*(.+?)\s*$/)
+    if (nameMatch && !meta.name) meta.name = unquoteYamlScalar(nameMatch[1])
   }
   return meta
 }

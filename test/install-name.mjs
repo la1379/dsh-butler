@@ -68,12 +68,19 @@ const insertStart = patchText.split('\n').findIndex((line) => /^\s*-\s*insert:\s
 const insertLines = insertStart < 0
   ? []
   : patchText.split('\n').slice(insertStart + 1).filter((line) => !line.trim() || /^\s/.test(line))
-const patchName = insertLines
-  .map((line) => line.match(/^\s*name:\s*(\S+)\s*$/))
-  .find(Boolean)?.[1] ?? ''
-const patchId = insertLines
-  .map((line) => line.match(/^\s*-\s*id:\s*(\S+)\s*$/))
-  .find(Boolean)?.[1] ?? ''
+const unquote = (raw) => {
+  const text = String(raw ?? '').trim()
+  const quote = text[0]
+  return (quote === '\'' || quote === '"') && text.length >= 2 && text[text.length - 1] === quote
+    ? text.slice(1, -1)
+    : text
+}
+const patchName = unquote(insertLines
+  .map((line) => line.match(/^\s*name:\s*(.+?)\s*$/))
+  .find(Boolean)?.[1])
+const patchId = unquote(insertLines
+  .map((line) => line.match(/^\s*-\s*id:\s*(.+?)\s*$/))
+  .find(Boolean)?.[1])
 
 check('cordis.patch.yml 里有 `- insert:` 段', insertStart >= 0, insertStart >= 0 ? `第 ${insertStart + 1} 行` : '没找到')
 check('insert 段里抠得到 name 行', Boolean(patchName), patchName || '（没抠到）')
