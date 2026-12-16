@@ -1,6 +1,6 @@
 {
   "name": "@la1379/dsh-butler",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "publishConfig": {
     "access": "public"
   },

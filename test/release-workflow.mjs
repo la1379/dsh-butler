@@ -149,12 +149,14 @@ if (!pkg) {
   skip('本地干跑版本 / tar 逻辑', '读不到 src/dsh-butler/package.json')
 } else {
   // 8a. checkVersion 对拍：对得上的绿，对不上的红（反向验证的机理就在这）
-  check('checkVersion(0.1.2, v0.1.2) 绿', checkVersion(pkg.version, 'v' + pkg.version).ok === true, pkg.version)
-  check('checkVersion(0.1.2, v0.1.3) 红（版本对不上必须报错）',
-    checkVersion(pkg.version, 'v0.1.3').ok === false, '')
-  check('checkVersion(0.1.2, 0.1.2) 红（tag 不带 v 必须报错）',
+  // 不写死版本号：bump package.json version 后这套断言不该跟着红。
+  const otherVersion = String(pkg.version).replace(/\d+$/, (n) => String(Number(n) + 1))
+  check('checkVersion(当前版本, v当前版本) 绿', checkVersion(pkg.version, 'v' + pkg.version).ok === true, pkg.version)
+  check('checkVersion(当前版本, 另一版本) 红（版本对不上必须报错）',
+    checkVersion(pkg.version, 'v' + otherVersion).ok === false, otherVersion)
+  check('checkVersion(当前版本, 当前版本不带 v) 红（tag 不带 v 必须报错）',
     checkVersion(pkg.version, pkg.version).ok === false, '')
-  check('checkVersion(0.1.2, v0.1.2-rc1) 红（逐字比较，不许前缀匹配）',
+  check('checkVersion(当前版本, v当前版本-rc1) 红（逐字比较，不许前缀匹配）',
     checkVersion(pkg.version, 'v' + pkg.version + '-rc1').ok === false, '')
 
   // 8b. compareTarEntries 对拍：正常清单绿；多一个 / 少一个 / 没 package/ 前缀 / 重复 都红

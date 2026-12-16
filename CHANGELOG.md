@@ -36,6 +36,14 @@
 - **拆 `apply` / `Panel` / `main`**（c118/c125/c126）：`index.js` 九组纯函数搬成九个模块；`Panel()` 抽出 `cardNodeView`/`panelView`；`main()` 612 行拆成 21 个 `cmdXxx`。后续 c127–c130 继续拆 `dispatch`（418→153）、`settleDispatchedCards`（315→134）、`cardNodeView`（821→396）、`panelView`（742→270）。
 - **README 对外化**（c120）：六段结构 + 目录导航 + 3 徽章 + 4 张真截图（`docs/shots/`）。
 
+## [0.1.3] - 2026-12-16
+
+这一版是**改名 + 首次真 tag 验 release 流水线**：包名改成带 scope 的 `@la1379/dsh-butler`，同时把发版脚本里写死的 `dsh-butler-<version>.tgz` 改成按 package.json 的 name 推导，`npm pack` 产物现在是 `la1379-dsh-butler-0.1.3.tgz`。
+
+### 变更
+
+- **包名改为 `@la1379/dsh-butler`**（c138）：package.json、cordis.patch.yml、client id、`check-install.mjs` 检查的安装目录、`sync-plugin.ps1` 同步目标全部跟着改；tgz 名称由包名推导（去掉 `@`、`/` 换 `-`），不再在脚本里写死。
+
 ## [0.1.2] - 2026-12-12
 
 这一版改的都是**派卡链路上真踩出来的坑**：工人点了没反应的按钮、工人跑飞去找替代材料、工人有 skill 却一次不用。
