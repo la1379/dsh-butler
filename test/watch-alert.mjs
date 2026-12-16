@@ -709,6 +709,88 @@ for (const [kind, wantStatus] of [['error', 'todo'], ['blocked', 'blocked']]) {
   done(host, box)
 }
 
+// —— 19. c142：工人自己 move 到 review 的卡，补一次结算通知 ——
+// 工人守则让工人干完自己 move review；卡一到 review 就不在 doing 了，
+// 旧逻辑不再摸它 → settledNotifiedAt 没写 → 「干完了」推不出去。
+// 这里验：会话确实结束且结论是 completed 的 review 卡，补一次通知；第二轮不重复。
+{
+  const box = makeSandbox([
+    { id: 'c142', title: '工人自己挪去待验收的卡', status: 'review', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1' },
+  ], { log: turnRecords('completed') })
+  const host = makeHost(box)
+  const r1 = await host.hit('settle')
+  check('补结算：review 卡也被结算进 settled', r1.data?.settled?.length === 1, JSON.stringify(r1.data?.settled))
+  check('补结算：状态仍是 review', cardOf(box.boardPath, 'c142').status === 'review',
+    cardOf(box.boardPath, 'c142').status)
+  check('补结算：写上了 settledNotifiedAt',
+    typeof cardOf(box.boardPath, 'c142').settledNotifiedAt === 'string',
+    String(cardOf(box.boardPath, 'c142').settledNotifiedAt))
+  check('补结算：推了 1 条给管家', host.prompts.length === 1, 'got=' + host.prompts.length)
+  const text = promptText(host.prompts[0])
+  check('补结算：通知带卡号', text.includes('c142'), text)
+  check('补结算：通知说干完了', text.includes('干完了'), text)
+  check('补结算：通知喊点通过', text.includes('等你点通过'), text)
+
+  // 第二轮：已经通知过了 → 不再推
+  const r2 = await host.hit('settle')
+  check('补结算：第二轮不重复推', host.prompts.length === 1, 'got=' + host.prompts.length)
+  check('补结算：第二轮 settled 为空', r2.data?.settled?.length === 0, JSON.stringify(r2.data?.settled))
+  done(host, box)
+}
+
+// —— 20. c142：review 卡的会话还没跑完 → 不补结算、不推 ——
+{
+  const box = makeSandbox([
+    { id: 'c143', title: '还在跑的卡', status: 'review', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1' },
+  ], { log: runningLog([]) })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  check('补结算：会话还在跑不结算', r.data?.settled?.length === 0, JSON.stringify(r.data?.settled))
+  check('补结算：没推结算消息', host.prompts.filter((item) => promptText(item).includes('【结算】')).length === 0,
+    JSON.stringify(host.prompts.map(promptText)))
+  check('补结算：没写 settledNotifiedAt',
+    cardOf(box.boardPath, 'c143').settledNotifiedAt === undefined,
+    String(cardOf(box.boardPath, 'c143').settledNotifiedAt))
+  done(host, box)
+}
+
+// —— 21. c142：review 卡的会话结束但不是 completed（error）→ 不补「干完了」——
+// 这种矛盾留给 correctSettledCards 按 settleReason 自纠；补结算只认 completed。
+{
+  const box = makeSandbox([
+    { id: 'c144', title: '报错收场的卡', status: 'review', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1' },
+  ], { log: turnRecords('error') })
+  const host = makeHost(box)
+  const r = await host.hit('settle')
+  check('补结算：error 的 review 卡不算干完', r.data?.settled?.length === 0, JSON.stringify(r.data?.settled))
+  check('补结算：没推结算消息', host.prompts.filter((item) => promptText(item).includes('【结算】')).length === 0,
+    JSON.stringify(host.prompts.map(promptText)))
+  check('补结算：error 的 review 卡没被写 settledNotifiedAt',
+    cardOf(box.boardPath, 'c144').settledNotifiedAt === undefined,
+    String(cardOf(box.boardPath, 'c144').settledNotifiedAt))
+  done(host, box)
+}
+
+// —— 22. c142：review 卡补结算回填 executions 那条 ——
+{
+  const box = makeSandbox([
+    {
+      id: 'c145', title: '带执行历史的卡', status: 'review', prompt: '把这件事干完，干完写交接。', sessionId: 'session-watch1',
+      executions: [{ sessionId: 'session-watch1', startedAt: '2026-12-16T08:00:00.000Z', result: '', settledAt: '', settleReason: '' }],
+    },
+  ], { log: turnRecords('completed') })
+  const host = makeHost(box)
+  await host.hit('settle')
+  const card = cardOf(box.boardPath, 'c145')
+  check('补结算：executions 回填 result=review', card.executions?.[0]?.result === 'review',
+    JSON.stringify(card.executions?.[0]))
+  check('补结算：executions 回填 settleReason=completed', card.executions?.[0]?.settleReason === 'completed',
+    JSON.stringify(card.executions?.[0]))
+  check('补结算：executions 回填 settledAt', typeof card.executions?.[0]?.settledAt === 'string'
+    && !Number.isNaN(Date.parse(card.executions[0].settledAt)), String(card.executions?.[0]?.settledAt))
+  done(host, box)
+}
+
 // —— 收尾：真实 board 一个字节没动 ——
 checkRealBoardUnchanged(REAL_BOARD, check)
 

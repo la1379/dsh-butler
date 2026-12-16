@@ -228,7 +228,9 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
   done(host, box)
 }
 
-// —— 8. 不是 doing 状态的卡 → 不管（review/todo/done/blocked 一律不摸）——
+// —— 8. 不是 doing 状态的卡 → 不摸（todo/done/blocked 一律不动）——
+// 注：review 卡在 c142 之后会走「补结算」——会话确实结束、结论是 completed 时
+// 只补 settledAt/settleReason/settledNotifiedAt 并推一次结算通知，status 仍是 review。
 {
   const box = makeSandbox([
     { id: 'c1', title: '待验收', status: 'review', prompt: '把这件事干完，干完写交接。', sessionId: 'session-settle1' },
@@ -239,11 +241,13 @@ for (const kind of ['error', 'aborted', 'interrupted']) {
   const host = makeHost(box)
   await host.hit('settle')
   const after = readBoard(box.boardPath)
-  check('review 卡没被改', after.cards[0].status === 'review', after.cards[0].status)
+  check('review 卡没被改状态', after.cards[0].status === 'review', after.cards[0].status)
   check('todo 卡没被改', after.cards[1].status === 'todo', after.cards[1].status)
   check('done 卡没被改', after.cards[2].status === 'done', after.cards[2].status)
   check('blocked 卡没被改', after.cards[3].status === 'blocked', after.cards[3].status)
-  check('四张卡都没写结算字段', after.cards.every((card) => card.settledAt === undefined))
+  check('todo/done/blocked 三张卡没写结算字段',
+    [after.cards[1], after.cards[2], after.cards[3]].every((card) => card.settledAt === undefined),
+    JSON.stringify([after.cards[1], after.cards[2], after.cards[3]].map((c) => c.settledAt)))
   check('done 卡的 approvedAt 还在', after.cards[2].approvedAt === '2026-01-01T00:00:00.000Z', after.cards[2].approvedAt)
   done(host, box)
 }

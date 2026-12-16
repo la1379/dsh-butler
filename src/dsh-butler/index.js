@@ -4410,6 +4410,62 @@ export function apply(ctx, rawConfig = {}) {
         settleOneCard({ card, status, reason, now, sessionId, result })
       }
 
+      // —— 补结算：工人自己 move 到 review 的卡（c142） ——
+      // 工人守则让工人干完自己 move review；等结算轮跑到，卡已经不在 doing，
+      // 上面主循环直接跳过它 → settleOneCard 不执行 → settledNotifiedAt 不写，
+      // 「活干完了」的结算通知永远发不出来，执行历史也一直空着。
+      // 这里只补「review + 有 sessionId + 还没通知过」的卡：会话确实结束了
+      // （verdict 不是 running）才补，卡状态不动；结论必须是「干完了」，
+      // 其余结论（被中断等）留给 correctSettledCards 按原规则处理。
+      for (const card of cards) {
+        if (!card || typeof card !== 'object') continue
+        if (card.status !== 'review' || card.archivedAt) continue
+        if (card.settledNotifiedAt) continue
+        const sessionId = String(card.sessionId ?? '')
+        if (!sessionId) continue
+        if (checked >= maxCards) {
+          result.skipped.push({ id: card.id, why: '这一轮名额用完了' })
+          continue
+        }
+        checked += 1
+        const session = await lookup(sessionId)
+        if (!session || !session.file) continue
+        const dispatchedAtMs = Date.parse(String(card.dispatchedAt ?? ''))
+        let verdict
+        try {
+          verdict = await readSessionVerdict(session.file, {
+            nowMs,
+            staleMs: options.staleMs,
+            startedAt: Number.isFinite(dispatchedAtMs) ? dispatchedAtMs : 0,
+            liveness: sessionLookup.livenessIndex(),
+            sessionId,
+          })
+        } catch {
+          continue
+        }
+        if (verdict.state === 'running') continue
+        const reason = verdict.reason
+        if (SETTLE_KIND_STATUS[reason] !== 'review') continue
+        if (!card.settledAt) card.settledAt = now
+        if (!card.settleReason) card.settleReason = reason
+        if (Array.isArray(card.executions) && card.executions.length) {
+          for (let i = card.executions.length - 1; i >= 0; i -= 1) {
+            const entry = card.executions[i]
+            if (!entry || typeof entry !== 'object') continue
+            if (String(entry.sessionId ?? '') !== sessionId) continue
+            if (!entry.result) entry.result = card.status
+            if (!entry.settledAt) entry.settledAt = now
+            if (!entry.settleReason) entry.settleReason = reason
+            break
+          }
+        }
+        const title = clean(card.title ?? '')
+        card.settledNotifiedAt = now
+        result.settled.push({ id: card.id, status: card.status, reason, title })
+        result.notices.settled.push({ id: card.id, title, status: card.status, reason })
+        result.changed = true
+      }
+
       correctSettledCards(cards, now, result)
 
       // —— 第 1/2/3 类：板上在等人的事（review 超期 / blocked 挂太久 / 该写交接档） ——
