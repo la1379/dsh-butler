@@ -56,7 +56,26 @@ config:
   boardPath: '<项目目录>/board.json'
 ```
 
-**装。**
+**装（推荐：一键安装）。** 在仓库根目录跑这一条：
+
+```
+node scripts/install-plugin.mjs --profile desktop
+```
+
+它会读 `src/dsh-butler/` 的包名和 `cordis.patch.yml`，把旧安装（`dsh-butler` / `dsh-butler-board` 的依赖键、`dsh.profile.bundles` 里的旧条目、`node_modules` 下的旧目录）清掉，整目录拷到 `node_modules/@la1379/dsh-butler`，再用 Node 写 profile 的 `package.json`（`dependencies` 加 `@la1379/dsh-butler`、`bundles` 加同名条目，写前备份 `package.json.bak-install-<时间>`）。**它不会重启 DSH**，装完要你自己重启才生效。
+
+常用选项：
+
+```
+node scripts/install-plugin.mjs --profile desktop --dry-run      # 只打印计划，不动盘
+node scripts/install-plugin.mjs --profile desktop --source <本地目录 | .tgz>
+node scripts/install-plugin.mjs --profile desktop --source @la1379/dsh-butler --dsh <dsh 命令路径>
+node scripts/install-plugin.mjs --profile desktop --no-clean     # 只警告，不删旧名字/旧目录
+```
+
+`--source @la1379/dsh-butler` 是发布到 npm 后的按包名装法：清完旧东西后委托 `dsh plugin add` 去装（要先 npm login 且包已发布）。`--dsh` 指定 dsh 命令；`--dsh-home` 或环境变量 `DSH_HOME` 可以换数据目录（测试用）。退出码：0 成功、1 安装动作失败、2 参数或输入不对。
+
+**手动装法（旧路径，仍可用）。**
 
 从 GitHub 装：
 
@@ -100,7 +119,7 @@ web boot: 1 entry did not activate
 
 界面上只弹一句「应用无法启动或已意外停止」，诊断日志落在 `<DSH 数据目录>\logs\crash-<时间>-web-boot.log`。
 
-所以升级前**必须先删掉旧目录再装**。Windows PowerShell：
+所以升级前**必须先删掉旧目录再装**。一键安装脚本会自动干这一步（删旧名字的依赖键、旧 bundles 条目、旧目录），不用手删；手动装的话用 Windows PowerShell：
 
 ```
 Remove-Item "$HOME\.dsh\profiles\desktop\node_modules\dsh-butler" -Recurse -Force
@@ -118,7 +137,7 @@ profile 不是 `desktop` 就换成你自己的名字；`dsh` 不在 PATH 里就�
 node scripts/check-install.mjs --profile desktop
 ```
 
-它把 profile 的 `dsh.profile.bundles` 条目名、`node_modules` 里实际存在的目录名、本仓库 patch 的 `insert.name`、`package.json` 的 `name` 摊开比对。全对上打印「一致」，退出码 0；有任何一处对不上打印「不一致」+ 逐条现状 + 该删哪个目录，退出码 1。本仓库开发机上跑出来就是「不一致」（本地目录还叫 `dsh-butler`，包名已是 `@la1379/dsh-butler`），那是正常的——本机的 patch 被同步脚本排除在外，一直是老名字。
+它把 profile 的 `dsh.profile.bundles` 条目名、`node_modules` 里实际存在的目录名、本仓库 patch 的 `insert.name`、`package.json` 的 `name` 摊开比对。全对上打印「一致」，退出码 0；有任何一处对不上打印「不一致」+ 逐条现状 + 该删哪个目录，退出码 1。本机 desktop profile 用一键安装脚本迁移过之后就是「一致」；如果还看到「不一致」（多半是旧目录 `node_modules/dsh-butler` 没清掉），重跑一次 `node scripts/install-plugin.mjs --profile desktop`。
 
 ## 工作流程
 
