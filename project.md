@@ -182,7 +182,7 @@ cron 卡、SSE、Host 权威账本、主线分列都是给「多人多标签页�
 
 ## 目录结构
 
-git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `audit/` / `state_tmp/` 是本机私有数据，已经被 `.gitignore` 挡住。
+git 里 112 个文件（2026-12-16 实测），能分享的都在这里。`board.json` / `handoff/` / `audit/` / `state_tmp/` 是本机私有数据，已经被 `.gitignore` 挡住。
 
 ```
 ├── README.md            # 怎么装、怎么用
@@ -195,9 +195,12 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 │   ├── butler.mjs           # CLI，开发时用这份
 │   ├── sync-plugin.ps1      # 同步到 DSH profile（带 BOM，别用编辑器改）
 │   ├── migrate-to-dsh-home.mjs
-│   └── verify-workspace-id.mjs
-├── src/dsh-butler/      # 插件本体，也是 npm 包
-│   ├── package.json     # files 白名单 12 项，published 时只带这些
+│   ├── verify-workspace-id.mjs
+│   ├── check-install.mjs    # 装完成没的检查（c138 起按 scoped 包装路径找）
+│   ├── release-check.mjs    # 发版前校验 version 与 tag
+│   └── release-publish.mjs  # tag push 时打 tgz + 发 GitHub Release
+├── src/dsh-butler/      # 插件本体，也是 npm 包（2026-12-16 包名 @la1379/dsh-butler）
+│   ├── package.json     # files 白名单 23 项，published 时只带这些
 │   ├── cordis.patch.yml # config: {}，路径全推导
 │   ├── index.js         # 服务端：路由、结算、盯卡、发号
 │   ├── client.js        # 面板（React，内嵌小窗和独立窗口共用这一套）
@@ -207,8 +210,10 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 │   ├── board-lock.js    # 跨进程文件锁
 │   ├── data-dir.js      # 工作区目录编码 + 数据目录推导
 │   ├── audit-log.js
+│   ├── settle-health.js # 结算失败留痕
+│   ├── butler-workflow.md # 插件自带 skill
 │   └── vendor/          # 打包进去的 React UMD（不让用户再装）
-└── test/                # 35 套
+└── test/                # 61 套（test/*.mjs 62 个文件，含 all.mjs）
     ├── all.mjs          # 一条命令跑完，最后一行是总数
     └── _lib/            # assert.mjs（断言计数）、real-board.mjs（读板兜底）
 ```
@@ -238,7 +243,7 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 | 5 | 贪吃蛇试点（3～4 会话，预算 5 元） | ⛔ 主动撤回 | 方向错了，c12/c13/c14 留在板上作记录 |
 | 6 | 收尾：README、验收单、踩坑归档 | ✅ 完成 | README 394 行、本文件（设计取舍与踩坑）、35 套测试 2429 条 |
 | 7 | 可分享：零路径推导、CLI 收进包、发布 | ✅ 完成 | 已推 `github.com/la1379/dsh-butler`，MIT，`npm pack` 14 个文件 |
-| 8 | 外部评审后的工程化收口 | ✅ 完成（1–4 已落；5 三块全拆；6 除 npm 改名外都落） | 优先级表前四条已交付：真 Edge 主链路（c111）、GitHub Actions（c110）、越界写盘流水（c112）、prompt 桩改抛错（c109）；顺带补了结算失败留痕（c113）、在跑口径（c114）、派卡模型可见（c115）、面板视觉重构（c116）、审阅区七缺陷（c117）、拆 `apply`（c118）、`Panel`（c125）、`main`（c126）。第 6 位：错误日志 c132、无障碍 c133、主题变量 c134、schema 版本 c135、自动打包 c131、事件推送 c136 服务端半；剩 npm 改名（`dsh-butler` 被占）另议 |
+| 8 | 外部评审后的工程化收口 | ✅ 完成（1–4 已落；5 三块全拆；6 已落，npm 改名 2026-12-16 已拍板） | 优先级表前四条已交付：真 Edge 主链路（c111）、GitHub Actions（c110）、越界写盘流水（c112）、prompt 桩改抛错（c109）；顺带补了结算失败留痕（c113）、在跑口径（c114）、派卡模型可见（c115）、面板视觉重构（c116）、审阅区七缺陷（c117）、拆 `apply`（c118）、`Panel`（c125）、`main`（c126）。第 6 位：错误日志 c132、无障碍 c133、主题变量 c134、schema 版本 c135、自动打包 c131、事件推送 c136 服务端半+客户端半（c136 完整）；npm 包名 2026-12-16 用户拍板换 `@la1379/dsh-butler`，c138 改名全链路（待验收）、c139 打 v0.1.3 验证 release、c141 一键安装（均未开） |
 
 ## 能力边界（阶段 0 结论，来自本机已装插件源码，非官方 d.ts）
 
@@ -261,7 +266,7 @@ git 里 68 个文件，能分享的都在这里。`board.json` / `handoff/` / `a
 
 | 验证项 | 结果 | 日期 |
 |---|---|---|
-| `node test/all.mjs` | **60 套全绿，3883 条断言**（跳过 1 条：`ci-workflow` 的「本地执行工作流命令」，外层就是它自己，会无限递归） | 2026-12-15 |
+| `node test/all.mjs` | **61 套全绿，3900 条断言**（跳过 1 条：`ci-workflow` 的「本地执行工作流命令」，外层就是它自己，会无限递归） | 2026-12-16 |
 | 干净 clone 后跑全量 | 45 套全绿 3111 条，跳过 6 条（都是本机才有的东西：真板、会话目录） | 2026-12-12 |
 | 真 Edge 主链路（`test/panel-e2e.mjs`） | 真浏览器里点完加卡 / 打回 / 通过，31 条断言，跑完 headless msedge 残留 0 | 2026-12-13 |
 | `npm pack` 后解包真跑 | 14 个文件、249975 字节，SHA256 `649B0E5F…979A8073`；解包后 `工人守则.md` / `管家开机词.md` 文件名正常（`tar -tzf` 在 PowerShell 控制台显示成乱码是控制台编码问题，不是包坏了） | 2026-12-12 |
@@ -389,9 +394,7 @@ node scripts/butler.mjs note c60 "备注内容" --as session-272aa4ce-4f76-4c6c-
 能查到当前管家会话 id（注意它显示的是 `session-272aa4ce` 这种短形式，
 **传参要传完整 44 字符**，短的不认）。
 
-**顺带**：`note` 的 `--file` 分支不生效（`scripts/butler.mjs:1389` 只读命令行参数
-`text`，不看 `flags.file`），所以 `note --file x.txt` 会把备注**写成空串**，
-把原有备注清掉。要写长备注只能塞进命令行参数。
+**历史记录（2026-11-08）**：`note` 的 `--file` 分支曾经不生效（当时 `scripts/butler.mjs` 只读命令行参数 `text`，不看 `flags.file`），`note --file x.txt` 会把备注写成空串。**2026-12-16 实测已修**：`cmdNote` 走 `resolveSayText(text, flags)`，读得到文件就取文件内容，读不到就报错退出（exitCode 1），不再静默写空。
 
 ### ⑨ 卡被打回后，先想想能不能用 say 递回原会话 —— 2026-11-08
 
@@ -486,22 +489,27 @@ c88 把 Host 白名单加进了 `fenced()`，只封了写侧；`/butler/panel-da
 - **代理报的东西自己复核**：这一天我独立写验证脚本复核了 t28（20 条断言）、t32（26 条断言）、t33（25 条断言）。t32 第一次复核 15 条失败，查出是我自己的测试脚本写错了会话目录名——**复核不只是信不信代理，也是检验自己**。
 - **给用户看的始终是数字和路径**：146 秒、9 万字符、58 个工具、31504 这个 PID，没有一句「差不多了」。本项目也保持这个：具体行数、断言数、文件大小、哈希值。
 
-## 已知短板（2026-12-12 外部评审，逐条实测核对过）
+## 已知短板（2026-12-12 外部评审，逐条实测核对过；2026-12-16 清理后剩 5 条）
 
-v0.1.2 发出后收到一份十项评审。下面这张表是**核过之后**的版本：每条都自己量了，评审说错的当场改口径。
+v0.1.2 发出后收到一份十项评审。下面这张表是**核过之后**的版本：每条都自己量了，评审说错的当场改口径。**2026-12-16 把已解决的 5 条（原 #1/#5/#6/#7/#9）移到下一个「已收」表**，这里只留在板的 5 条。
 
 | # | 短板 | 实测证据 | 量级 |
 |---|---|---|---|
-| 1 | ~~测试没在真浏览器里跑过~~ | **已解决（c109/c111）**：`test/panel-e2e.mjs` 用真 Edge + CDP 跑加卡 / 打回 / 通过 主链路，31 条断言；`test/panel-html.mjs` 的 `prompt` / `confirm` 桩改成照真宿主抛错，谁再引进原生 `prompt` 当场红 | ~~大~~ 已收 |
 | 2 | 派卡默认最高权限，scope 只在事后抽查 | `src/dsh-butler/index.js` `dispatchDefaultPermission: 'danger-full-access'`；`watchPathInScopeWithDisk` 只在观察器里用，派卡路径零拦截。**2026-12-13 定论：全权限 + `approval=never` 时插件拿不到任何事前拦截时机**（见「③ 的落地口径」），所以这条改走「越界流水记全」（c112 已落） | 大（权限设计仍未动） |
 | 3 | ~~没有 CI~~、没有 lint、没有根 `package.json` | **CI 已解决（c110）**：`.github/workflows/test.yml` 28 行，`windows-latest` / Node 24 / `node test/all.mjs`，README 挂徽章，`test/ci-workflow.mjs` 153 行盯着工作流内容。仍缺：`.eslintrc*` / `eslint.config.js` / `.prettierrc*` / `.editorconfig` / 根 `package.json` / `CONTRIBUTING.md` | 中（CI 已补，lint 未补） |
-| 4 | 代码集中在超大函数里 | **`index.js` 6181 行**（c118 拆出九个模块后从 6108 降 5700；c127–c132 又加了 dispatch/settleDispatchedCards 拆分与错误日志，涨回 6181）。`apply` 内最大块：`dispatch` **176 行**（c127 拆前 418）、`settleDispatchedCards` **150 行**（c128 拆前 315）、`state` 139 行。**`client.js` 4156 行**：`Panel` 只剩 hooks + env 构造，`cardNodeView(env, card)` 396 行（c129 拆前 821）、`cardPreviewView(env, card)` 348 行、`panelView(env)` 270 行（c130 拆前 742，五段 section 各提同级函数）。**`butler-cli.mjs` 2379 行**：`main` **95 行**（c126 拆前 612），21 个 `cmdXxx`（最长 `cmdReminder` 93 行）。**拆 `apply` 能零测试改动落地**：45 个测试文件从 `index.js` import 的 32 个名字全是模块级声明。**拆 `Panel`/`main` 都只能同文件内提取**：`panel-html.mjs` 把 `client.js` 整份塞进 `__ModuleLoader__` 跑（`require.async` 只认块名），`butler-cli.mjs` 被 10 套测试单文件拷进临时目录；`doc-cli.mjs` 还用 `/case '([a-z][a-z-]*)':/g` 从源码文本抓命令名，`main` 的派发只能保留薄 `switch` | 中（`apply`/`Panel`/`main` 都已拆；`dispatch`/`settleDispatchedCards`/`cardNodeView`/`panelView` 也拆过一轮，剩 `state` 139、`mergeCards` 93、`settleRound` 94、`openWorkspace` 90 等） |
+| 4 | 代码集中在超大函数里 | **`index.js` 6209 行**（2026-12-16 实测；c118 拆出九个模块后从 6108 降 5700；c127–c132 又加了 dispatch/settleDispatchedCards 拆分与错误日志，涨回 6209）。`apply` 内最大块：`dispatch` **176 行**（c127 拆前 418）、`settleDispatchedCards` **150 行**（c128 拆前 315）、`state` 139 行。**`client.js` 4417 行**（2026-12-16 实测）：`Panel` 1517 行管 hooks + env 构造，`cardNodeView(env, card)` 423 行（c129 拆前 821）、`cardPreviewView(env, card)` 358 行、`panelView(env)` 286 行（c130 拆前 742，五段 section 各提同级函数）；c104 新增 `panelRemindersView(env)` 97 行。**`butler-cli.mjs` 2386 行**（2026-12-16 实测）：`main` **95 行**（c126 拆前 612），21 个 `cmdXxx`（最长 `cmdReminder` 93 行）。**拆 `apply` 能零测试改动落地**：45 个测试文件从 `index.js` import 的 32 个名字全是模块级声明。**拆 `Panel`/`main` 都只能同文件内提取**：`panel-html.mjs` 把 `client.js` 整份塞进 `__ModuleLoader__` 跑（`require.async` 只认块名），`butler-cli.mjs` 被 10 套测试单文件拷进临时目录；`doc-cli.mjs` 还用 `/case '([a-z][a-z-]*)':/g` 从源码文本抓命令名，`main` 的派发只能保留薄 `switch` | 中（`apply`/`Panel`/`main` 都已拆；`dispatch`/`settleDispatchedCards`/`cardNodeView`/`panelView` 也拆过一轮，剩 `state` 139、`mergeCards` 93、`settleRound` 94、`openWorkspace` 90、`Panel` 1517） |
+| 8 | 安装升级靠手工 | 目前只能 `file:` 装；升级要手工 `Remove-Item` 旧包目录再装新包。**未解决**：2026-12-16 用户拍板做一键安装，落在 c141（未开），包名已换 `@la1379/dsh-butler`（c138） | 小（c141 未开） |
+| 10 | 文档缺对外的东西 | **部分已收（c120）**：README 六段结构 + 可点击目录导航 + 3 徽章 + **4 张真截图**（`docs/shots/`，`test/readme-nav.mjs` 12 条断言盯着链接与锚点）。**2026-12-15 补 CHANGELOG**：`[Unreleased]` 段补上 c109–c137 共 36 个提交（`fb9656d`）。仍缺：CONTRIBUTING、issue 模板、英文 | 小（截图/导航已补） |
+
+### 已收（2026-12-16 移出短板表，5 条）
+
+| 原 # | 短板 | 证据 | 量级 |
+|---|---|---|---|
+| 1 | ~~测试没在真浏览器里跑过~~ | **已解决（c109/c111）**：`test/panel-e2e.mjs` 用真 Edge + CDP 跑加卡 / 打回 / 通过 主链路，31 条断言；`test/panel-html.mjs` 的 `prompt` / `confirm` 桩改成照真宿主抛错，谁再引进原生 `prompt` 当场红 | ~~大~~ 已收 |
 | 5 | **✅ 已解决（c136）** | 面板两处 `setInterval`（`tick` 10s、标题上报 8s），结算 `SETTLE_INTERVAL_MS = 60_000`；全插件只订阅了 `ctx.on(...)` **1 处**。**2026-12-12 纠正**：宿主确实有事件通道（asar 里捞到 `agent/error`、`agent/status`、`approval/asked`、`session/disposed`），早先说「宿主没有事件通道」要收回——是「有通道，我们只用了一个」。**c136 已全落**（`3a317e6` 服务端 `/butler/api/events` SSE + 写板成功 `broadcastBoardWrite`；`17b4b38` 客户端 `eventsUrl()` + `EventSource` 订阅 + 独立窗 query token，10s 轮询保留兜底；`test/events.mjs` 17 条 + `test/events-client.mjs` 26 条） | 中（已收） |
 | 6 | **已完成（c133 / c134）** | **c133** `client.js` 补 `aria-label` 64 处 / `aria-expanded` 3 / `aria-hidden` 5 / `aria-pressed` 2 / `aria-modal` 1 / `role` 4 / `tabIndex` 4 / `onKeyDown`，收起态胶囊可键盘操作（`test/panel-html.mjs` +11 条）。**c134** `THEMES` 六套配色映射成 `--butler-*` CSS 变量（`THEME_COLOR_KEYS` 13 个字段 + `ALPHA_SUFFIXES`，`themeVar`/`themeVars`/`themeFor`），原 hex 与字段名不变 | 中（已收） |
 | 7 | **已完成（c135）** | `schemaVersion: 1`（`BOARD_SCHEMA_VERSION`）、`migrateBoard`（`normalizeBoard`/CLI `loadBoard` 同规矩）：旧板补版本并标 `migrated`，未来版 `corrupt` 拒读且不写盘（`test/schema-version.mjs`）。 | 中（已收） |
-| 8 | 安装升级靠手工 | 只能 `file:` 装；升级要先 `Remove-Item node_modules/dsh-butler-board` | 小（已知） |
 | 9 | **✅ 已收（c132）** | c113 结算失败留痕 `settleHealth`；c132 `audit-log.js` 新增 `appendError`（`ERROR_EVENT='butler_error'`、`ERROR_MESSAGE_LIMIT=500`），`index.js` 内存环形缓冲 `errorHealth` + `errorsHealthView()` + `recordError`（写盘失败只 `console.warn`），`state()` 固定带 `errorsHealth`，`test/error-audit.mjs` 51 条。 | 中（已收） |
-| 10 | 文档缺对外的东西 | **部分已收（c120）**：README 六段结构 + 可点击目录导航 + 3 徽章 + **4 张真截图**（`docs/shots/`，`test/readme-nav.mjs` 12 条断言盯着链接与锚点）。**2026-12-15 补 CHANGELOG**：`[Unreleased]` 段补上 c109–c137 共 36 个提交（`fb9656d`）。仍缺：CONTRIBUTING、issue 模板、英文 | 小（截图/导航已补） |
 
 **评审说错的两条**（都要改口径）：
 
@@ -524,7 +532,7 @@ process hosting bound to the DSH App lifecycle, run observation...
 published a month ago by GitHub Actions
 ```
 
-`dsh-butler-board` 反而空着（404）。所以「还没发 npm」不只是没发，是**发出去会撞名撞用途**。发 npm 之前必须先定：换名（带后缀）还是不走 npm 只发 GitHub Release 的 tgz。
+`dsh-butler-board` 反而空着（404）。所以「还没发 npm」不只是没发，是**发出去会撞名撞用途**。**2026-12-16 用户拍板：包名换成 `@la1379/dsh-butler`**，改名全链路落在 c138（`544452b`，待验收）、c139 打 v0.1.3 tag 验证 GitHub Release 流水线、c141 一键安装。
 
 ### 排出来的优先级
 
@@ -535,10 +543,10 @@ published a month ago by GitHub Actions
 | 3 | 越界写盘流水记全（文件名 / 时间 / 卡号进 `audit/`） | **用户拍板不动权限**，改用事后可回溯。见下面「③ 的落地口径」 → **✅ c112 交付**（`audit-out-of-scope.mjs`，348 行 60 条） |
 | 4 | `window.prompt` 的桩改成抛错 | 几分钟的活，跟着第 1 条一起做 → **✅ c109 交付**（桩改抛错 + confirm 抛错分支断言） |
 | 5 | 拆 `apply` / `Panel` / `main` | 纯重构，没有新行为，得挑一个没有卡在跑的窗口做。**`apply` ✅ c118 交付**（九组纯函数搬成九个模块，`index.js` 6108 → 5700 行，测试零改动）。**`Panel` ✅ c125 交付**（`cardNode` → `cardNodeView(env, card)` 821 行、`return` 大段 → `panelView(env)` 735 行，env 40/73 字段构造后写入 0、函数内 `react.use*` 0 次，测试零改动）。**`main` ✅ c126 交付**（612 行 → 95 行，21 个 `cmdXxx` handler，两份 CLI 逐字节相同，测试零改动）。三张卡全在 `client.js`/`butler.mjs` 同文件内提取，没拆新文件 |
-| 6 | 其余（事件推送、无障碍、主题变量、schema 版本、错误日志、截图、npm 改名、**自动打包**） | 有空再干，不该跟上面抢位置。**已交付**：错误日志 c113 + **c132 补全**（`butler_error` 进 audit、`state().errorsHealth`）；**截图 c120**（README 六段结构 + 目录导航 + 3 徽章 + 4 张真截图，`test/readme-nav.mjs` 12 条）；**无障碍 c133**（aria/role/tabIndex/onKeyDown + 11 条断言）；**主题变量 c134**（`--butler-*` CSS 变量）；**schema 版本 c135**（`schemaVersion:1` + 迁移）；**自动打包 c131**（`.github/workflows/release.yml` + `release-check.mjs` + `release-publish.mjs` + 41 条）；**事件推送 c136 已落**（`/butler/api/events` SSE 服务端 + 客户端 `EventSource` 订阅、独立窗 query token、10s 轮询兜底）；**npm 改名**（`dsh-butler` 被 fegnze 占了）仍未拍板 |
+| 6 | 其余（事件推送、无障碍、主题变量、schema 版本、错误日志、截图、npm 改名、**自动打包**） | 有空再干，不该跟上面抢位置。**已交付**：错误日志 c113 + **c132 补全**（`butler_error` 进 audit、`state().errorsHealth`）；**截图 c120**（README 六段结构 + 目录导航 + 3 徽章 + 4 张真截图，`test/readme-nav.mjs` 12 条）；**无障碍 c133**（aria/role/tabIndex/onKeyDown + 11 条断言）；**主题变量 c134**（`--butler-*` CSS 变量）；**schema 版本 c135**（`schemaVersion:1` + 迁移）；**自动打包 c131**（`.github/workflows/release.yml` + `release-check.mjs` + `release-publish.mjs` + 41 条）；**事件推送 c136 已落**（`/butler/api/events` SSE 服务端 + 客户端 `EventSource` 订阅、独立窗 query token、10s 轮询兜底）；**npm 改名**：2026-12-16 用户拍板换 `@la1379/dsh-butler`，c138 已改（`544452b`，待验收） |
 | 7 | 主线可改 + 短期目标便签（见下方「第 7 位的短期目标便签」） | 用户 2026-12-13 点名，**明确要求排在 6 之后**。真实痛点是「短期目标只能翻聊天记录」 → **✅ c119 交付**（主线非空时右侧多一颗「改」，编存仍走同一个 `saveMainline`；便签读 `board.notes`，勾选/删除/新增都发完整数组；后端零改动）。后续 c121 补「多行可编辑」 |
 
-**第 6 位里的「自动打包」（用户 2026-12-13 点名记在这里，怕忘）**：现在发版三步全手工——`npm pack`、建 GitHub Release 传 tgz、手改 `src/dsh-butler/package.json` 的 `version`。`.github/workflows/` 下只有 `test.yml`，不碰打包。要做的话固定四步：tag push（`v*`）触发 → 版本号与 tag 对不上就退出 → 先跑全量测试，红了不发版 → `npm pack` 后核对 `tar -tzf` 清单与 `files` 白名单严格一致（多一个少一个都报错）→ 挂 Release 并打印 SHA256。**`files` 白名单漏项会让装出来的包 import 即崩**（`card-ids.js` 就这么漏过一次），所以那条核对是这张卡的重点，不是附加项。npm 发布那条路不在此卡范围内（`dsh-butler` 名字被 fegnze 占了，换名与否另行拍板）。它只碰 `.github/` 与 `scripts/`，与拆函数的卡不争文件。
+**第 6 位里的「自动打包」（用户 2026-12-13 点名记在这里，怕忘）**：现在发版三步全手工——`npm pack`、建 GitHub Release 传 tgz、手改 `src/dsh-butler/package.json` 的 `version`。`.github/workflows/` 下只有 `test.yml`，不碰打包。要做的话固定四步：tag push（`v*`）触发 → 版本号与 tag 对不上就退出 → 先跑全量测试，红了不发版 → `npm pack` 后核对 `tar -tzf` 清单与 `files` 白名单严格一致（多一个少一个都报错）→ 挂 Release 并打印 SHA256。**`files` 白名单漏项会让装出来的包 import 即崩**（`card-ids.js` 就这么漏过一次），所以那条核对是这张卡的重点，不是附加项。npm 发布那条路 2026-12-16 已拍板：包名换 `@la1379/dsh-butler`（c138 改名全链路待验收），`release-publish.mjs` 按新包名生成 tgz；c139 打 v0.1.3 tag 验证 GitHub Release 流水线。它只碰 `.github/` 与 `scripts/`，与拆函数的卡不争文件。
 
 ### 第 7 位的短期目标便签（用户 2026-12-13 16:13 提，要求排在 6 之后）
 
@@ -578,6 +586,10 @@ published a month ago by GitHub Actions
 
 ## 更新记录
 
+- 2026-12-16：**用户拍板五件事，c138–c141 在办；清 `project.md` 已解决短板/过期结论 + 把最新 handoff 同步进仓库 `handoff/`（c140）**。全量 **61 套 3900 条断言**（跳过 1 条 `ci-workflow` 自递归，2026-12-16 17:06 实测）。
+  - **用户拍板**：① 打 v0.1.3 验证 GitHub Release 流水线 → c139（未开）；② npm 包名换 `@la1379/dsh-butler` → c138（`544452b`，已改完待验收：`src/dsh-butler/package.json` 改名 + `publishConfig.access=public`，`check-install.mjs` / `release-*.mjs` / `sync-plugin.ps1` / 测试同步）；③ 归档规则先不动；④ 清 `project.md` 已解决短板并同步最新 handoff（本卡 c140）；⑤ 做一键安装 → c141（未开，短板第 8 条仍未解决）。
+  - **本卡清理**：目录结构（68→112 个文件、scripts 补 `check-install.mjs`/`release-check.mjs`/`release-publish.mjs`、files 白名单 12→23、test 35→61 套）；阶段表第 8 行去掉「npm 改名另议」；验证记录基线 60 套 3883 → 61 套 3900；踩坑「`note --file` 不生效」标已修（`cmdNote` 走 `resolveSayText`）；短板表第 4 条行数按实测更新（index.js 6209 / client.js 4417 / butler-cli 2386，`Panel` 1517、`cardNodeView` 423、`cardPreviewView` 358、`panelView` 286），已解决的 5 条（原 #1/#5/#6/#7/#9）移到「已收」表、短板表只留在板 5 条（#2/#3/#4/#8/#10），第 8 条保持未解决并注明 c141；评审段与优先级表 npm 撞名的「另行拍板」改为已拍板换名。
+  - **handoff 同步**：从数据目录复制最新一份 `v0.1.2 已发 GitHub Release（只发 GitHub，不发 np-2026-12-16.md` 进 `handoff/`，90369 字节，SHA256 `4952B2D73A40090C66DE86B94009A6A329947CC99CD2AC00DFD58B26D71DD640`（源/目标一致，Get-FileHash 比对）。
 - 2026-12-15：**外部评审第 6 位批量收口（c131–c137 全部落地）+ c104 面板提醒区**。全量 **60 套 3881 条断言**（跳过 1 条 `ci-workflow` 自递归）。`node --check` 全部通过。
   - **CI 偶发 `board-lock.mjs` 并发丢卡（cards=7/8）修复**：根因是 `takeOverStaleLock` 在多进程同时判同一把陈旧锁时，先手拿掉旧锁建好新锁后，后手仍把**新锁** `rename` 走 → 两个进程同时进临界区。`state_tmp/_lock_repro.mjs`（先写死 pid 陈旧锁再放 8 个 worker 握手同冲）20 轮丢 8 轮稳定复现。修法：`takeOverStaleLock` 加独占接管闸门（`open(lockPath+'.takeover','wx')`，拿到后重读锁确认仍陈旧才 rename，`finally` 删闸门；闸门自身陈旧则清掉，否则让路），`.gitignore` 加 `*.lock.takeover`。`test/board-lock.mjs` 加第 2b 段「陈旧锁并发」（3 轮 × 8 进程）2 条断言（58→60 条）；修复后 `_lock_repro` 20 轮 lost=0、全量 **60 套 3883 条**；反向验证 `state_tmp/_rv_lock.mjs` 还原旧实现 → 红 1 条（`cards:7`）。
   - **c131 自动打包（`1829e05`）**：`.github/workflows/release.yml`（tag push `v*` → `release-check.mjs version` 版本校验 → `node test/all.mjs` → `npm pack` → `tar -tzf` 清单与 `files` 白名单逐项核对 → 发 GitHub Release）、`scripts/release-check.mjs`、`scripts/release-publish.mjs`、`test/release-workflow.mjs` 41 条。实测 `node scripts/release-check.mjs version v0.1.2` 通过。
