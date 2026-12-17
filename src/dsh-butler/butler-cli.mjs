@@ -837,7 +837,7 @@ export function setCardArchived(board, id, archived) {
  * 四档，跟 buildCardWatch 一个口径：
  *   out-of-scope → 「[越界] + 文件名」（碰了 scope 外的文件，人得知道是哪个）
  *   dead         → 「[可能已死] + 静默分钟」（日志和派出都静了 2 小时以上，会话多半没了）
- *   stalled      → 「[空转] + 静默分钟」（连续多步没写过盘，但还活着）
+ *   stalled      → 「[空转] + 静默分钟」（距最后一次写盘超过 15 分钟，但还活着）
  *   ok           → 不显示（不报平安；正常干活不该刷版面）
  *
  * dead 和 stalled 的处置完全不同，所以文案不能长得一样：stalled 是「它还在等，可能只是慢」，

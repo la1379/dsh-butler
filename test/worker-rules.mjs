@@ -45,6 +45,29 @@ for (const banned of ['工作区布局规范.md', 'sync-plugin.ps1', 'c42']) {
 }
 check('通用层不含工作区布局那一节', !general.includes('工作区布局'), '')
 
+// 2026-12-17：时间维纪律。
+// ① 通用层必须写「开工 45 分钟还没落第一笔写，停下汇报卡在哪」——判空转看时间不看步数；
+// ② 「空转」的旧文案（连续 8 步 / 连续多步只读不写）不许再出现在任何给人看的文案里，
+//    否则管家会照着「步数」判，跟插件实际的 15 分钟时间维对不上；
+// ③ 论文页特有的东西（切片 / compress / PDF OCR / L10 模板）留在 local 层，不进通用层。
+check('通用层有「开工 45 分钟还没落第一笔写就停下汇报」',
+  general.includes('开工 45 分钟还没落第一笔写') && general.includes('停下汇报'),
+  general.includes('开工 45 分钟还没落第一笔写') ? '有' : '缺')
+check('通用层空转按时间（15 分钟）写，不写「8 步」',
+  !general.includes('8 步') && !/连续多步|连续很多步/.test(general), '')
+for (const paperOnly of ['切片', 'compress', 'PDF', 'OCR', 'L10']) {
+  check(`通用层不含论文页专属的「${paperOnly}」`, !general.includes(paperOnly),
+    general.includes(paperOnly) ? '仍出现在通用层' : '无')
+}
+for (const [label, text] of [
+  ['开机词', readFileSync(join(PKG_DIR, '管家开机词.md'), 'utf8')],
+  ['butler-workflow', readFileSync(join(PKG_DIR, 'butler-workflow.md'), 'utf8')],
+  ['client.js 空转文案', readFileSync(join(PKG_DIR, 'client.js'), 'utf8')],
+  ['index.js 巡卡提醒', readFileSync(join(PKG_DIR, 'index.js'), 'utf8')],
+]) {
+  check(`${label} 空转文案不再写「8 步/连续多步」`, !/8\s*步|连续多步|连续很多步/.test(text), '')
+}
+
 // c107：缺输入时「停下来问，不自己找替代品」。起因是一次第三方试用：作业要求只贴在对话里、
 // 没进工作区，工人拿到一张只有标题的卡，一句话没问，翻了 186 次目录，撞到另一门课的作业
 // 要求就照着那份把活干完了。守则以前只管「别改别人的文件」（读到就该停），没管「别去别处

@@ -33,6 +33,7 @@
 
 ### 变更
 
+- **空转按时间判，不按步数**：守则通用层加「开工 45 分钟还没落第一笔写，停下汇报卡在哪」；`butler-workflow` 第五节、巡卡提醒、面板 tooltip 与 CLI 注释里的「连续 8 步 / 连续多步」全部改成「最后一次写文件已超过 15 分钟」，跟插件 `WATCH_STALL_WRITE_IDLE_MS` 的 15 分钟口径对齐。论文页专属的切片 / compress / PDF OCR / L10 模板留在本仓库层，不进通用层。
 - **拆 `apply` / `Panel` / `main`**（c118/c125/c126）：`index.js` 九组纯函数搬成九个模块；`Panel()` 抽出 `cardNodeView`/`panelView`；`main()` 612 行拆成 21 个 `cmdXxx`。后续 c127–c130 继续拆 `dispatch`（418→153）、`settleDispatchedCards`（315→134）、`cardNodeView`（821→396）、`panelView`（742→270）。
 - **README 对外化**（c120）：六段结构 + 目录导航 + 3 徽章 + 4 张真截图（`docs/shots/`）。
 

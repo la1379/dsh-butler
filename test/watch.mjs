@@ -10,7 +10,7 @@
 //   2b5. 日志里 time 全是 null → level='ok'（拿不到起点就不报）
 //   2c. 刚派出（3 分钟）连读 10 步 → level='ok'（空转有最小观察窗，t60 修误报）
 //   2d. 派出 3 分钟就碰 scope 外文件 → level='out-of-scope'（越界不受时间窗影响）
-//   2e. 老卡没记 dispatchedAt、连续 8 步只读 → level='ok'（宁可漏报也别误报）
+//   2e. 老卡没记 dispatchedAt、连读 10 步只读 → level='ok'（宁可漏报也别误报）
 //   2g. 卡死能报 —— 日志 mtime 和 dispatchedAt 都过 2 小时、日志读得到 → level='dead'
 //   2g2. 日志 3 小时前但 20 分钟前才派出 → 不报 dead（宽限里，可能刚接手）
 //   2g3. 日志 10 分钟前刚写过 → 不报 dead（还在活）
@@ -379,7 +379,7 @@ const msAgo = (minutes) => Date.now() - minutes * 60_000
   done(host, box)
 }
 
-// —— 2e. 老卡没记 dispatchedAt + 连续 8 步只读 → 不报（宁可漏报也别误报）——
+// —— 2e. 老卡没记 dispatchedAt + 连读 10 步只读 → 不报（宁可漏报也别误报）——
 {
   const calls = []
   for (let i = 0; i < 10; i += 1) {

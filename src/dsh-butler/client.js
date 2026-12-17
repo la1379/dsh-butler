@@ -1093,7 +1093,7 @@ const settleText = (card) => {
             return {
               label: '空转',
               color: theme.doing,
-              title: mins === null ? '连续多步没写过文件' : '最后一次写文件是 ' + mins + ' 分钟前',
+              title: mins === null ? '最后一次写文件已超过 15 分钟' : '最后一次写文件是 ' + mins + ' 分钟前',
             }
           }
           return null
