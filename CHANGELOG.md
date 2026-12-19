@@ -6,6 +6,7 @@
 
 ### 新增
 
+- **CLI 加卡/改卡补齐**（c143）：`add` 新增 `--prompt-file <文件>`（长中文写文件再传，跟 `say --file` 同一套，读不到就报错不建卡）和 `--permission <档>`（read-only / workspace-write / danger-full-access，非法值报错不建卡），另补 `--scope` 范围白名单；新增 `update <卡id>` 命令，支持 `--prompt` / `--prompt-file` / `--scope` / `--permission` / `--skill`，不传的字段一个不动，`--scope` / `--skill` 给空值会清字段，未知卡报错。空 prompt 的卡建出来派不出去的问题这下能补了。
 - **面板顶部计数行拆两行**（c122）：卡数 / 在跑数 / 间隔点留在第一行，模型串（`c119 deepseek-… / c120 qwen…`）下沉成第二行，`whiteSpace:'normal'` 折行完整显示，不再被 ellipsis 截断。
 - **审阅区「预设」「模型」默认折叠**（c123）：收起时整块不渲染进树，只留三条警告；真浏览器实测收起省 75px。
 - **收起态胶囊能拖走、原位留虚线框**（c124）：拖走后原位渲染 `1px dashed` 锚点，点锚点归位；位置存 `localStorage`，`movedRef` 门闩区分点击开合与拖动。

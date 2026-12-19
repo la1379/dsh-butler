@@ -720,7 +720,7 @@ function duplicateNumbers(list) {
   return out.sort((a, b) => a.number - b.number)
 }
 
-export function addCard(board, { title, prompt = '', note = '', status = 'todo', agentPreset = '', readScope = [], skills = [] }) {
+export function addCard(board, { title, prompt = '', note = '', status = 'todo', agentPreset = '', scope = [], readScope = [], skills = [], permission = '' }) {
   if (!title) throw new Error('卡要有标题')
   if (!STATUS.has(status)) throw new Error(STATUS_TEXT)
   const card = { id: nextId(board.cards ?? [], 'c'), title, status }
@@ -738,6 +738,14 @@ export function addCard(board, { title, prompt = '', note = '', status = 'todo',
     .map((item) => String(item ?? '').trim())
     .filter(Boolean)
   if (skillList.length) card.skills = skillList
+  // 范围白名单（scope）：跟 readScope 同构的数组，语义是「只允许改这些路径」。
+  const scopeList = (Array.isArray(scope) ? scope : [])
+    .map((item) => String(item ?? '').trim())
+    .filter(Boolean)
+  if (scopeList.length) card.scope = scopeList
+  // 权限档：合法值由调用方校验（PERMISSION_PRESETS），这里只记非空值。
+  const perm = String(permission ?? '').trim()
+  if (perm) card.permission = perm
   // 预设不在这里校验：合法清单在宿主手里（agentPresets.list()），CLI 只负责记下来，
   // 真派卡时由插件对清单核一次。空值不写字段——没有这个键就是「用宿主默认预设」，
   // 写个空串反而让人以为卡上指定了点什么。
@@ -747,8 +755,7 @@ export function addCard(board, { title, prompt = '', note = '', status = 'todo',
   return card
 }
 
-export function setCardStatus(board, id, status) {
-  if (!STATUS.has(status)) throw new Error(STATUS_TEXT)
+export function setCardStatus(board, id, status) {  if (!STATUS.has(status)) throw new Error(STATUS_TEXT)
   const card = (board.cards ?? []).find((item) => item.id === id)
   if (!card) throw new Error('没有这张卡：' + id)
   // 验收闸：带会话的卡是「派出去干的活」，执行会话不能自己结账。
@@ -757,6 +764,33 @@ export function setCardStatus(board, id, status) {
     throw new Error(id + ' 是派出去的活，不能自己结账。先 move ' + id + ' review，等人在面板点通过')
   }
   card.status = status
+  card.updatedAt = new Date().toISOString()
+  return card
+}
+
+export function updateCard(board, id, patch = {}) {
+  const card = (board.cards ?? []).find((item) => item.id === id)
+  if (!card) throw new Error('没有这张卡：' + id)
+  // 只改传进来的字段：patch 里是 undefined 的一律不动（「不传的字段不动」）。
+  if (patch.prompt !== undefined) {
+    const prompt = String(patch.prompt ?? '').trim()
+    if (prompt) card.prompt = prompt
+    else delete card.prompt
+  }
+  const listField = (key, value) => {
+    const list = (Array.isArray(value) ? value : [])
+      .map((item) => String(item ?? '').trim())
+      .filter(Boolean)
+    if (list.length) card[key] = list
+    else delete card[key]
+  }
+  if (patch.scope !== undefined) listField('scope', patch.scope)
+  if (patch.skills !== undefined) listField('skills', patch.skills)
+  if (patch.permission !== undefined) {
+    const perm = String(patch.permission ?? '').trim()
+    if (perm) card.permission = perm
+    else delete card.permission
+  }
   card.updatedAt = new Date().toISOString()
   return card
 }
@@ -1303,7 +1337,7 @@ export async function appendLog(line, projectPath = PROJECT_PATH) {
 // 可重复的选项：给过的每个值都收进数组（--read-scope a --read-scope b 等于 a,b）。
 // 别的选项重复了就是后者覆盖前者，只有这一类是「多值」，所以单列一张表，
 // 不把 parseArgs 改成全员数组——那会让几十处 flags.xxx 全变成数组。
-const REPEATABLE_FLAGS = new Set(['read-scope', 'skill'])
+const REPEATABLE_FLAGS = new Set(['scope', 'read-scope', 'skill'])
 
 function parseArgs(argv) {
   const positional = []
@@ -1337,6 +1371,9 @@ export function readScopeFromFlags(raw) { return listFromFlags(raw) }
 
 /** 把 --skill 收成名字数组：规则同 --read-scope（可重复、可逗号分隔）。 */
 export function skillsFromFlags(raw) { return listFromFlags(raw) }
+
+/** 把 --scope 收成范围白名单数组：规则同 --read-scope（可重复、可逗号分隔）。 */
+export function scopeFromFlags(raw) { return listFromFlags(raw) }
 
 function listFromFlags(raw) {
   if (raw === undefined) return []
@@ -1620,6 +1657,47 @@ function resolveSayText(rest, flags) {
 // CLI 只做校验和转发，不在这里解释每个档是什么意思——那是宿主的事。
 const PERMISSION_PRESETS = ['read-only', 'workspace-write', 'danger-full-access']
 
+// --prompt-file <文件>：长中文别塞命令行（GBK 会掐断），写进 UTF-8 文件再指过来。
+// 读不到文件就明确报错，绝不静默当空串（空 prompt 的卡派不出去）。
+function readPromptFileFlag(value) {
+  const file = value && value !== true ? String(value) : ''
+  if (!file) return { ok: false, error: '--prompt-file 要给文件路径' }
+  try {
+    return { ok: true, text: readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim() }
+  } catch (error) {
+    return { ok: false, error: '读不到 --prompt-file 指的文件（' + file + '）：' + (error?.message ?? error) }
+  }
+}
+
+// add / update 的 --permission：给了就校验（三值之一），不给返回 undefined（＝不动）。
+function pickPermissionFlag(flags) {
+  if (flags.permission === undefined) return { ok: true, value: undefined }
+  const raw = typeof flags.permission === 'string' ? flags.permission.trim() : ''
+  if (!raw) return { ok: false, error: '--permission 要给值。合法值只有三个：' + PERMISSION_PRESETS.join(' / ') }
+  if (!PERMISSION_PRESETS.includes(raw)) {
+    return { ok: false, error: '--permission 的值不合法：' + raw + '。合法值只有三个：' + PERMISSION_PRESETS.join(' / ') }
+  }
+  return { ok: true, value: raw }
+}
+
+// add / update 的 prompt 来源：--prompt-file 与 --prompt 二选一，都给了就报错，
+// 两个都没给返回 undefined（add 当空，update 当不动）。
+function pickPromptFlag(flags) {
+  const hasFile = flags['prompt-file'] !== undefined
+  const hasPrompt = flags.prompt !== undefined
+  if (hasFile && hasPrompt) return { ok: false, error: '--prompt 和 --prompt-file 只能给一个' }
+  if (hasFile) {
+    const read = readPromptFileFlag(flags['prompt-file'])
+    if (!read.ok) return read
+    return { ok: true, value: read.text }
+  }
+  if (hasPrompt) {
+    if (flags.prompt === true) return { ok: false, error: '--prompt 要给值（或用 --prompt-file <文件>）' }
+    return { ok: true, value: String(flags.prompt) }
+  }
+  return { ok: true, value: undefined }
+}
+
 const USAGE = [
   '管家 CLI',
   '  ⚠ 全局选项 --ws <绝对路径>：管别的工区。不带就按当前目录 / DSH_WORKSPACE 推。',
@@ -1633,8 +1711,12 @@ const USAGE = [
   '  node {{CLI}} butler [<会话id>]         认领/查看管家会话（无参=查看）',
   '         认领必须带 --caller root（只有人能认领，防工人会话盖掉管家身份）',
   '  node {{CLI}} mainline <一句话>           改主线',
-  '  node {{CLI}} add <标题> [--prompt X] [--note X] [--status doing] [--preset <预设id>] [--read-scope 路径]',
-  '                                                     [--skill 名字] 加卡（默认 todo）',
+  '  node {{CLI}} add <标题> [--prompt X | --prompt-file <文件>] [--note X] [--status doing] [--preset <预设id>]',
+  '                                            [--read-scope 路径] [--scope 路径] [--permission 档] [--skill 名字] 加卡（默认 todo）',
+  '                                                     --prompt-file 把 prompt 写进 UTF-8 文件再指过来（命令行传长中文会 GBK 炸）；',
+  '                                                       跟 --prompt 二选一',
+  '                                                     --permission 这张卡的权限档：read-only / workspace-write / danger-full-access',
+  '                                                     --scope 范围白名单（只允许改这些路径），可重复给，也可一次给逗号分隔的（--scope a,b）',
   '                                                     --skill 卡上点名的 skill，工人动手前会先用 skill 工具读一遍。',
   '                                                       可重复给，也可一次给逗号分隔的（--skill a,b）',
   '                                                     --preset 记下这张卡该用哪个 agent 预设建会话（不写就是宿主默认预设）',
@@ -1642,6 +1724,10 @@ const USAGE = [
   '                                                       可重复给（--read-scope a --read-scope b），也可一次给逗号分隔的',
   '                                                       （--read-scope a,b）。跟 --prompt 里写的「范围」是两回事：',
   '                                                       范围（scope）是只许改、它是只许读。',
+  '  node {{CLI}} update <卡id> [--prompt X | --prompt-file <文件>] [--scope 路径] [--permission 档] [--skill 名字]',
+  '                                                     改一张卡的字段；不传的字段不动（只改给了的）',
+  '                                                     --scope / --skill 可重复给，也可一次给逗号分隔的；给空值会清掉该字段',
+  '                                                     --permission 合法值：read-only / workspace-write / danger-full-access',
   '  node {{CLI}} move <卡id> <status>        改卡状态（带会话的卡 move done 会被拒，只能 move review）',
   '  node {{CLI}} review <卡id> approve|reject [原因]  验收待验收的卡（approve → done；reject → 退回 todo + 记原因）',
   '  node {{CLI}} archive <卡id>              归档一张卡（只有 done 能归档；卡留在 board.json 里）',
@@ -1780,18 +1866,67 @@ async function cmdAdd({ flags, rest, boardPath }) {
     process.exitCode = 1
     return
   }
+  const promptPick = pickPromptFlag(flags)
+  if (!promptPick.ok) {
+    console.error(promptPick.error)
+    process.exitCode = 1
+    return
+  }
+  const permPick = pickPermissionFlag(flags)
+  if (!permPick.ok) {
+    console.error(permPick.error)
+    process.exitCode = 1
+    return
+  }
   const card = await mutateBoard(boardPath, (fresh) => ({
     result: addCard(fresh, {
       title: rest.join(' '),
-      prompt: flags.prompt ?? '',
+      prompt: promptPick.value ?? '',
       note: flags.note ?? '',
       status: flags.status ?? 'todo',
       agentPreset: addPreset,
+      scope: scopeFromFlags(flags.scope),
       readScope: readScopeFromFlags(flags['read-scope']),
       skills: skillsFromFlags(flags.skill),
+      permission: permPick.value ?? '',
     }),
   }))
   console.log('加了 ' + card.id + '：' + card.title)
+  return
+}
+
+async function cmdUpdate({ rest, flags, boardPath }) {
+  const id = rest[0]
+  if (!id) {
+    console.error('用法: butler-cli.mjs update <卡id> [--prompt X | --prompt-file <文件>] [--scope 路径] [--permission 档] [--skill 名字]')
+    process.exitCode = 2
+    return
+  }
+  const promptPick = pickPromptFlag(flags)
+  if (!promptPick.ok) {
+    console.error(promptPick.error)
+    process.exitCode = 1
+    return
+  }
+  const permPick = pickPermissionFlag(flags)
+  if (!permPick.ok) {
+    console.error(permPick.error)
+    process.exitCode = 1
+    return
+  }
+  // 只把「给了的」字段放进 patch：没给的键不进 patch，updateCard 里 undefined 一律不动。
+  const patch = {}
+  if (promptPick.value !== undefined) patch.prompt = promptPick.value
+  if (flags.scope !== undefined) patch.scope = scopeFromFlags(flags.scope)
+  if (permPick.value !== undefined) patch.permission = permPick.value
+  if (flags.skill !== undefined) patch.skills = skillsFromFlags(flags.skill)
+  if (!Object.keys(patch).length) {
+    console.error('update ' + id + ' 没给任何要改的字段（--prompt / --prompt-file / --scope / --permission / --skill）')
+    process.exitCode = 2
+    return
+  }
+  const card = await mutateBoard(boardPath, (fresh) => ({ result: updateCard(fresh, id, patch) }))
+  console.log('改了 ' + card.id + '：' + card.title)
   return
 }
 
@@ -2326,6 +2461,9 @@ async function main() {
       return
     case 'add':
       await cmdAdd({ flags, rest, board, boardPath, wsRoot, projectPath, command })
+      return
+    case 'update':
+      await cmdUpdate({ flags, rest, board, boardPath, wsRoot, projectPath, command })
       return
     case 'move':
       await cmdMove({ flags, rest, board, boardPath, wsRoot, projectPath, command })
