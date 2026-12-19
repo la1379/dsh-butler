@@ -6,7 +6,7 @@
 
 包名是 `@la1379/dsh-butler`，仓库名是 `dsh-butler`。
 
-DSH web 插件，v0.1.2。在 DSH 界面右下角挂一个小窗，告诉你这个项目做到哪、哪张卡在谁手里、哪些会话该交接了。配套一个命令行工具，用来写卡、改状态、生成交接档。
+DSH web 插件，v0.1.3。在 DSH 界面右下角挂一个小窗，告诉你这个项目做到哪、哪张卡在谁手里、哪些会话该交接了。配套一个命令行工具，用来写卡、改状态、生成交接档。
 
 ## 目录
 
@@ -230,6 +230,12 @@ node <插件目录>/butler-cli.mjs add "把装法补进 README"
 # 带指令和备注，直接标 doing
 node <插件目录>/butler-cli.mjs add "补安装段" --prompt "照着 src 的真实行为写，别抄 project.md" --note "交付前过一遍" --status doing
 
+# 长 prompt 别塞命令行（长中文会 GBK 炸）：写进 UTF-8 文件，用 --prompt-file 指过去
+node <插件目录>/butler-cli.mjs add "补安装段" --prompt-file state_tmp/prompt.txt --scope src/dsh-butler/index.js,test/doc-cli.mjs --permission danger-full-access --skill coding-skill
+
+# 改一张已有的卡；不传的字段不动（--scope / --skill 给空值会清掉该字段）
+node <插件目录>/butler-cli.mjs update c15 --prompt-file state_tmp/prompt.txt --permission workspace-write
+
 # 改状态
 node <插件目录>/butler-cli.mjs move c15 done
 
@@ -300,7 +306,9 @@ CLI 是「读板 → 改 → 写回」，整段在文件锁里（2026-11 加的�
 管家 CLI
   node <插件目录>/butler-cli.mjs board [--archived|--all]      看当前看板
   node <插件目录>/butler-cli.mjs mainline <一句话>               改主线
-  node <插件目录>/butler-cli.mjs add <标题> [--prompt X] [--note X] [--status doing]
+  node <插件目录>/butler-cli.mjs add <标题> [--prompt X | --prompt-file <文件>] [--note X] [--status doing]
+                                                       [--scope 路径] [--permission 档] [--skill 名字] [--preset 预设id]
+  node <插件目录>/butler-cli.mjs update <卡id> [--prompt X | --prompt-file <文件>] [--scope 路径] [--permission 档] [--skill 名字]
   node <插件目录>/butler-cli.mjs move <卡id> <status>            改卡状态
   node <插件目录>/butler-cli.mjs archive <卡id>                  归档（只有 done 能归档）
   node <插件目录>/butler-cli.mjs unarchive <卡id>                取消归档
@@ -369,17 +377,13 @@ skills（可选）     这张卡点名的 skill，工人动手前先读一遍
 
 工人拿到的是白名单，不是黑名单——黑名单会让人纠结「那这个算不算」。没写 `scope` 的卡不拼这段，不影响老卡。
 
-改 `board.json` 时可以直接编辑加：
+改已有卡的 `scope` 用 `update`（不传的字段不动），不必手改 JSON：
 
 ```bash
-node -e "
-const fs=require('fs');const b=JSON.parse(fs.readFileSync('board.json','utf8'));
-const c=b.cards.find(x=>x.id==='c36');c.scope=['src/dsh-butler/index.js','test/doc-cli.mjs'];
-fs.writeFileSync('board.json',JSON.stringify(b,null,2)+'\n');
-"
+node <插件目录>/butler-cli.mjs update c36 --scope src/dsh-butler/index.js,test/doc-cli.mjs
 ```
 
-（改了先备份。`board.json` 是单一真相。）
+（`board.json` 是单一真相；手改先备份。程序改它走文件锁，手改和程序并发会互相覆盖。）
 
 **`skills` 也是字符串数组**，卡上点名之后，工人动手前会先用 `skill` 工具把那几个 skill 读一遍：
 
@@ -387,7 +391,7 @@ fs.writeFileSync('board.json',JSON.stringify(b,null,2)+'\n');
 "skills": ["coding-skill", "docx"]
 ```
 
-工人会话里**本来就有**完整 skill 清单，也有 `skill` 工具——但卡上不点名它不会主动去翻（c107 那张卡的会话日志 135 帧里 `skill` 调用是 0 次）。所以想让这张卡用某个 skill，写在这里，别指望它自己想起来。CLI 是 `add "标题" --prompt ... --skill coding-skill --skill docx`（也能 `--skill a,b` 逗号一次给），面板是派前审阅区最下面那个 skill 框。没写这个字段的卡不拼这段，不影响老卡。
+工人会话里**本来就有**完整 skill 清单，也有 `skill` 工具——但卡上不点名它不会主动去翻（c107 那张卡的会话日志 135 帧里 `skill` 调用是 0 次）。所以想让这张卡用某个 skill，写在这里，别指望它自己想起来。CLI 是 `add "标题" --prompt-file <文件> --skill coding-skill --skill docx`（也能 `--skill a,b` 逗号一次给），面板是派前审阅区最下面那个 skill 框。没写这个字段的卡不拼这段，不影响老卡。
 
 ## 使用前须知
 
@@ -474,13 +478,13 @@ fs.writeFileSync('board.json',JSON.stringify(b,null,2)+'\n');
 │   ├── board-lock.js       跨进程写锁 + 幂等账本
 │   ├── data-dir.js         数据目录推导（~/.dsh/butler/workspaces/<编码>/）
 │   ├── audit-log.js        audit 流水的读写与轮转
-│   ├── butler-cli.mjs      管家 CLI（20 个命令，支持 --ws / --self-check）
+│   ├── butler-cli.mjs      管家 CLI（23 个命令，支持 --ws / --self-check）
 │   ├── 管家开机词.md        插件标配：给接手会话的开工说明
 │   └── 工人守则.md          插件标配：派卡时随 prompt 下发
 ├── scripts/
 │   ├── butler.mjs          与插件包那份内容相同（老工区按相对路径调它，改要两边一起改）
 │   └── sync-plugin.ps1     整目录同步进已装 profile + 哈希校验
-├── test/                   54 套测试
+├── test/                   63 套测试
 ```
 
 `titles.json`、`session-titles.json`、`session-compaction.json` 是运行缓存，自动生成，别手改。
@@ -491,7 +495,7 @@ fs.writeFileSync('board.json',JSON.stringify(b,null,2)+'\n');
 node test/<名字>.mjs
 ```
 
-54 套，每套自己打印 `PASS/FAIL` 和断言数（`node test/all.mjs` 一次跑完并汇总）：
+63 套，每套自己打印 `PASS/FAIL` 和断言数（`node test/all.mjs` 一次跑完并汇总）：
 
 | 套 | 管什么 |
 |---|---|

@@ -58,6 +58,7 @@ const DOCS = [
   'src/dsh-butler/管家开机词.md',
   'src/dsh-butler/工人守则.md',
   'src/dsh-butler/工人守则.local.md',
+  'src/dsh-butler/butler-workflow.md',
 ]
 
 const missingCmd = []
@@ -75,6 +76,34 @@ for (const rel of DOCS) {
   }
 }
 check('文档要求的命令 CLI 都有', missingCmd.length === 0, missingCmd.join('；') || '无缺')
+
+// —— 4b. 文档里写的 --flag 必须是 CLI 真读的 ——
+// 文档让工人/管家敲 --prompt-file，CLI 里却没有这个 flag，等于文档教了个不存在的动作。
+// 只查「跟 butler-cli.mjs / butler.mjs 在同一行」的 --flag，别把正文里的 markdown / 中文引号算进来。
+// 少数文档里出现的 --flag 不是 CLI 参数（举例、泛指），放进白名单并写明原因。
+const NON_CLI_FLAGS = new Set([
+  'skip', // 工人守则「删测试/跳过」的举例，不是 CLI 参数
+])
+const cliFlags = new Set()
+for (const m of cliSrc.matchAll(/flags\.([a-zA-Z][a-zA-Z0-9-]*)/g)) cliFlags.add(m[1])
+for (const m of cliSrc.matchAll(/flags\[['"]([a-zA-Z][a-zA-Z0-9-]*)['"]\]/g)) cliFlags.add(m[1])
+// prompt / prompt-file 是 add/update 才用的，但上面已经直接读 flags.prompt / flags['prompt-file']
+check('CLI 抓到了 flags（说明解析没坏）', cliFlags.size >= 8, 'n=' + cliFlags.size)
+const missingFlag = []
+for (const rel of DOCS) {
+  const abs = join(ROOT, rel)
+  if (!existsSync(abs)) continue
+  const text = readFileSync(abs, 'utf8')
+  for (const line of text.split(/\r?\n/)) {
+    if (!/butler(?:-cli)?\.mjs/.test(line)) continue
+    for (const m of line.matchAll(/--([a-z][a-z-]+)/g)) {
+      const flag = m[1]
+      if (NON_CLI_FLAGS.has(flag)) continue
+      if (!cliFlags.has(flag)) missingFlag.push(rel + ' → --' + flag)
+    }
+  }
+}
+check('文档让敲的 --flag CLI 都有（白名单外）', missingFlag.length === 0, missingFlag.join('；') || '无缺')
 
 // —— 5. 文档要求工人推的状态必须存在 ——
 // 2026-11-04 那个 bug 就是这个：守则写 move <卡> review，STATUS 里没有 review。

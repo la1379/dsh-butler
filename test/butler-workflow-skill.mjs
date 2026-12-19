@@ -95,6 +95,10 @@ const fakeBaseCtx = (extra = {}) => ({
     ['git status', /git status/],
     ['验收 move done', /move.*done/],
     ['报告格式', /报告/],
+    ['CLI 建卡用 --prompt-file 走文件', /--prompt-file/],
+    ['CLI 改卡用 update <卡id>', /update\s+<卡id>/],
+    ['CLI 建卡带 --permission', /--permission/],
+    ['CLI 建卡带 --scope', /--scope/],
   ]
   for (const [label, re] of must) check(`正文包含：${label}`, re.test(body))
   check('正文有 skill frontmatter name: butler-workflow', /^---[\s\S]*?\bname:\s*butler-workflow\b[\s\S]*?---/.test(body))
@@ -119,6 +123,9 @@ const fakeBaseCtx = (extra = {}) => ({
   check('开机词点名 butler-workflow skill', /butler-workflow/.test(boot))
   check('开机词第 3 条不再写「默认只派，不自己干」', !/默认只派，不自己干/.test(boot))
   check('开机词第 3 条写了复杂派卡/简单自己做', /复杂派卡/.test(boot) && /简单自己做/.test(boot))
+  check('开机词第 3 条写清 --prompt-file 建卡', /--prompt-file/.test(boot))
+  check('开机词写了 update <卡id> 改卡', /update\s+<卡id>/.test(boot))
+  check('开机词写了 --permission 权限档', /--permission/.test(boot))
 }
 
 // 5. package.json files 收了 butler-workflow.md

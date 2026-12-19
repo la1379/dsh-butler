@@ -57,7 +57,15 @@ description: 聊天入口工作流（项目管家）。用户开一个会话、�
 2. **认领管家**（如果用户同意当管家）：
    `node <插件目录>/butler-cli.mjs butler <会话id> --caller root`
    认领闸门只认 `--caller root`（防工人乱认领）。用户说「你来当管家」算授权；没有授权先问，别自己认领。
-3. **派卡**：卡上写清四段——做什么 / 已知什么 / 走哪条路 / 怎么验收，写 `scope` 白名单、`permission`（要跑测试或读工作区外文件就 `danger-full-access`）、`skills`（要工人读的 skill 名字，点名了才会主动读）。用户贴在聊天里的要求/图片**必须原文抄进 prompt**——工人看不到聊天记录。派卡命令：`node <插件目录>/butler-cli.mjs dispatch <卡id> --port <端口>`（或面板派）。
+3. **建卡 / 改卡（CLI）**：长 prompt 先写进 UTF-8 文件，用 `--prompt-file` 指过去（命令行传长中文会 GBK 炸）；权限、范围、skill 在卡上定好，别等工人申请：
+   ```
+   node <插件目录>/butler-cli.mjs add "卡标题" --prompt-file state_tmp/prompt.txt --scope src/dsh-butler/index.js,test/doc-cli.mjs --permission danger-full-access --skill coding-skill
+   ```
+   改已有的卡用 `update <卡id>`，不传的字段不动：
+   ```
+   node <插件目录>/butler-cli.mjs update c15 --prompt-file state_tmp/prompt.txt --permission workspace-write
+   ```
+   卡上写清四段——做什么 / 已知什么 / 走哪条路 / 怎么验收，`scope` 白名单、`permission`（要跑测试或读工作区外文件就 `danger-full-access`，只改工作区内文件就 `workspace-write`）、`skills`（要工人读的 skill 名字，点名了才会主动读）。用户贴在聊天里的要求/图片**必须原文抄进 prompt**——工人看不到聊天记录。派卡命令：`node <插件目录>/butler-cli.mjs dispatch <卡id> --port <端口>`（或面板派）。
 4. **并行上限**：默认最多 3 张在做（`maxConcurrentDoing`），超了 `dispatch` 会拒绝。
 
 ## 五、定时盯卡（会话内）

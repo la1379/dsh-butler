@@ -584,8 +584,23 @@ published a month ago by GitHub Actions
 
 真正的「窄闸门」等哪天决定把工人降到 `workspace-write` + `approval=ask` 时再谈——那时候 `AUTO_APPROVE_VETO` 那套才有地方用。
 
+## 变更影响矩阵
+
+改 CLI 公开契约（命令、参数、卡字段）时，下面这些地方必须一起动；表只当索引，能被 `test/doc-cli.mjs` / `test/butler-workflow-skill.mjs` 兜住的以断言为准。
+
+| 改动点 | 必须同步改的 | 兜底断言 |
+|---|---|---|
+| CLI 加/改命令、参数（如 `update`、`--prompt-file`、`--permission`、`--scope`、`--skill`） | 两份 CLI 同改（`scripts/butler.mjs`、`src/dsh-butler/butler-cli.mjs`）+ 内置 `USAGE`；`README.md` 命令表与使用示例；`butler-workflow.md`（管家用法）；`管家开机词.md`（管家派卡/改卡）；`project.md` 更新记录；`CHANGELOG.md`；`scripts/sync-plugin.ps1` 同步 profile 后跑 `node test/all.mjs` | `test/cli-portable.mjs`（两份逐字同）、`test/doc-cli.mjs`（文档里的命令与 `--flag` 源码必须有）、`test/butler-workflow-skill.mjs`、`test/cli-card-update.mjs` |
+| 卡上字段（`prompt` / `scope` / `readScope` / `permission` / `skills`） | 面板 `client.js` 展示与派前审阅区；`index.js` 派卡拼正文（四段/五段）；`README.md`「卡上的 prompt/scope/skills」；`工人守则.md`（≤1500 字符，塞不下先删）；`butler-workflow.md`、`管家开机词.md` | `test/card-permission.mjs`、`test/dispatch-preview.mjs`、`test/worker-rules.mjs`（通用层字数与禁用词）、`test/doc-cli.mjs` |
+| 状态流转 / 验收闸（`move`、`review`、`archive`） | `STATUS` / `STATUS_LABEL`；面板与 CLI 提示；`README.md`「状态」；`project.md` 口径；`butler-workflow.md` 交活段 | `test/doc-cli.mjs`（文档状态必须在 `STATUS`）、`test/review-gate.mjs`、`test/archive-cli.mjs` |
+| 派卡 / 会话 / 权限（`dispatch`、`say`、`abort`、`permission` 档） | `index.js` 本地路由与 token；`README.md` 参数说明；`管家开机词.md`；`butler-workflow.md`；`工人守则.local.md`（profile 路径 `@la1379/dsh-butler`） | `test/cli-permission.mjs`、`test/say.mjs`、`test/dispatch-model.mjs`、`test/worker-rules.mjs` |
+| 插件包名 / 版本 / 同步方式 | `src/dsh-butler/package.json`（`files`、`version`、`name`）；`cordis.patch.yml`；`scripts/sync-plugin.ps1`；`scripts/check-install.mjs`；`README.md` 装法/目录/测试套数；`CHANGELOG.md`；两份 CLI 里的 `CLI_PATH` 文案 | `test/package-meta.mjs`、`test/install-name.mjs`、`test/install-plugin.mjs`、`test/release-workflow.mjs`、`test/butler-workflow-skill.mjs` |
+| 插件自带 skill（`butler-workflow.md`） | `index.js` 注册 provider；`管家开机词.md` 第 3 条指向它；`package.json` `files`；`README.md` 说明 | `test/butler-workflow-skill.mjs`、`test/doc-cli.mjs`（DOCS 含它） |
+| 别的工区里的旧路径 / 旧副本 | `dania聊天`（`scripts/butler.mjs` 旧副本）、`2026大四上 微机原理大作业`（`scripts/butler.mjs` 旧副本）、`bro问我游戏模式`（引用旧 `node_modules/dsh-butler` 路径，已失效）——这些是工区数据，不属于本仓库 commit，要单独通知或改工区文档 | 无自动断言；交付时说明哪些工区仍走本地副本 |
+
 ## 更新记录
 
+- 2026-12-19：**c143 CLI 改动同步进 prompt 与文档**。`butler-workflow.md` 补 `--prompt-file` / `--scope` / `--permission` / `--skill` 与 `update <卡id>` 示例；`src/dsh-butler/管家开机词.md` 第 3 条补建卡走 `--prompt-file`、改卡用 `update`、`--permission` 说明；`README.md` 命令表/使用示例/「卡上的 prompt/scope/skills」/目录测试套数（54→63）/版本（0.1.2→0.1.3）同步；`project.md` 新增「变更影响矩阵」；`test/doc-cli.mjs` DOCS 加 `butler-workflow.md` 并扩参数级断言（文档里 `butler-cli.mjs` 同行的 `--flag` 必须在 CLI 源码里读，白名单只留 `--skip`）；`test/butler-workflow-skill.mjs` 增 7 条断言锁 `--prompt-file` / `update <卡id>` / `--permission` / `--scope`。全量 **63 套 4054 条断言**（跳过 1 条 `ci-workflow` 自递归）全绿；`sync-plugin.ps1` 同步 profile 后三份文件 SHA256 一致。
 - 2026-12-16：**用户拍板五件事，c138–c141 在办；清 `project.md` 已解决短板/过期结论 + 把最新 handoff 同步进仓库 `handoff/`（c140）**。全量 **61 套 3900 条断言**（跳过 1 条 `ci-workflow` 自递归，2026-12-16 17:06 实测）。
   - **用户拍板**：① 打 v0.1.3 验证 GitHub Release 流水线 → c139（未开）；② npm 包名换 `@la1379/dsh-butler` → c138（`544452b`，已改完待验收：`src/dsh-butler/package.json` 改名 + `publishConfig.access=public`，`check-install.mjs` / `release-*.mjs` / `sync-plugin.ps1` / 测试同步）；③ 归档规则先不动；④ 清 `project.md` 已解决短板并同步最新 handoff（本卡 c140）；⑤ 做一键安装 → c141（未开，短板第 8 条仍未解决）。
   - **本卡清理**：目录结构（68→112 个文件、scripts 补 `check-install.mjs`/`release-check.mjs`/`release-publish.mjs`、files 白名单 12→23、test 35→61 套）；阶段表第 8 行去掉「npm 改名另议」；验证记录基线 60 套 3883 → 61 套 3900；踩坑「`note --file` 不生效」标已修（`cmdNote` 走 `resolveSayText`）；短板表第 4 条行数按实测更新（index.js 6209 / client.js 4417 / butler-cli 2386，`Panel` 1517、`cardNodeView` 423、`cardPreviewView` 358、`panelView` 286），已解决的 5 条（原 #1/#5/#6/#7/#9）移到「已收」表、短板表只留在板 5 条（#2/#3/#4/#8/#10），第 8 条保持未解决并注明 c141；评审段与优先级表 npm 撞名的「另行拍板」改为已拍板换名。
